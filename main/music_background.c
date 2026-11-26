@@ -11,7 +11,7 @@
 #define OUTPUT_BYTES (MUSIC_BACKGROUND_WIDTH * MUSIC_BACKGROUND_HEIGHT * 2U)
 _Static_assert(COVER_WIDTH == SMALL * 3 && COVER_HEIGHT == SMALL * 3,
                "Background downsampling requires a 240x240 cover");
-_Static_assert(MUSIC_BACKGROUND_WHITE_OPA <= 255, "Invalid white mix");
+_Static_assert(MUSIC_BACKGROUND_BLACK_OPA <= 255, "Invalid black mix");
 
 typedef struct {
     uint8_t *pixels;
@@ -139,8 +139,9 @@ static void blur_axis(const uint8_t *src, uint8_t *dst, bool vertical)
     }
 }
 
-/* 固定点双线性放大并烘焙白色遮罩，最终只保留可直接绘制的原生 RGB565。
- * UI 不必每帧重复缩放、模糊、或覆盖一张全屏半透明白色矩形。 */
+/* 固定点双线性放大并烘焙黑色遮罩，最终只保留可直接绘制的原生 RGB565。
+ * 黑色混合等价于按 (255-BLACK_OPA)/255 缩放亮度，不增加UI每帧的
+ * 全屏半透明黑色矩形；纯黑保持0，白色/亮部随混合量下降。 */
 static void expand_and_tint(const uint8_t *src, uint16_t *out)
 {
     for (unsigned y = 0; y < MUSIC_BACKGROUND_HEIGHT; ++y) {
@@ -158,8 +159,7 @@ static void expand_and_tint(const uint8_t *src, uint16_t *out)
                 unsigned bottom = src[(ny * SMALL + sx) * 3 + c] * (256U - wx) +
                                   src[(ny * SMALL + nx) * 3 + c] * wx;
                 unsigned value = (top * (256U - wy) + bottom * wy + 32768U) >> 16;
-                rgb[c] = (value * (255U - MUSIC_BACKGROUND_WHITE_OPA) +
-                          255U * MUSIC_BACKGROUND_WHITE_OPA + 127U) / 255U;
+                rgb[c] = (value * (255U - MUSIC_BACKGROUND_BLACK_OPA) + 127U) / 255U;
             }
             *out++ = (uint16_t)(((rgb[0] >> 3) << 11) | ((rgb[1] >> 2) << 5) | (rgb[2] >> 3));
         }

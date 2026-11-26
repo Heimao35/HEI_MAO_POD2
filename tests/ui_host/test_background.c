@@ -14,9 +14,9 @@ static void fill(uint16_t color)
 }
 static uint16_t tint(unsigned r, unsigned g, unsigned b)
 {
-    r=(r*(255-MUSIC_BACKGROUND_WHITE_OPA)+255*MUSIC_BACKGROUND_WHITE_OPA+127)/255;
-    g=(g*(255-MUSIC_BACKGROUND_WHITE_OPA)+255*MUSIC_BACKGROUND_WHITE_OPA+127)/255;
-    b=(b*(255-MUSIC_BACKGROUND_WHITE_OPA)+255*MUSIC_BACKGROUND_WHITE_OPA+127)/255;
+    r=(r*(255-MUSIC_BACKGROUND_BLACK_OPA)+127)/255;
+    g=(g*(255-MUSIC_BACKGROUND_BLACK_OPA)+127)/255;
+    b=(b*(255-MUSIC_BACKGROUND_BLACK_OPA)+127)/255;
     return (uint16_t)(((r>>3)<<11)|((g>>2)<<5)|(b>>3));
 }
 static void uniform(const uint8_t *pixels, uint16_t expected)
@@ -99,7 +99,7 @@ int main(void)
     music_background_release(ramp);
     music_background_destroy();
     assert(test_live_bytes()==0);
-    puts("PASS RGB565 colors/white mix, checker blur, bilinear edges, untouched covers, bounded pinned cache and cleanup");
+    puts("PASS RGB565 colors/black mix, checker blur, bilinear edges, untouched covers, bounded pinned cache and cleanup");
     puts("ALL BACKGROUND TESTS PASSED");
     return 0;
 }
