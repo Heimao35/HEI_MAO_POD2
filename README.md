@@ -1,5 +1,16 @@
 # 视频播放使用指南
 
+> **音频时钟方案：P4 I2S master / CS43131 slave**
+> 当前固件已把音频时钟从 DAC master/P4 slave 改为 **P4 I2S master /
+> CS43131 slave**，并开放 176.4/192 kHz。板级已移除 DAC 侧有源晶振，
+> P4 在 GPIO46 输出 MCLK（经电平转换接 DAC XTI）；P4 MCLK、BCLK、WS
+> 都来自 P4 PLL_160M，DAC 直接使用 22.5792/24.576 MHz 外部 MCLK，
+> 因此串行时钟与 DAC MCLK 同源。2026-11-17 已验证 44.1/96/192k
+> WAV/FLAC、重启、Light-sleep 锁屏、蓝牙/本地/USB 声卡/视频音频切换；
+> 随后完成连续4–5小时长时间播放；2026-11-26 新板测试也未发现问题。
+> P4 MCLK相噪/抖动测量、正式量产板长期验证和176.4k单独测试仍待完成。
+> 格式策略：**FLAC 最高 24bit/96kHz；WAV 最高 32bit/192kHz**。
+
 本项目的 ESP32-P4 多媒体播放器支持播放 460×460 的裸 MJPEG 视频，并可选择
 播放同名 WAV 音轨。本文说明文件组织方式、导出命令、可选的帧位置索引、播放器
 操作以及常见问题。
@@ -11,13 +22,16 @@
 - **帧率**：24 / 30 / 60fps。由视频（文件夹）名称中的 `24fps`、`30fps`、
   `60fps` 标记决定；没有标记时按 60fps 处理。
 - **音频（可选）**：与视频同名的 WAV。只支持普通 RIFF/WAVE PCM（format 1）
-  16/24/32bit、单/双声道，采样率 32k/44.1k/48k/88.2k/96k；推荐 48kHz/16bit
-  立体声。**当前 P4 是 I2S slave、32-bit slot，实际输出上限为 96 kHz；
-  176.4/192 kHz 会被拒绝，不能作为视频音轨。** 不做音频解码，
+  16/24/32bit、单/双声道，采样率 32k/44.1k/48k/88.2k/96k/176.4k/192k；
+  推荐 48kHz/16bit 立体声。当前固件已切换为 P4 I2S master + CS43131
+  slave；192 kHz 已通过实板播放，176.4 kHz 尚未单独测试。不做音频解码，
   `WAVE_FORMAT_EXTENSIBLE`、MP3/AAC、浮点 WAV 等不支持，没有音轨时静音播放。
 - **音乐播放器 WAV**：`HEI_MAO_POD_SYS/MUSIC/<歌曲文件夹>/` 下也支持普通
-  和 `WAVE_FORMAT_EXTENSIBLE` 的 PCM WAV，16/24/32bit、单/双声道；同样受
-  P4 I2S 输出上限限制，最高 96 kHz。
+  和 `WAVE_FORMAT_EXTENSIBLE` 的 PCM WAV，16/24/32bit、单/双声道；当前
+  时钟配置已开放到 192 kHz，并已通过实板播放。
+- **音乐格式上限**：FLAC 最高 24bit/96kHz；WAV 最高 32bit/192kHz。
+  超过上限的 FLAC 会在打开解码器前拒绝并打印
+  `FLAC ... exceeds limit 96kHz/24bit`。
 - **文件上限**：FAT32 单文件最大 4 GiB−1。SD 卡建议格式化为 FAT32 并使用
   32/64 KiB 簇，以保证视频顺序读取吞吐。
 
