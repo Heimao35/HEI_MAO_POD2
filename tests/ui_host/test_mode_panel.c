@@ -43,12 +43,15 @@ int main(void)
     ui_mode_panel_show();
     lv_obj_update_layout(lv_screen_active());
 
-    /* 六个模式，原有四项顺序不变，新增两项追加在末尾。 */
+    /* 六个模式，原有四项顺序不变，新增两项追加在末尾。拍照入口默认
+     * 隐藏，只有摄像头模块识别成功后才由 ui_manager 打开。 */
     assert(MODE_COUNT == 6);
     assert(s_modes[0].mode == UI_MODE_MUSIC && s_modes[1].mode == UI_MODE_VIDEO);
     assert(s_modes[2].mode == UI_MODE_IMAGE && s_modes[3].mode == UI_MODE_EBOOK);
     assert(s_modes[4].mode == UI_MODE_USB_AUDIO && s_modes[5].mode == UI_MODE_CAMERA);
     assert(lv_obj_get_child_count(s_panel) == 6);
+    assert(!ui_mode_panel_is_available(UI_MODE_CAMERA));
+    assert(lv_obj_has_flag(lv_obj_get_child(s_panel, 5), LV_OBJ_FLAG_HIDDEN));
 
     /* 每个按钮仍是 80x80、可点击，且只有一个图标子对象。 */
     for (unsigned i = 0; i < 6; ++i) {
@@ -69,6 +72,7 @@ int main(void)
      * 容器 + 顶部凸起 + 机身 + 镜头，全部白色描边、透明填充、不接触摸，
      * 点击必须继续由父按钮处理。 */
     lv_obj_t *camera_btn = lv_obj_get_child(s_panel, 5);
+    /* 图标对象在隐藏状态下也已经创建；先验证图标结构，再显式打开入口。 */
     lv_obj_t *camera_icon = lv_obj_get_child(camera_btn, 0);
     assert(camera_icon && lv_obj_get_child_count(camera_icon) == 3);
     assert(!lv_obj_has_flag(camera_icon, LV_OBJ_FLAG_CLICKABLE));
@@ -83,6 +87,12 @@ int main(void)
     lv_obj_t *lens = lv_obj_get_child(camera_icon, 2);
     assert(lv_obj_get_style_radius(lens, 0) == LV_RADIUS_CIRCLE);
     assert(lv_obj_get_width(lens) == lv_obj_get_height(lens));
+
+    /* 模块插入后相机入口才参与布局和点击。 */
+    ui_mode_panel_set_available(UI_MODE_CAMERA, true);
+    lv_obj_update_layout(lv_screen_active());
+    assert(ui_mode_panel_is_available(UI_MODE_CAMERA));
+    assert(!lv_obj_has_flag(camera_btn, LV_OBJ_FLAG_HIDDEN));
 
     /* 点击每个按钮都只回调一次，并带上表中对应的模式。 */
     for (unsigned i = 0; i < 6; ++i) {
@@ -103,7 +113,10 @@ int main(void)
     assert(lv_obj_get_style_bg_opa(s_overlay, 0) == LV_OPA_TRANSP);
     assert(lv_obj_has_flag(s_overlay, LV_OBJ_FLAG_CLICKABLE));
     assert(lv_obj_get_child_count(s_panel) == MODE_COUNT);
-    puts("PASS panel stays vertically scrollable; transparent click-away layer unchanged");
+    /* 拔出模块后入口重新隐藏，不保留已完成的选择。 */
+    ui_mode_panel_set_available(UI_MODE_CAMERA, false);
+    assert(lv_obj_has_flag(camera_btn, LV_OBJ_FLAG_HIDDEN));
+    puts("PASS panel stays vertically scrollable; camera entry follows module availability");
 
     lv_deinit();
     puts("ALL MODE PANEL TESTS PASSED");

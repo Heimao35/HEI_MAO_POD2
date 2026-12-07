@@ -42,6 +42,14 @@ void ui_manager_switch_mode(ui_mode_t mode);
 ui_mode_t ui_manager_get_current_mode(void);
 
 /**
+ * @brief 设置拍照入口是否可用（只在开机检测完成后调用一次）。
+ *
+ * 不再轮询热插拔：本函数把本轮开机的摄像头检测结果同步到模式栏。
+ * 内部短暂获取 LVGL 锁，可在 app_main 的锁外调用。
+ */
+void ui_manager_set_camera_available(bool available);
+
+/**
  * @brief 进入锁屏（短按电源键时调用）
  */
 void ui_manager_lock(void);

@@ -4,7 +4,7 @@
  *
  * 层级关系（从底到顶）：
  *   1. 模式页面（音乐/视频/图片/电子书/USB 声卡/拍照）—— 同级互斥，
- *      同一时间只显示一个；后两者本轮只是占位页，没有实际功能
+ *      同一时间只显示一个；拍照入口仅在 OV5647 模块检测成功时出现
  *   2. 锁屏页面 —— 覆盖模式页面
  *   3. 模式切换栏（左侧面板）/ 声光调节栏（右侧面板）
  *   4. 设置页面 —— 全屏覆盖
@@ -22,7 +22,7 @@
 #include "ui_image_viewer.h"
 #include "ui_ebook.h"
 #include "ui_usb_audio.h"
-#include "ui_placeholder.h"
+#include "ui_camera.h"
 #include "ui_mode_panel.h"
 #include "ui_adj_panel.h"
 #include "ui_settings.h"
@@ -39,6 +39,8 @@ static const char *TAG = "ui_manager";
 
 /* ---- 当前模式 ---- */
 static ui_mode_t s_current_mode = UI_MODE_MUSIC;
+/* 拍照入口是否可用：只有 camera_module 识别到 OV5647 后为 true。 */
+static bool s_camera_available;
 
 /* ---- 各模式页面指针数组，按 ui_mode_t 索引 ---- */
 static lv_obj_t *s_mode_pages[UI_MODE_MAX] = {NULL};
@@ -276,9 +278,7 @@ static void gesture_released_cb(lv_event_t *e)
     }
 }
 
-/**
- * @brief LVGL 定时器回调 —— 每秒刷新状态栏和锁屏时间
- */
+/** @brief LVGL 定时器回调 —— 每秒刷新状态栏和锁屏时间。 */
 static void periodic_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
@@ -357,12 +357,12 @@ void ui_manager_init(void)
 
     /* USB 声卡：真实页面（壁纸背景 + 全宽控制台），进入/离开模式时由
      * ui_usb_audio 转交给 usb_audio worker 管理 USB 枚举与音频会话。
-     * 拍照仍是占位页。两者与上面四个模式页同级，创建顺序保持在锁屏/
-     * 面板/状态栏之前，z-order 不变；默认隐藏由下面的统一循环处理。 */
+     * 拍照页只维护 canvas/提示，CSI/ISP/PPA 由 camera_preview worker
+     * 在进入模式后异步启动；相机入口默认隐藏，等模块检测成功再显示。 */
     ui_usb_audio_create(scr);
     s_mode_pages[UI_MODE_USB_AUDIO] = ui_usb_audio_get_page();
-    ui_placeholder_create(scr);
-    s_mode_pages[UI_MODE_CAMERA] = ui_placeholder_get_page(UI_MODE_CAMERA);
+    ui_camera_create(scr);
+    s_mode_pages[UI_MODE_CAMERA] = ui_camera_get_page();
 
     /* 默认只显示音乐页面，其余隐藏 */
     for (int i = 0; i < UI_MODE_MAX; i++) {
@@ -428,6 +428,7 @@ void ui_manager_init(void)
 void ui_manager_switch_mode(ui_mode_t mode)
 {
     if (mode == s_current_mode || mode >= UI_MODE_MAX) return;
+    if (mode == UI_MODE_CAMERA && !s_camera_available) return;
     /* 锁屏遮挡期间当前模式页被临时隐藏。锁屏手势已经禁止打开模式栏，
      * 这里兜底阻止其他调用路径在隐藏状态下切换页面，避免解锁后残留
      * 一个被错误隐藏的旧页面。 */
@@ -441,6 +442,8 @@ void ui_manager_switch_mode(ui_mode_t mode)
     if (s_current_mode == UI_MODE_EBOOK) ui_ebook_on_mode_leave();
     /* 离开 USB 声卡：只投递通知，worker 在锁外恢复充电电流并软断开USB。 */
     if (s_current_mode == UI_MODE_USB_AUDIO) ui_usb_audio_on_mode_leave();
+    /* 离开拍照：恢复音量键语义、投递停止预览并隐藏 canvas。 */
+    if (s_current_mode == UI_MODE_CAMERA) ui_camera_on_mode_leave();
 
     lv_obj_t *old_page = s_mode_pages[s_current_mode];
     lv_obj_t *new_page = s_mode_pages[mode];
@@ -484,6 +487,8 @@ void ui_manager_switch_mode(ui_mode_t mode)
     if (mode == UI_MODE_EBOOK) ui_ebook_on_mode_enter();
     /* USB 声卡：开始等待 VBUS/主机握手；真正初始化在锁外。 */
     if (mode == UI_MODE_USB_AUDIO) ui_usb_audio_on_mode_enter();
+    /* 拍照：开始异步暂停音乐/初始化摄像头；页面先显示准备提示。 */
+    if (mode == UI_MODE_CAMERA) ui_camera_on_mode_enter();
     ESP_LOGI(TAG, "Switched to mode %d", (int)mode);
 }
 
@@ -494,6 +499,23 @@ void ui_manager_switch_mode(ui_mode_t mode)
 ui_mode_t ui_manager_get_current_mode(void)
 {
     return s_current_mode;
+}
+
+void ui_manager_set_camera_available(bool available)
+{
+    if (!lvgl_port_lock(50)) {
+        ESP_LOGW(TAG, "Camera availability not published: LVGL busy");
+        return;
+    }
+    s_camera_available = available;
+    ui_mode_panel_set_available(UI_MODE_CAMERA, available);
+    if (!available && s_current_mode == UI_MODE_CAMERA &&
+        !ui_lockscreen_is_visible()) {
+        ui_mode_panel_hide();
+        ui_manager_switch_mode(UI_MODE_MUSIC);
+    }
+    lvgl_port_unlock();
+    ESP_LOGI(TAG, "Camera entry %s", available ? "available" : "hidden");
 }
 
 /**
@@ -516,6 +538,8 @@ void ui_manager_lock(void)
      * worker 空闲后再解码。图片查看器同样收起全屏并取消在途请求。 */
     ui_video_player_close_for_lock();
     ui_image_viewer_close_for_lock();
+    /* 先停止 CSI/ISP/PPA 并恢复音量键，再让锁屏 MJPEG 独占显示资源。 */
+    ui_camera_close_for_lock();
     /* 阅读页会占用较大正文缓冲，锁屏时关闭并释放；书库/首页状态保留。 */
     ui_ebook_close_for_lock();
     ui_settings_hide();

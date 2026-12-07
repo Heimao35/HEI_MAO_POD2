@@ -19,6 +19,32 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 2.6.2
+  espressif/esp_cam_sensor:
+    component_hash: 80d07d12ac94b5bd02c0feb81a9d6500f8c2bcae1f2cbb6ad882e20c39a84d35
+    dependencies:
+    - name: espressif/cmake_utilities
+      registry_url: https://components.espressif.com
+      require: private
+      version: 0.*
+    - name: espressif/esp_sccb_intf
+      registry_url: https://components.espressif.com
+      require: private
+      version: '>=0.0.5'
+    - name: idf
+      require: private
+      version: '>=5.3'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    targets:
+    - esp32p4
+    - esp32s3
+    - esp32c3
+    - esp32c5
+    - esp32c6
+    - esp32c61
+    - esp32s31
+    version: 2.7.0
   espressif/esp_lcd_co5300:
     component_hash: 7004162c496b65a5e0ee7c92800c33c12b373ea70d07199318a182cb16c741b7
     dependencies:
@@ -57,6 +83,16 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 2.7.2
+  espressif/esp_sccb_intf:
+    component_hash: fcf118cd29a1caaf3b09bacd99975bc035c996b470474dfb950202c16e06d7b5
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.3'
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    version: 1.0.0
   espressif/tinyusb:
     component_hash: a40b7f67df6ac254a4afd96c6401cc56f2059ae747d6d7e66b568bca53ad0edc
     dependencies:
@@ -87,12 +123,13 @@ dependencies:
 direct_dependencies:
 - espressif/cmake_utilities
 - espressif/esp_audio_codec
+- espressif/esp_cam_sensor
 - espressif/esp_lcd_co5300
 - espressif/esp_lcd_touch
 - espressif/esp_lvgl_port
 - espressif/tinyusb
 - idf
 - lvgl/lvgl
-manifest_hash: 04086e27f1ebb52062e304b2c9a0863d71ca0c86ca82d1db3ea26cb5f8239411
+manifest_hash: 1867c981549e172130e11b1797e32c9f04808be64ee55b5a0234bf9f315835a0
 target: esp32p4
 version: 2.0.0

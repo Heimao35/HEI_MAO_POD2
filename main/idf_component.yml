@@ -15,6 +15,12 @@ dependencies:
   espressif/esp_audio_codec:
     version: 2.*
     public: false
+  ## OV5647 (MIPI CSI) 驱动 + SCCB 检测。2.7.x 修复了 OV5647
+  ## non-continuous clock / no-line-sync 配置；pin 住版本避免上游驱动
+  ## 格式名或 Kconfig 在升级后漂移。
+  espressif/esp_cam_sensor:
+    version: 2.7.*
+    public: true
   ## USB 声卡（UAC2 扬声器）：UAC 组件已 vendor 到 components/usb_device_uac，
   ## 并在本地打了两个补丁（HS 等时端点 bInterval=4；新增 uac_device_deinit()
   ## 在退出声卡模式时释放约15 KiB内部RAM）。这里只保留它依赖的 TinyUSB，

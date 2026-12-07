@@ -43,6 +43,8 @@
 #include "jpeg_codec.h"
 #include "audio_output.h"
 #include "usb_audio.h"
+#include "camera_module.h"
+#include "camera_preview.h"
 #include "ui_fonts.h"
 #include "ui_boot.h"
 #include "firmware_update.h"
@@ -432,6 +434,19 @@ void app_main(void)
     pmic_axp2101_set_key_edge_callback(system_power_key_edge);
     esp_err_t pmic_ret = pmic_axp2101_init();
     if (pmic_ret != ESP_OK) ESP_LOGE(TAG, "PMIC monitor init failed: %s", esp_err_to_name(pmic_ret));
+
+    /* 摄像头只在开机检测/初始化一次，运行中不再热插拔轮询。sensor
+     * 句柄由 camera_module 常驻；只有检测成功才创建预览 worker。 */
+    esp_err_t camera_ret = camera_module_init();
+    if (camera_ret != ESP_OK)
+        ESP_LOGW(TAG, "Camera module init failed: %s", esp_err_to_name(camera_ret));
+    const bool camera_present = camera_module_is_present();
+    ui_manager_set_camera_available(camera_present);
+    if (camera_present) {
+        camera_ret = camera_preview_init();
+        if (camera_ret != ESP_OK)
+            ESP_LOGW(TAG, "Camera preview init failed: %s", esp_err_to_name(camera_ret));
+    }
 
     app_boot_progress(78,"Checking SD card...");
     /* Initial SD mount, followed by interrupt/poll-based hot-plug detection. */

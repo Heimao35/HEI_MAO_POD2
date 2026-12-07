@@ -49,6 +49,8 @@ bool ui_adj_panel_is_modal(void) { return test_adj_visible && test_adj_modal; }
 void ui_settings_show(void) {} void ui_settings_hide(void) {}
 void ui_lockscreen_hide(void) {}
 void ui_mode_panel_show(void) {} void ui_mode_panel_hide(void) {}
+void ui_mode_panel_set_available(ui_mode_t mode, bool available) { (void)mode; (void)available; }
+bool ui_mode_panel_is_available(ui_mode_t mode) { (void)mode; return true; }
 void ui_adj_panel_show(void) {} void ui_adj_panel_hide(void) {}
 
 void ui_statusbar_update(void) {} void ui_lockscreen_update(void) {}
@@ -65,10 +67,15 @@ void ui_image_viewer_on_mode_enter(void) {}
 void ui_image_viewer_on_mode_leave(void) {}
 void ui_image_viewer_close_for_lock(void) {}
 bool ui_image_viewer_is_fullscreen_active(void) { return false; }
-/* USB 声卡/拍照占位页由独立测试覆盖；ui_manager 只需要这两个符号，
+/* 拍照页由独立测试覆盖；ui_manager 只需要创建、取页和生命周期符号。
  * 返回 NULL 表示本测试不创建额外模式页，手势/锁屏路径保持不变。 */
-void ui_placeholder_create(lv_obj_t *p) { (void)p; }
-lv_obj_t *ui_placeholder_get_page(ui_mode_t mode) { (void)mode; return NULL; }
+void ui_camera_create(lv_obj_t *p) { (void)p; }
+lv_obj_t *ui_camera_get_page(void) { return NULL; }
+void ui_camera_on_mode_enter(void) {}
+void ui_camera_on_mode_leave(void) {}
+void ui_camera_close_for_lock(void) {}
+void ui_camera_handle_key(camera_key_event_t event) { (void)event; }
+bool camera_module_is_present(void) { return false; }
 /* USB 声卡页面与 USB 会话由独立测试/实机覆盖；ui_manager 只需要创建、
  * 取页和进入/离开钩子的符号。 */
 void ui_usb_audio_create(lv_obj_t *p) { (void)p; }

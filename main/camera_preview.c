@@ -1,0 +1,1075 @@
+/**
+ * @file camera_preview.c
+ * @brief OV5647 预览/单张拍照后台管线实现。
+ *
+ * 预览链路：
+ *   OV5647 RAW8 800x640@50 -> MIPI CSI 2-lane -> CSI DMA(ISP crop 640x640)
+ *   -> PPA scale 460x460 -> LVGL canvas（只切换缓冲指针）。
+ *
+ * 拍照链路：
+ *   OV5647 RAW10 1920x1080@30 -> CSI DMA(ISP crop 1080x1080)
+ *   -> P4 硬件 JPEG -> SD 分块写入。
+ *
+ * 音视频策略：进入拍照页时复用视频播放的 music_player_adapter_pause()
+ * 屏障，停止音乐解码并释放解码器/文件；拍照模式不需要 I2S，因此不释放
+ * audio_output 的静默屏障。退出拍照页时在 system_power 不活跃时恢复。
+ */
+#include "camera_preview.h"
+
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "audio_output.h"
+#include "camera_controls.h"
+#include "camera_module.h"
+#include "camera_module_private.h"
+#include "esp_cam_ctlr.h"
+#include "esp_cam_ctlr_csi.h"
+#include "esp_cam_sensor.h"
+#include "esp_cache.h"
+#include "esp_heap_caps.h"
+#include "esp_ldo_regulator.h"
+#include "esp_log.h"
+#include "esp_private/esp_cache_private.h"
+#include "esp_timer.h"
+#include "ff.h"
+#include "hal/color_types.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
+#include "driver/isp.h"
+#include "driver/jpeg_encode.h"
+#include "driver/ppa.h"
+#include "music_player_adapter.h"
+#include "rtc_clock.h"
+#include "sd_card.h"
+#include "sd_path.h"
+#include "system_power.h"
+#include "worker_task.h"
+
+static const char *TAG = "camera_preview";
+
+/* ---- 预览几何 --------------------------------------------------------- */
+/* 与已验证可工作的 esp-who 工程保持一致：OV5647 使用 800x800 RAW8。 */
+#define PREVIEW_SENSOR_W          800
+#define PREVIEW_SENSOR_H          800
+#define PREVIEW_CROP_X            80
+#define PREVIEW_CROP_Y            80
+#define PREVIEW_CROP_W            640
+#define PREVIEW_CROP_H            640
+/* 预览不在 ISP 里裁切：CSI/ISP 都按 sensor 全宽 800x640 出帧，PPA 再
+ * 取中心 640x640 并缩放。这样 CSI 的帧尺寸与 sensor 输出一致，避免
+ * ISP crop 输出尺寸与 CSI DMA 帧尺寸不一致时收不到完整帧。 */
+#define PREVIEW_RAW_W             PREVIEW_SENSOR_W
+#define PREVIEW_RAW_H             PREVIEW_SENSOR_H
+#define PREVIEW_OUT_W             460
+#define PREVIEW_OUT_H             460
+#define PREVIEW_FPS               30
+#define PREVIEW_RAW_BUFFERS       2
+#define PREVIEW_OUT_BUFFERS       3
+
+/* ---- 拍照几何 --------------------------------------------------------- */
+#define STILL_SENSOR_W            1920
+#define STILL_SENSOR_H            1080
+#define STILL_CROP_W              1080
+#define STILL_CROP_H              1080
+#define STILL_CROP_X              ((STILL_SENSOR_W - STILL_CROP_W) / 2)
+#define STILL_CROP_Y              ((STILL_SENSOR_H - STILL_CROP_H) / 2)
+#define STILL_JPEG_QUALITY        85
+#define STILL_JPEG_BUF_BYTES      (2U * 1024U * 1024U)
+
+/* PPA 方向/颜色修正：实物方向确认后只改这里。 */
+#define CAMERA_PREVIEW_ROTATION   PPA_SRM_ROTATION_ANGLE_0
+#define CAMERA_PREVIEW_MIRROR_X   0
+#define CAMERA_PREVIEW_MIRROR_Y   0
+#define CAMERA_PREVIEW_RGB_SWAP   0
+#define CAMERA_PREVIEW_BYTE_SWAP  0
+
+
+typedef enum {
+    CAM_EVT_START = 0,
+    CAM_EVT_STOP,
+    CAM_EVT_CAPTURE,
+} cam_event_t;
+
+static QueueHandle_t s_events;
+static TaskHandle_t s_task;
+static atomic_int s_state;
+static atomic_bool s_stop_requested;
+static atomic_bool s_music_paused;
+static atomic_uint s_frame_count;
+static atomic_int s_capture_result;
+static camera_frame_cb_t s_frame_cb;
+
+/* 预览链路诊断：ISR 只累加，worker 每秒打印一次。 */
+static atomic_uint s_csi_get_count;
+static atomic_uint s_csi_done_count;
+static atomic_uint s_ppa_ok_count;
+static atomic_uint s_ppa_err_count;
+static atomic_uint s_frame_cb_count;
+
+/* ---- 传感器（句柄由 camera_module 开机初始化后常驻） ---- */
+static esp_cam_sensor_device_t *s_sensor;
+static const esp_cam_sensor_format_t *s_preview_fmt;
+static const esp_cam_sensor_format_t *s_still_fmt;
+
+/* ---- CSI 回调共享上下文 ---- */
+static QueueHandle_t s_csi_free_q;
+static QueueHandle_t s_csi_done_q;
+static void *s_csi_bufs[PREVIEW_RAW_BUFFERS];
+static unsigned s_csi_buf_count;
+static size_t s_csi_buf_bytes;
+
+/* ---- 预览管线 ---- */
+static esp_cam_ctlr_handle_t s_csi;
+static isp_proc_handle_t s_isp;
+static ppa_client_handle_t s_ppa;
+static esp_ldo_channel_handle_t s_mipi_ldo;
+static size_t s_alloc_align = 128;
+static uint8_t *s_raw_bufs[PREVIEW_RAW_BUFFERS];
+static size_t s_raw_bytes;
+static uint8_t *s_out_bufs[PREVIEW_OUT_BUFFERS];
+static size_t s_out_bytes;
+static size_t s_out_alloc_bytes;
+static unsigned s_out_index;
+static int64_t s_last_frame_us;
+
+static bool camera_pause_music(void)
+{
+    if (atomic_load(&s_music_paused)) return true;
+
+    /* 与 video_player.c 的 pause_music_for_video() 相同的媒体暂停路径：
+     * 先清除播放意图，再等待媒体 worker 空闲，audio_output 会关闭解码器
+     * 和 SD 文件。不同点：拍照模式不使用 I2S，因此保留 QUIESCE_REQUEST
+     * 屏障，不让 audio worker 在此期间重新打开任何会话。 */
+    audio_output_set_playing(false);
+    bool called = false;
+    bool paused = false;
+    for (unsigned i = 0; i < 150; ++i) {
+        /* 用户在准备阶段退出/锁屏时，不再等满 3 秒。 */
+        if (atomic_load(&s_stop_requested)) break;
+        called = true;
+        if (music_player_adapter_pause(true)) {
+            paused = true;
+            if (i) ESP_LOGI(TAG, "Music paused after %u ms", i * 20U);
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (!called) return false;
+    /* 只要调用过 pause(true)，退出时就必须配对 pause(false)，即使
+     * media worker 尚未空闲；避免把别人的暂停位误当成自己的。 */
+    atomic_store(&s_music_paused, true);
+    if (atomic_load(&s_stop_requested)) return false;
+    if (!paused)
+        ESP_LOGW(TAG, "Music media worker still busy after 3s; camera continues");
+    ESP_LOGI(TAG, "Camera media mode: PSRAM free %u B, internal free %u B",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    return true;
+}
+
+static void camera_resume_music(void)
+{
+    if (!atomic_exchange(&s_music_paused, false)) return;
+    /* 关机/低电流程自己持有媒体暂停位，相机退出不能解除。 */
+    if (!system_power_is_active()) music_player_adapter_pause(false);
+}
+
+static size_t cache_align(void)
+{
+    size_t align = 128;
+    if (esp_cache_get_alignment(MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA, &align) != ESP_OK ||
+        align < 4) {
+        align = 128;
+    }
+    return align;
+}
+
+static size_t align_up(size_t value, size_t align)
+{
+    return (value + align - 1U) & ~(align - 1U);
+}
+
+static void *alloc_psram(size_t bytes)
+{
+    return heap_caps_aligned_calloc(s_alloc_align, 1, align_up(bytes, s_alloc_align),
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+
+static int lane_bit_rate_mbps(const esp_cam_sensor_format_t *fmt)
+{
+    /* 参考工程 esp_video 直接把 mipi_info->mipi_clk / 1e6 传给 CSI
+     * 驱动的 lane_bit_rate_mbps，不能再除以 lane_num。OV5647 的
+     * mipi_clk 宏本身已经是该字段需要的值（800x800 为 400）。 */
+    if (fmt && fmt->mipi_info.mipi_clk) {
+        int mbps = (int)(fmt->mipi_info.mipi_clk / 1000000ULL);
+        return mbps > 0 ? mbps : 400;
+    }
+    return 400;
+}
+
+static bool csi_buffer_is_ours(const void *buf)
+{
+    for (unsigned i = 0; i < s_csi_buf_count; ++i) {
+        if (s_csi_bufs[i] == buf) return true;
+    }
+    return false;
+}
+
+static bool IRAM_ATTR camera_get_new_trans(esp_cam_ctlr_handle_t handle,
+                                           esp_cam_ctlr_trans_t *trans,
+                                           void *user_data)
+{
+    (void)handle;
+    (void)user_data;
+    if (!s_csi_free_q || !trans) return false;
+    void *buf = NULL;
+    if (xQueueReceiveFromISR(s_csi_free_q, &buf, NULL) != pdTRUE || !buf) return false;
+    trans->buffer = buf;
+    trans->buflen = s_csi_buf_bytes;
+    atomic_fetch_add(&s_csi_get_count, 1);
+    return false;
+}
+
+static bool IRAM_ATTR camera_trans_finished(esp_cam_ctlr_handle_t handle,
+                                            esp_cam_ctlr_trans_t *trans,
+                                            void *user_data)
+{
+    (void)handle;
+    (void)user_data;
+    BaseType_t woken = pdFALSE;
+    if (!s_csi_done_q || !trans || !trans->buffer) return false;
+    /* 驱动在应用缓冲耗尽时会写内部 backup buffer；那不是我们的内存，
+     * 不能送进 PPA/JPEG，也不能回收到 free 队列。 */
+    if (!csi_buffer_is_ours(trans->buffer)) return false;
+    atomic_fetch_add(&s_csi_done_count, 1);
+    if (xQueueSendFromISR(s_csi_done_q, &trans->buffer, &woken) != pdTRUE) {
+        /* done 队列满：直接丢弃这一帧并归还缓冲，避免阻塞 CSI。 */
+        if (s_csi_free_q) xQueueSendFromISR(s_csi_free_q, &trans->buffer, &woken);
+    }
+    return woken == pdTRUE;
+}
+
+static esp_err_t sensor_open(void)
+{
+    if (!s_sensor) {
+        /* camera_module 已在上电时完成一次 ov5647_detect；这里只取句柄，
+         * 不再添加/删除 SCCB 设备，避免二次探测与裸 I2C 交错。 */
+        s_sensor = camera_module_sensor();
+        s_preview_fmt = camera_module_preview_format();
+        s_still_fmt = camera_module_still_format();
+    }
+    if (!s_sensor || !s_preview_fmt || !s_still_fmt) return ESP_ERR_NOT_FOUND;
+    return esp_cam_sensor_set_format(s_sensor, s_preview_fmt);
+}
+
+static void sensor_close(void)
+{
+    /* sensor 句柄由 camera_module 持有到本轮开机结束；停止预览只停流。 */
+    if (s_sensor) {
+        int off = 0;
+        (void)esp_cam_sensor_ioctl(s_sensor, ESP_CAM_SENSOR_IOC_S_STREAM, &off);
+    }
+    s_sensor = NULL;
+    s_preview_fmt = NULL;
+    s_still_fmt = NULL;
+}
+
+static esp_err_t alloc_preview_outputs(void)
+{
+    if (s_out_bufs[0]) return ESP_OK;
+    s_out_bytes = PREVIEW_OUT_W * PREVIEW_OUT_H * 2U;
+    s_out_alloc_bytes = align_up(s_out_bytes, s_alloc_align);
+    for (unsigned i = 0; i < PREVIEW_OUT_BUFFERS; ++i) {
+        s_out_bufs[i] = alloc_psram(s_out_bytes);
+        if (!s_out_bufs[i]) {
+            for (unsigned j = 0; j < i; ++j) {
+                heap_caps_free(s_out_bufs[j]);
+                s_out_bufs[j] = NULL;
+            }
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    s_out_index = 0;
+    return ESP_OK;
+}
+
+static esp_err_t register_ppa(void)
+{
+    if (s_ppa) return ESP_OK;
+    const ppa_client_config_t cfg = {
+        .oper_type = PPA_OPERATION_SRM,
+        .max_pending_trans_num = 1,
+        .data_burst_length = PPA_DATA_BURST_LENGTH_128,
+    };
+    return ppa_register_client(&cfg, &s_ppa);
+}
+
+static void isp_release(void)
+{
+    if (!s_isp) return;
+    /* 先撤销子模块，再复位 ISP FSM。未启用的子模块返回错误可忽略。 */
+    (void)esp_isp_crop_disable(s_isp);
+    (void)esp_isp_color_disable(s_isp);
+    (void)esp_isp_ccm_disable(s_isp);
+    (void)esp_isp_demosaic_disable(s_isp);
+    (void)esp_isp_bf_disable(s_isp);
+    esp_err_t ret = esp_isp_disable(s_isp);
+    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE)
+        ESP_LOGW(TAG, "ISP disable before release: %s", esp_err_to_name(ret));
+    ret = esp_isp_del_processor(s_isp);
+    if (ret == ESP_OK) {
+        s_isp = NULL;
+    } else {
+        /* 保留指针，下一次 close/start 还能继续重试；绝不能覆盖后丢句柄。 */
+        ESP_LOGE(TAG, "ISP delete failed: %s", esp_err_to_name(ret));
+    }
+}
+
+static esp_err_t isp_configure_pipeline(uint32_t width, uint32_t height)
+{
+    /* esp_video 参考工程在 enable ISP 之前会启动 demosaic/CCM/color
+     * 等子模块。只 new+enable ISP 并不会让 RAW 数据走完处理管线。 */
+    const esp_isp_bf_config_t bf = {
+        .denoising_level = 5,
+        .padding_mode = ISP_BF_EDGE_PADDING_MODE_SRND_DATA,
+        .bf_template = {
+            {1, 2, 1},
+            {2, 4, 2},
+            {1, 2, 1},
+        },
+        .padding_line_tail_valid_start_pixel = 0,
+        .padding_line_tail_valid_end_pixel = 0,
+    };
+    esp_err_t ret = esp_isp_bf_configure(s_isp, &bf);
+    if (ret == ESP_OK) ret = esp_isp_bf_enable(s_isp);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "ISP BF setup failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    const esp_isp_demosaic_config_t demosaic = {
+        .grad_ratio = {.integer = 2, .decimal = 5},
+    };
+    ret = esp_isp_demosaic_configure(s_isp, &demosaic);
+    if (ret == ESP_OK) ret = esp_isp_demosaic_enable(s_isp);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "ISP demosaic setup failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    const esp_isp_ccm_config_t ccm = {
+        .matrix = {
+            {1.0f, 0.0f, 0.0f},
+            {0.0f, 1.0f, 0.0f},
+            {0.0f, 0.0f, 1.0f},
+        },
+        .saturation = false,
+    };
+    ret = esp_isp_ccm_configure(s_isp, &ccm);
+    if (ret == ESP_OK) ret = esp_isp_ccm_enable(s_isp);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "ISP CCM setup failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    const esp_isp_color_config_t color = {
+        .color_contrast = {.integer = 1, .decimal = 0},
+        .color_saturation = {.integer = 1, .decimal = 0},
+        .color_hue = 0,
+        .color_brightness = 0,
+    };
+    ret = esp_isp_color_configure(s_isp, &color);
+    if (ret == ESP_OK) ret = esp_isp_color_enable(s_isp);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "ISP color setup failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    ESP_LOGI(TAG, "ISP pipeline ready (%ux%u)", (unsigned)width, (unsigned)height);
+    return ESP_OK;
+}
+
+static esp_err_t csi_isp_start(const esp_cam_sensor_format_t *fmt,
+                               uint32_t csi_w, uint32_t csi_h,
+                               uint32_t isp_w, uint32_t isp_h,
+                               uint32_t crop_x, uint32_t crop_y,
+                               uint32_t crop_w, uint32_t crop_h,
+                               bool enable_crop,
+                               isp_color_t input_color)
+{
+    /* 上一轮预览若因错误路径留下 CSI/ISP，先释放；不能直接覆盖句柄。 */
+    if (s_csi) {
+        esp_err_t stop_ret = esp_cam_ctlr_stop(s_csi);
+        if (stop_ret != ESP_OK && stop_ret != ESP_ERR_INVALID_STATE)
+            ESP_LOGW(TAG, "CSI retry stop: %s", esp_err_to_name(stop_ret));
+        (void)esp_cam_ctlr_disable(s_csi);
+        if (esp_cam_ctlr_del(s_csi) == ESP_OK) s_csi = NULL;
+        if (s_csi) return ESP_ERR_INVALID_STATE;
+    }
+    if (s_isp) {
+        isp_release();
+        if (s_isp) return ESP_ERR_INVALID_STATE;
+    }
+    const esp_cam_ctlr_csi_config_t csi_cfg = {
+        .ctlr_id = 0,
+        .h_res = csi_w,
+        .v_res = csi_h,
+        .lane_bit_rate_mbps = lane_bit_rate_mbps(fmt),
+        .input_data_color_type = input_color == ISP_COLOR_RAW10 ? CAM_CTLR_COLOR_RAW10
+                                                                : CAM_CTLR_COLOR_RAW8,
+        .output_data_color_type = CAM_CTLR_COLOR_RGB565,
+        .data_lane_num = 2,
+        .byte_swap_en = false,
+        .queue_items = 1,
+    };
+    esp_err_t ret = esp_cam_new_csi_ctlr(&csi_cfg, &s_csi);
+    if (ret != ESP_OK) return ret;
+    const esp_cam_ctlr_evt_cbs_t cbs = {
+        .on_get_new_trans = camera_get_new_trans,
+        .on_trans_finished = camera_trans_finished,
+    };
+    ret = esp_cam_ctlr_register_event_callbacks(s_csi, &cbs, NULL);
+    if (ret != ESP_OK) return ret;
+
+    const esp_isp_processor_cfg_t isp_cfg = {
+        /* IDF 5.5.4 的 ISP_CLK_SRC_DEFAULT 是 PLL160，240 MHz 会
+         * 报 “clk hz not supported”。参考工程实际运行在 PLL240，
+         * 这里显式选择 PLL240。 */
+        .clk_src = ISP_CLK_SRC_PLL240,
+        .clk_hz = 240 * 1000 * 1000,
+        .input_data_source = ISP_INPUT_DATA_SOURCE_CSI,
+        .input_data_color_type = input_color,
+        .output_data_color_type = ISP_COLOR_RGB565,
+        /* 与已验证的 esp-who/esp_video 工程一致：OV5647 使用 MIPI
+         * line sync short packet。sensor 的 0x4800 也在开流后强制为
+         * 0x14（见 camera_sensor_enable_line_sync）。 */
+        .has_line_start_packet = true,
+        .has_line_end_packet = true,
+        .h_res = isp_w,
+        .v_res = isp_h,
+        .bayer_order = COLOR_RAW_ELEMENT_ORDER_GBRG,
+    };
+    ret = esp_isp_new_processor(&isp_cfg, &s_isp);
+    if (ret != ESP_OK) return ret;
+    ret = isp_configure_pipeline(isp_w, isp_h);
+    if (ret != ESP_OK) return ret;
+
+    if (enable_crop) {
+        const esp_isp_crop_config_t crop = {
+            .window = {
+                .top_left = {.x = crop_x, .y = crop_y},
+                .btm_right = {.x = crop_x + crop_w - 1, .y = crop_y + crop_h - 1},
+            },
+        };
+        ret = esp_isp_crop_configure(s_isp, &crop);
+        if (ret == ESP_OK) ret = esp_isp_crop_enable(s_isp);
+        if (ret != ESP_OK) return ret;
+    }
+
+    ret = esp_isp_enable(s_isp);
+    if (ret != ESP_OK) return ret;
+
+    ret = esp_cam_ctlr_enable(s_csi);
+    if (ret != ESP_OK) return ret;
+    ret = esp_cam_ctlr_start(s_csi);
+    if (ret != ESP_OK) return ret;
+    ESP_LOGI(TAG, "Pipeline started: CSI %ux%u, ISP %ux%u, crop=%d (%u,%u %ux%u)",
+             (unsigned)csi_w, (unsigned)csi_h, (unsigned)isp_w, (unsigned)isp_h,
+             (int)enable_crop, (unsigned)crop_x, (unsigned)crop_y,
+             (unsigned)crop_w, (unsigned)crop_h);
+    return ESP_OK;
+}
+
+static void csi_isp_stop(void)
+{
+    if (s_sensor) {
+        int off = 0;
+        (void)esp_cam_sensor_ioctl(s_sensor, ESP_CAM_SENSOR_IOC_S_STREAM, &off);
+    }
+    if (s_csi) {
+        esp_err_t ret = esp_cam_ctlr_stop(s_csi);
+        if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE)
+            ESP_LOGW(TAG, "CSI stop: %s", esp_err_to_name(ret));
+        ret = esp_cam_ctlr_disable(s_csi);
+        if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE)
+            ESP_LOGW(TAG, "CSI disable: %s", esp_err_to_name(ret));
+        ret = esp_cam_ctlr_del(s_csi);
+        if (ret == ESP_OK) {
+            s_csi = NULL;
+        } else {
+            /* 保留句柄，下一轮 close/start 继续重试；否则会丢失 CSI
+             * 对共享 CSI bridge 的声明，导致 ISP 也无法释放。 */
+            ESP_LOGE(TAG, "CSI delete failed: %s", esp_err_to_name(ret));
+        }
+    }
+    isp_release();
+    s_csi_free_q = NULL;
+    s_csi_done_q = NULL;
+}
+
+static esp_err_t camera_sensor_write_reg(uint16_t addr, uint8_t value)
+{
+    if (!s_sensor) return ESP_ERR_INVALID_STATE;
+    esp_cam_sensor_reg_val_t reg = {.regaddr = addr, .value = value};
+    return esp_cam_sensor_ioctl(s_sensor, ESP_CAM_SENSOR_IOC_S_REG, &reg);
+}
+
+static esp_err_t camera_sensor_enable_line_sync(void)
+{
+    if (!s_sensor) return ESP_ERR_INVALID_STATE;
+    /* 2.7.0 OV5647 驱动写 0x4800=0x24（no-line-sync）。参考工程使用
+     * line sync，且写入顺序是先用 0x4800=0x14 再 0x0100=1。这里先
+     * 停流、写 0x4800、再开流，确保顺序与参考工程一致。 */
+    esp_err_t ret = camera_sensor_write_reg(0x0100, 0x00);
+    if (ret == ESP_OK) ret = camera_sensor_write_reg(0x4800, 0x14);
+    if (ret == ESP_OK) ret = camera_sensor_write_reg(0x0100, 0x01);
+    if (ret == ESP_OK) vTaskDelay(pdMS_TO_TICKS(10));
+    return ret;
+}
+
+static void log_sensor_state(void)
+{
+    if (!s_sensor) return;
+    static const uint16_t regs[] = {
+        0x0100, /* stream enable */
+        0x4800, /* MIPI control */
+        0x3018, /* lane count */
+        0x3034, 0x3035, 0x3036, /* PLL */
+        0x3808, 0x3809, 0x380A, 0x380B, /* output width/height */
+    };
+    for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); ++i) {
+        esp_cam_sensor_reg_val_t r = {.regaddr = regs[i], .value = 0};
+        if (esp_cam_sensor_ioctl(s_sensor, ESP_CAM_SENSOR_IOC_G_REG, &r) == ESP_OK)
+            ESP_LOGI(TAG, "Sensor reg[0x%04X]=0x%02X", regs[i], (unsigned)r.value);
+        else
+            ESP_LOGW(TAG, "Sensor reg[0x%04X] read failed", regs[i]);
+    }
+}
+
+static esp_err_t preview_pipeline_open(void)
+{
+    if (!s_preview_fmt) return ESP_ERR_INVALID_STATE;
+    esp_err_t ret = esp_cam_sensor_set_format(s_sensor, s_preview_fmt);
+    if (ret != ESP_OK) return ret;
+
+    /* DSI 已在 main 中占用 LDO_VO3（2.5 V）供 VDD_MIPI_DPHY；这里用
+     * 完全相同的非可调配置再加一次引用，明确保证 CSI PHY 与 DSI 共用
+     * 的 MIPI PHY 电源处于开启状态。停止预览时只释放自己这一份。 */
+    if (!s_mipi_ldo) {
+        const esp_ldo_channel_config_t ldo_cfg = {
+            .chan_id = 3,
+            .voltage_mv = 2500,
+        };
+        esp_err_t ldo_ret = esp_ldo_acquire_channel(&ldo_cfg, &s_mipi_ldo);
+        if (ldo_ret != ESP_OK) {
+            s_mipi_ldo = NULL;
+            ESP_LOGW(TAG, "MIPI PHY LDO acquire failed: %s", esp_err_to_name(ldo_ret));
+        }
+    }
+
+    s_alloc_align = cache_align();
+    s_raw_bytes = PREVIEW_RAW_W * PREVIEW_RAW_H * 2U;
+    for (unsigned i = 0; i < PREVIEW_RAW_BUFFERS; ++i) {
+        if (!s_raw_bufs[i]) s_raw_bufs[i] = alloc_psram(s_raw_bytes);
+        if (!s_raw_bufs[i]) return ESP_ERR_NO_MEM;
+    }
+    ret = alloc_preview_outputs();
+    if (ret != ESP_OK) return ret;
+    ret = register_ppa();
+    if (ret != ESP_OK) return ret;
+
+    s_csi_free_q = xQueueCreate(PREVIEW_RAW_BUFFERS, sizeof(void *));
+    s_csi_done_q = xQueueCreate(PREVIEW_RAW_BUFFERS, sizeof(void *));
+    if (!s_csi_free_q || !s_csi_done_q) return ESP_ERR_NO_MEM;
+    for (unsigned i = 0; i < PREVIEW_RAW_BUFFERS; ++i) {
+        s_csi_bufs[i] = s_raw_bufs[i];
+        xQueueSend(s_csi_free_q, &s_raw_bufs[i], 0);
+    }
+    s_csi_buf_count = PREVIEW_RAW_BUFFERS;
+    s_csi_buf_bytes = s_raw_bytes;
+
+    ret = csi_isp_start(s_preview_fmt,
+                        PREVIEW_RAW_W, PREVIEW_RAW_H,
+                        PREVIEW_RAW_W, PREVIEW_RAW_H,
+                        0, 0, 0, 0,
+                        false,
+                        ISP_COLOR_RAW8);
+    if (ret != ESP_OK) return ret;
+
+    int on = 1;
+    ret = esp_cam_sensor_ioctl(s_sensor, ESP_CAM_SENSOR_IOC_S_STREAM, &on);
+    if (ret != ESP_OK) return ret;
+    ret = camera_sensor_enable_line_sync();
+    if (ret != ESP_OK) ESP_LOGW(TAG, "Line sync enable failed: %s", esp_err_to_name(ret));
+    log_sensor_state();
+    s_last_frame_us = 0;
+    return ESP_OK;
+}
+
+static void preview_pipeline_close(void)
+{
+    csi_isp_stop();
+    if (s_mipi_ldo) {
+        (void)esp_ldo_release_channel(s_mipi_ldo);
+        s_mipi_ldo = NULL;
+    }
+    if (s_csi_free_q) {
+        vQueueDelete(s_csi_free_q);
+        s_csi_free_q = NULL;
+    }
+    if (s_csi_done_q) {
+        vQueueDelete(s_csi_done_q);
+        s_csi_done_q = NULL;
+    }
+    for (unsigned i = 0; i < PREVIEW_RAW_BUFFERS; ++i) {
+        if (s_raw_bufs[i]) {
+            heap_caps_free(s_raw_bufs[i]);
+            s_raw_bufs[i] = NULL;
+        }
+        s_csi_bufs[i] = NULL;
+    }
+    s_csi_buf_count = 0;
+    s_csi_buf_bytes = 0;
+}
+
+static void publish_preview_frame(void *raw)
+{
+    const int64_t now = esp_timer_get_time();
+    if (s_last_frame_us && now - s_last_frame_us < 1000000 / PREVIEW_FPS) {
+        xQueueSend(s_csi_free_q, &raw, 0);
+        return;
+    }
+
+    const unsigned idx = s_out_index;
+    s_out_index = (s_out_index + 1U) % PREVIEW_OUT_BUFFERS;
+    const ppa_srm_oper_config_t srm = {
+        .in = {
+            .buffer = raw,
+            .pic_w = PREVIEW_RAW_W,
+            .pic_h = PREVIEW_RAW_H,
+            .block_w = PREVIEW_CROP_W,
+            .block_h = PREVIEW_CROP_H,
+            .block_offset_x = PREVIEW_CROP_X,
+            .block_offset_y = PREVIEW_CROP_Y,
+            .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
+        },
+        .out = {
+            .buffer = s_out_bufs[idx],
+            .buffer_size = s_out_alloc_bytes,
+            .pic_w = PREVIEW_OUT_W,
+            .pic_h = PREVIEW_OUT_H,
+            .block_offset_x = 0,
+            .block_offset_y = 0,
+            .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
+        },
+        .rotation_angle = CAMERA_PREVIEW_ROTATION,
+        .scale_x = (float)PREVIEW_OUT_W / (float)PREVIEW_CROP_W,
+        .scale_y = (float)PREVIEW_OUT_H / (float)PREVIEW_CROP_H,
+        .mirror_x = CAMERA_PREVIEW_MIRROR_X,
+        .mirror_y = CAMERA_PREVIEW_MIRROR_Y,
+        .rgb_swap = CAMERA_PREVIEW_RGB_SWAP,
+        .byte_swap = CAMERA_PREVIEW_BYTE_SWAP,
+        .mode = PPA_TRANS_MODE_BLOCKING,
+    };
+    const esp_err_t ret = ppa_do_scale_rotate_mirror(s_ppa, &srm);
+    /* 先归还 raw 缓冲，再回调 UI；UI 可能在 LVGL 锁上等待。 */
+    xQueueSend(s_csi_free_q, &raw, 0);
+    if (ret == ESP_OK) {
+        atomic_fetch_add(&s_ppa_ok_count, 1);
+        s_last_frame_us = now;
+        const uint32_t seq = atomic_fetch_add(&s_frame_count, 1) + 1;
+        if (s_frame_cb) {
+            atomic_fetch_add(&s_frame_cb_count, 1);
+            s_frame_cb(s_out_bufs[idx], seq);
+        }
+    } else {
+        const unsigned errors = atomic_fetch_add(&s_ppa_err_count, 1) + 1;
+        if (errors <= 3)
+            ESP_LOGE(TAG, "PPA frame failed: %s", esp_err_to_name(ret));
+    }
+}
+
+static void process_preview_frames(void)
+{
+    void *raw = NULL;
+    while (s_csi_done_q && xQueueReceive(s_csi_done_q, &raw, 0) == pdTRUE) {
+        if (!csi_buffer_is_ours(raw)) continue;
+        publish_preview_frame(raw);
+    }
+}
+
+static bool still_capture_frame(void **frame_out)
+{
+    *frame_out = NULL;
+    const size_t bytes = STILL_CROP_W * STILL_CROP_H * 2U;
+    uint8_t *frame = alloc_psram(bytes);
+    if (!frame) return false;
+
+    QueueHandle_t free_q = xQueueCreate(1, sizeof(void *));
+    QueueHandle_t done_q = xQueueCreate(1, sizeof(void *));
+    if (!free_q || !done_q) {
+        if (free_q) vQueueDelete(free_q);
+        if (done_q) vQueueDelete(done_q);
+        heap_caps_free(frame);
+        return false;
+    }
+    xQueueSend(free_q, &frame, 0);
+    s_csi_free_q = free_q;
+    s_csi_done_q = done_q;
+    s_csi_bufs[0] = frame;
+    s_csi_buf_count = 1;
+    s_csi_buf_bytes = bytes;
+
+    esp_err_t ret = esp_cam_sensor_set_format(s_sensor, s_still_fmt);
+    if (ret == ESP_OK) {
+        ret = csi_isp_start(s_still_fmt,
+                            STILL_CROP_W, STILL_CROP_H,
+                            STILL_SENSOR_W, STILL_SENSOR_H,
+                            STILL_CROP_X, STILL_CROP_Y,
+                            STILL_CROP_W, STILL_CROP_H,
+                            true,
+                            ISP_COLOR_RAW10);
+    }
+    if (ret == ESP_OK) {
+        int on = 1;
+        ret = esp_cam_sensor_ioctl(s_sensor, ESP_CAM_SENSOR_IOC_S_STREAM, &on);
+        if (ret == ESP_OK) ret = camera_sensor_enable_line_sync();
+    }
+    bool got = false;
+    if (ret == ESP_OK) {
+        void *done = NULL;
+        got = xQueueReceive(done_q, &done, pdMS_TO_TICKS(2000)) == pdTRUE && done == frame;
+    }
+    csi_isp_stop();
+    vQueueDelete(free_q);
+    vQueueDelete(done_q);
+    s_csi_bufs[0] = NULL;
+    s_csi_buf_count = 0;
+    s_csi_buf_bytes = 0;
+
+    if (!got) {
+        heap_caps_free(frame);
+        return false;
+    }
+    *frame_out = frame;
+    return true;
+}
+
+static void make_photo_stem(char *out, size_t cap)
+{
+    rtc_clock_snapshot_t now = {0};
+    rtc_clock_get_snapshot(&now);
+    if (now.valid) {
+        snprintf(out, cap, "IMG_%04u%02u%02u_%02u%02u%02u",
+                 (unsigned)now.time.year, (unsigned)now.time.month,
+                 (unsigned)now.time.day, (unsigned)now.time.hour,
+                 (unsigned)now.time.minute, (unsigned)now.time.second);
+    } else {
+        snprintf(out, cap, "IMG_BOOT_%010u",
+                 (unsigned)(esp_timer_get_time() / 1000000LL));
+    }
+}
+
+static esp_err_t write_photo(const uint8_t *data, size_t size)
+{
+    if (!sd_card_is_mounted()) return ESP_ERR_INVALID_STATE;
+    if (!sd_card_io_lock(pdMS_TO_TICKS(1500))) return ESP_ERR_TIMEOUT;
+
+    FIL *fil = heap_caps_calloc(1, sizeof(FIL), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!fil) {
+        sd_card_io_unlock();
+        return ESP_ERR_NO_MEM;
+    }
+
+    char stem[48];
+    make_photo_stem(stem, sizeof(stem));
+    char vfs[256];
+    char fat[256];
+    char tmp_vfs[256];
+    char tmp_fat[256];
+    FRESULT fr = FR_INT_ERR;
+    unsigned suffix = 0;
+    FILINFO fi;
+    for (; suffix < 100; ++suffix) {
+        if (suffix) {
+            snprintf(vfs, sizeof(vfs), "%s/MEDIA/cam/%s_%u.jpg", SD_SYS_DIR, stem, suffix);
+            snprintf(tmp_vfs, sizeof(tmp_vfs), "%s/MEDIA/cam/%s_%u.tmp", SD_SYS_DIR, stem, suffix);
+        } else {
+            snprintf(vfs, sizeof(vfs), "%s/MEDIA/cam/%s.jpg", SD_SYS_DIR, stem);
+            snprintf(tmp_vfs, sizeof(tmp_vfs), "%s/MEDIA/cam/%s.tmp", SD_SYS_DIR, stem);
+        }
+        if (!sd_path_to_fatfs(tmp_vfs, tmp_fat, sizeof(tmp_fat)) ||
+            !sd_path_to_fatfs(vfs, fat, sizeof(fat))) {
+            fr = FR_INVALID_NAME;
+            break;
+        }
+        if (f_stat(fat, &fi) == FR_OK) continue; /* 同一秒已有照片 */
+        fr = f_open(fil, tmp_fat, FA_WRITE | FA_CREATE_NEW);
+        if (fr == FR_OK) break;
+        if (fr != FR_EXIST) break;
+    }
+
+    esp_err_t ret = ESP_OK;
+    if (fr != FR_OK) {
+        ret = ESP_FAIL;
+    } else {
+        UINT written = 0;
+        fr = f_write(fil, data, (UINT)size, &written);
+        if (fr != FR_OK || written != (UINT)size) ret = ESP_FAIL;
+        if (ret == ESP_OK && f_sync(fil) != FR_OK) ret = ESP_FAIL;
+        if (f_close(fil) != FR_OK && ret == ESP_OK) ret = ESP_FAIL;
+        if (ret == ESP_OK) {
+            if (f_rename(tmp_fat, fat) != FR_OK) ret = ESP_FAIL;
+        }
+        if (ret != ESP_OK) (void)f_unlink(tmp_fat);
+    }
+    heap_caps_free(fil);
+    sd_card_io_unlock();
+    if (ret == ESP_OK) ESP_LOGI(TAG, "Photo saved: %s (%u bytes)", vfs, (unsigned)size);
+    return ret;
+}
+
+static esp_err_t encode_and_save(const uint8_t *frame)
+{
+    jpeg_encoder_handle_t enc = NULL;
+    const jpeg_encode_engine_cfg_t eng_cfg = {.timeout_ms = 2000};
+    esp_err_t ret = jpeg_new_encoder_engine(&eng_cfg, &enc);
+    if (ret != ESP_OK) return ret;
+
+    jpeg_encode_memory_alloc_cfg_t mem_cfg = {
+        .buffer_direction = JPEG_ENC_ALLOC_OUTPUT_BUFFER,
+    };
+    size_t jpg_cap = 0;
+    uint8_t *jpg = jpeg_alloc_encoder_mem(STILL_JPEG_BUF_BYTES, &mem_cfg, &jpg_cap);
+    if (!jpg) {
+        (void)jpeg_del_encoder_engine(enc);
+        return ESP_ERR_NO_MEM;
+    }
+
+    const jpeg_encode_cfg_t cfg = {
+        .width = STILL_CROP_W,
+        .height = STILL_CROP_H,
+        .src_type = JPEG_ENCODE_IN_FORMAT_RGB565,
+        .sub_sample = JPEG_DOWN_SAMPLING_YUV422,
+        .image_quality = STILL_JPEG_QUALITY,
+    };
+    uint32_t jpg_size = 0;
+    ret = jpeg_encoder_process(enc, &cfg, frame,
+                               STILL_CROP_W * STILL_CROP_H * 2U,
+                               jpg, (uint32_t)jpg_cap, &jpg_size);
+    (void)jpeg_del_encoder_engine(enc);
+    if (ret == ESP_OK) ret = write_photo(jpg, jpg_size);
+    heap_caps_free(jpg);
+    return ret;
+}
+
+static void capture_still(void)
+{
+    if (!s_sensor || !s_still_fmt) {
+        atomic_store(&s_capture_result, -(int)ESP_ERR_INVALID_STATE);
+        return;
+    }
+    if (atomic_load(&s_stop_requested)) return;
+    atomic_store(&s_state, CAMERA_PREVIEW_CAPTURING);
+    preview_pipeline_close();
+
+    void *frame = NULL;
+    const bool got = still_capture_frame(&frame);
+    /* 如果锁屏/退出发生在取景阶段，取消编码，避免硬件 JPEG 与锁屏
+     * MJPEG 同时启动；已经进入编码的短窗口由后续 stop 等待收尾。 */
+    esp_err_t ret;
+    if (got && atomic_load(&s_stop_requested)) {
+        ret = ESP_ERR_INVALID_STATE;
+    } else {
+        ret = got ? encode_and_save((const uint8_t *)frame) : ESP_FAIL;
+    }
+    if (frame) heap_caps_free(frame);
+    atomic_store(&s_capture_result, ret == ESP_OK ? 1 : -(int)ret);
+
+    /* 恢复预览；若期间收到停止请求，下面的主循环会立即处理 STOP。 */
+    atomic_store(&s_state, CAMERA_PREVIEW_STARTING);
+    if (!atomic_load(&s_stop_requested)) {
+        esp_err_t restore = esp_cam_sensor_set_format(s_sensor, s_preview_fmt);
+        if (restore == ESP_OK) restore = preview_pipeline_open();
+        if (restore == ESP_OK) {
+            atomic_store(&s_state, CAMERA_PREVIEW_STREAMING);
+        } else {
+            ESP_LOGE(TAG, "Preview restore failed: %s", esp_err_to_name(restore));
+            preview_pipeline_close();
+            atomic_store(&s_state, CAMERA_PREVIEW_ERROR);
+        }
+    } else {
+        atomic_store(&s_state, CAMERA_PREVIEW_IDLE);
+    }
+}
+
+static void start_preview(void)
+{
+    if (atomic_load(&s_state) == CAMERA_PREVIEW_STREAMING ||
+        atomic_load(&s_state) == CAMERA_PREVIEW_STARTING ||
+        atomic_load(&s_state) == CAMERA_PREVIEW_CAPTURING) return;
+    if (!camera_module_is_present()) {
+        atomic_store(&s_state, CAMERA_PREVIEW_ERROR);
+        return;
+    }
+
+    atomic_store(&s_state, CAMERA_PREVIEW_STARTING);
+    atomic_store(&s_capture_result, 0);
+    /* 清理上一轮可能残留的 CSI/ISP/队列；失败重试时尤为重要。 */
+    preview_pipeline_close();
+    if (!camera_pause_music()) goto abort;
+    if (atomic_load(&s_stop_requested)) goto abort;
+
+    if (sensor_open() != ESP_OK) goto fail;
+    if (preview_pipeline_open() != ESP_OK) goto fail;
+
+    atomic_store(&s_state, CAMERA_PREVIEW_STREAMING);
+    ESP_LOGI(TAG, "Preview streaming: PSRAM free %u B",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    return;
+
+fail:
+    preview_pipeline_close();
+    sensor_close();
+    atomic_store(&s_state, CAMERA_PREVIEW_ERROR);
+abort:
+    camera_resume_music();
+    if (atomic_load(&s_state) != CAMERA_PREVIEW_ERROR)
+        atomic_store(&s_state, CAMERA_PREVIEW_IDLE);
+}
+
+static void stop_preview(void)
+{
+    preview_pipeline_close();
+    sensor_close();
+    camera_resume_music();
+    atomic_store(&s_state, CAMERA_PREVIEW_IDLE);
+    atomic_store(&s_stop_requested, false);
+}
+
+static void camera_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        cam_event_t ev;
+        /* STOP 请求可能因队列满而未能入队；原子标志是最终兜底。 */
+        if (atomic_load(&s_stop_requested) &&
+            atomic_load(&s_state) != CAMERA_PREVIEW_IDLE) {
+            stop_preview();
+        }
+        if (xQueueReceive(s_events, &ev, pdMS_TO_TICKS(10)) == pdTRUE) {
+            switch (ev) {
+            case CAM_EVT_START:
+                start_preview();
+                break;
+            case CAM_EVT_STOP:
+                stop_preview();
+                break;
+            case CAM_EVT_CAPTURE:
+                if (atomic_load(&s_state) == CAMERA_PREVIEW_STREAMING) capture_still();
+                break;
+            default:
+                break;
+            }
+        }
+        if (atomic_load(&s_state) == CAMERA_PREVIEW_STREAMING)
+            process_preview_frames();
+
+        static int64_t last_diag_us;
+        if (atomic_load(&s_state) == CAMERA_PREVIEW_STREAMING) {
+            const int64_t now = esp_timer_get_time();
+            if (!last_diag_us || now - last_diag_us >= 1000000) {
+                last_diag_us = now;
+                ESP_LOGI(TAG,
+                         "Preview diag: csi_get=%u csi_done=%u ppa_ok=%u ppa_err=%u cb=%u",
+                         (unsigned)atomic_load(&s_csi_get_count),
+                         (unsigned)atomic_load(&s_csi_done_count),
+                         (unsigned)atomic_load(&s_ppa_ok_count),
+                         (unsigned)atomic_load(&s_ppa_err_count),
+                         (unsigned)atomic_load(&s_frame_cb_count));
+            }
+        } else {
+            last_diag_us = 0;
+        }
+    }
+}
+
+esp_err_t camera_preview_init(void)
+{
+    if (s_task) return ESP_OK;
+    s_alloc_align = cache_align();
+    s_events = xQueueCreate(8, sizeof(cam_event_t));
+    if (!s_events) return ESP_ERR_NO_MEM;
+    if (worker_task_create(camera_task, "camera_preview", 16384, NULL,
+                           4, &s_task, 0) != pdPASS) {
+        s_task = NULL;
+        vQueueDelete(s_events);
+        s_events = NULL;
+        atomic_store(&s_state, CAMERA_PREVIEW_ERROR);
+        worker_task_log_create_failure(TAG, "camera_preview");
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+void camera_preview_set_frame_callback(camera_frame_cb_t cb)
+{
+    s_frame_cb = cb;
+}
+
+void camera_preview_request_start(void)
+{
+    if (!s_events) return;
+    atomic_store(&s_stop_requested, false);
+    const cam_event_t ev = CAM_EVT_START;
+    xQueueSend(s_events, &ev, 0);
+}
+
+void camera_preview_request_stop(void)
+{
+    atomic_store(&s_stop_requested, true);
+    if (s_events) {
+        const cam_event_t ev = CAM_EVT_STOP;
+        xQueueSend(s_events, &ev, 0);
+    }
+}
+
+void camera_preview_request_capture(void)
+{
+    if (!s_events) return;
+    const cam_event_t ev = CAM_EVT_CAPTURE;
+    xQueueSend(s_events, &ev, 0);
+}
+
+camera_preview_state_t camera_preview_get_state(void)
+{
+    return (camera_preview_state_t)atomic_load(&s_state);
+}
+
+bool camera_preview_is_active(void)
+{
+    const camera_preview_state_t st = camera_preview_get_state();
+    return st == CAMERA_PREVIEW_STARTING || st == CAMERA_PREVIEW_STREAMING ||
+           st == CAMERA_PREVIEW_CAPTURING;
+}
+
+bool camera_preview_is_idle(void)
+{
+    const camera_preview_state_t st = camera_preview_get_state();
+    return st == CAMERA_PREVIEW_IDLE || st == CAMERA_PREVIEW_ERROR;
+}
+
+int camera_preview_take_capture_result(void)
+{
+    return atomic_exchange(&s_capture_result, 0);
+}
+
+uint32_t camera_preview_frame_count(void)
+{
+    return atomic_load(&s_frame_count);
+}
