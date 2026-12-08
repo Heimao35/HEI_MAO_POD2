@@ -8,9 +8,11 @@
  *
  * IO28：模块 10 kΩ 下拉，P4 内部约 45 kΩ 上拉，插入约 0.6 V。不要加
  * 4.7–10 kΩ 外部上拉，否则分压会进入不确定区。
- * IO27：模块 CLK，方向/频率未知。当前配置为输入 + 内部弱下拉（约
- * 45 kΩ）：用于验证它是否实际是“高电平关断”的 PWDN/EN 别名；弱下拉
- * 不会和模块输出形成强驱动冲突。若确认是时钟输入，再改为 LEDC 输出。
+ * IO27：模块 CLK，方向/频率未知。实测在内部弱下拉时模块仍把它驱动为
+ * 高（开机日志 IO27=1），且同一轮启动 SCCB 初始化成功，说明它不是
+ * “高电平关断”的 PWDN/EN 别名。现保持输入 + 内部弱上拉（约 45 kΩ），
+ * 既不会和模块输出形成强驱动冲突，也避免引脚悬空。若确认是时钟输入，
+ * 再改为 LEDC 输出。
  * IO30/31：PDM 麦克风，留给后续阶段。
  */
 #include "camera_module.h"
@@ -99,6 +101,9 @@ static esp_err_t raw_sccb_transmit_receive(esp_sccb_io_t *handle,
     esp_err_t ret = i2c_master_transmit_receive(s_sensor_dev, write_buffer, write_size,
                                                 read_buffer, 1, xfer_timeout_ms);
     if (ret == ESP_OK) return ESP_OK;
+    /* 超时说明从机/总线根本没响应，再读 2 字节只会多等一个超时；只有
+     * NACK 等“地址已应答但单字节读 STOP 时序敏感”的情况才值得回退。 */
+    if (ret == ESP_ERR_TIMEOUT) return ret;
     static bool logged_pair_read;
     uint8_t pair[2] = {0};
     ret = i2c_master_transmit_receive(s_sensor_dev, write_buffer, write_size,
@@ -157,45 +162,47 @@ static void sensor_cleanup_partial(void)
     s_still_fmt = NULL;
 }
 
-static esp_err_t sensor_init_once(void)
+static esp_err_t sensor_init_once(uint32_t scl_hz, bool require_probe)
 {
     esp_err_t ret = i2c_master_get_bus_handle(I2C_NUM_1, &s_bus);
     if (ret != ESP_OK || !s_bus) return ret == ESP_OK ? ESP_ERR_INVALID_STATE : ret;
-    /* 先复位 I2C 主控 FSM；若模块在上一次运行/复位后把总线状态机
-     * 留在非 IDLE，这一步可以清掉主控侧残留。只做一次，避免反复打断
-     * 同总线上的 PMIC/RTC。 */
-    static bool bus_reset_done;
-    if (!bus_reset_done) {
-        (void)i2c_master_bus_reset(s_bus);
-        bus_reset_done = true;
-    }
 
     esp_cam_sensor_config_t cfg = {
         .reset_pin = -1,
         .pwdn_pin = -1,
-        .xclk_pin = -1, /* 模块板载 24 MHz 晶振 */
+        .xclk_pin = -1, /* 模块板载 25 MHz 晶振，XCLK 由模块提供 */
     };
     for (esp_cam_sensor_detect_fn_t *p = &__esp_cam_sensor_detect_fn_array_start;
          p < &__esp_cam_sensor_detect_fn_array_end; ++p) {
-        /* 与现场已验证可工作的裸探测保持一致：先在总线上做地址 ACK
-         * 探测，再添加持久设备句柄。 */
+        /* i2c_master_probe() 的速率固定为 100 kHz，这里只用它做地址 ACK
+         * 诊断；真正的 SCCB 通信按 scl_hz 创建的设备句柄进行。 */
         esp_err_t probe_ret = i2c_master_probe(s_bus, p->sccb_addr, 50);
         if (probe_ret != ESP_OK) {
             ESP_LOGW(TAG, "SCCB probe 0x%02X failed: %s", p->sccb_addr,
                      esp_err_to_name(probe_ret));
-            continue;
+            /* 降速重试时 probe 失败不直接放弃，交给驱动按 50 kHz 真正
+             * 读一次 PID 来判定，否则降速分支永远不会被执行。 */
+            if (require_probe) continue;
         }
+        /* 100 kHz probe 成功时保持 100 kHz；只有 probe NACK 才降速。 */
+        const uint32_t dev_hz = (probe_ret == ESP_OK) ? 100000 : scl_hz;
         const i2c_device_config_t dev_cfg = {
             .dev_addr_length = I2C_ADDR_BIT_LEN_7,
             .device_address = p->sccb_addr,
-            .scl_speed_hz = 100000,
+            .scl_speed_hz = dev_hz,
         };
         if (i2c_master_bus_add_device(s_bus, &dev_cfg, &s_sensor_dev) != ESP_OK) continue;
         raw_sccb_init();
         cfg.sccb_handle = &s_raw_sccb.base;
         cfg.sensor_port = p->port;
         s_sensor = (*(p->detect))(&cfg);
-        if (s_sensor) break;
+        if (s_sensor) {
+            if (dev_hz != 100000) {
+                ESP_LOGW(TAG, "OV5647 answered only at %u Hz SCCB",
+                         (unsigned)dev_hz);
+            }
+            break;
+        }
         (void)i2c_master_bus_rm_device(s_sensor_dev);
         s_sensor_dev = NULL;
     }
@@ -280,10 +287,15 @@ esp_err_t camera_module_init(void)
     vTaskDelay(pdMS_TO_TICKS(100));
 
     /* 一次开机内允许有限重试：模块 3.3 V/板载稳压器/晶振从冷启动到
-     * SCCB 可响应可能明显慢于 100 ms。这里最多等约 2 秒，仍只在开机
-     * 阶段进行，运行中不再轮询。 */
+     * SCCB 可响应可能明显慢于 100 ms。前 8 次按 100 kHz，最后 2 次降
+     * 到 50 kHz，用来区分“模块未上电/未退出复位”与“BTB/电平转换带来
+     * 的边沿余量不足”。整个过程仍只在开机阶段，运行中不再轮询。 */
     for (unsigned attempt = 0; attempt < 10; ++attempt) {
-        ret = sensor_init_once();
+        const bool slow_scl = attempt >= 8;
+        if (attempt == 8) {
+            ESP_LOGW(TAG, "100 kHz SCCB never ACKed; retrying at 50 kHz to rule out signal integrity");
+        }
+        ret = sensor_init_once(slow_scl ? 50000 : 100000, !slow_scl);
         if (ret == ESP_OK) {
             atomic_store(&s_type, CAMERA_MODULE_OV5647);
             atomic_store(&s_present, true);

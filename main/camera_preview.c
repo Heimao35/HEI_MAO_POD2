@@ -3,8 +3,8 @@
  * @brief OV5647 预览/单张拍照后台管线实现。
  *
  * 预览链路：
- *   OV5647 RAW8 800x640@50 -> MIPI CSI 2-lane -> CSI DMA(ISP crop 640x640)
- *   -> PPA scale 460x460 -> LVGL canvas（只切换缓冲指针）。
+ *   OV5647 RAW8 800x800@50 -> MIPI CSI 2-lane -> CSI DMA/ISP 800x800
+ *   -> PPA 中心裁切 640x640 并缩放 460x460 -> LVGL canvas（只切换缓冲指针）。
  *
  * 拍照链路：
  *   OV5647 RAW10 1920x1080@30 -> CSI DMA(ISP crop 1080x1080)
@@ -485,7 +485,9 @@ static esp_err_t csi_isp_start(const esp_cam_sensor_format_t *fmt,
     return ESP_OK;
 }
 
-static void csi_isp_stop(void)
+/* @return true 表示 CSI 控制器已删除；false 表示句柄仍保留，控制器可能
+ *         还在访问 DMA 目标缓冲，调用方此时不得释放 raw/capture 缓冲。 */
+static bool csi_isp_stop(void)
 {
     if (s_sensor) {
         int off = 0;
@@ -510,6 +512,7 @@ static void csi_isp_stop(void)
     isp_release();
     s_csi_free_q = NULL;
     s_csi_done_q = NULL;
+    return s_csi == NULL;
 }
 
 static esp_err_t camera_sensor_write_reg(uint16_t addr, uint8_t value)
@@ -613,7 +616,7 @@ static esp_err_t preview_pipeline_open(void)
 
 static void preview_pipeline_close(void)
 {
-    csi_isp_stop();
+    const bool csi_released = csi_isp_stop();
     if (s_mipi_ldo) {
         (void)esp_ldo_release_channel(s_mipi_ldo);
         s_mipi_ldo = NULL;
@@ -625,6 +628,13 @@ static void preview_pipeline_close(void)
     if (s_csi_done_q) {
         vQueueDelete(s_csi_done_q);
         s_csi_done_q = NULL;
+    }
+    if (!csi_released) {
+        /* CSI 删除失败时控制器可能仍在往 raw 缓冲写数据。这里只保留
+         * 缓冲，等下一轮 csi_isp_start() 重试删除成功后再回收，避免
+         * use-after-free；队列指针已清空，回调不会再访问已删队列。 */
+        ESP_LOGE(TAG, "CSI still active; raw buffers retained until next close");
+        return;
     }
     for (unsigned i = 0; i < PREVIEW_RAW_BUFFERS; ++i) {
         if (s_raw_bufs[i]) {
@@ -745,13 +755,20 @@ static bool still_capture_frame(void **frame_out)
         void *done = NULL;
         got = xQueueReceive(done_q, &done, pdMS_TO_TICKS(2000)) == pdTRUE && done == frame;
     }
-    csi_isp_stop();
+    const bool csi_released = csi_isp_stop();
     vQueueDelete(free_q);
     vQueueDelete(done_q);
     s_csi_bufs[0] = NULL;
     s_csi_buf_count = 0;
     s_csi_buf_bytes = 0;
 
+    if (!csi_released) {
+        /* CSI 控制器可能仍在写这块 frame；既不能释放也不能交给调用方。
+         * 这里泄漏这一块（约 2.3 MB），等 start_preview() 重试删除 CSI
+         * 成功后再恢复正常流程，优先保证不出现 use-after-free。 */
+        ESP_LOGE(TAG, "CSI still active after still capture; frame buffer retained");
+        return false;
+    }
     if (!got) {
         heap_caps_free(frame);
         return false;
@@ -1004,7 +1021,12 @@ esp_err_t camera_preview_init(void)
     if (s_task) return ESP_OK;
     s_alloc_align = cache_align();
     s_events = xQueueCreate(8, sizeof(cam_event_t));
-    if (!s_events) return ESP_ERR_NO_MEM;
+    if (!s_events) {
+        /* 没有事件队列时 request_start() 会静默丢弃请求；把状态置为
+         * ERROR，UI 才能显示“相机不可用”而不是永远停在“正在启动”。 */
+        atomic_store(&s_state, CAMERA_PREVIEW_ERROR);
+        return ESP_ERR_NO_MEM;
+    }
     if (worker_task_create(camera_task, "camera_preview", 16384, NULL,
                            4, &s_task, 0) != pdPASS) {
         s_task = NULL;

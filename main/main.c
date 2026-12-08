@@ -444,8 +444,12 @@ void app_main(void)
     ui_manager_set_camera_available(camera_present);
     if (camera_present) {
         camera_ret = camera_preview_init();
-        if (camera_ret != ESP_OK)
+        if (camera_ret != ESP_OK) {
             ESP_LOGW(TAG, "Camera preview init failed: %s", esp_err_to_name(camera_ret));
+            /* 预览 worker 创建失败时，进入拍照页只会停在“正在启动相机”；
+             * 直接隐藏入口，避免用户进入一个永远不可用的页面。 */
+            ui_manager_set_camera_available(false);
+        }
     }
 
     app_boot_progress(78,"Checking SD card...");
