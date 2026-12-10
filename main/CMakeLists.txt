@@ -1,4 +1,4 @@
-idf_component_register(SRCS "usb_audio.c" "wallpaper.c" "sd_bulk_read.c" "ebook.c" "bt_audio.c" "jpeg_codec.c" "firmware_update.c" "u4_ota_host.c" "main.c"
+idf_component_register(SRCS "camera_preview.c" "camera_module.c" "usb_audio.c" "wallpaper.c" "sd_bulk_read.c" "ebook.c" "bt_audio.c" "jpeg_codec.c" "firmware_update.c" "u4_ota_host.c" "main.c"
                               "sd_card.c"
                               "lock_animation.c"
                               "video_mjpeg.c"
@@ -41,7 +41,7 @@ idf_component_register(SRCS "usb_audio.c" "wallpaper.c" "sd_bulk_read.c" "ebook.
                               "ui/ui_image_viewer.c"
                               "ui/ui_ebook.c"
                               "ui/ui_usb_audio.c"
-                              "ui/ui_placeholder.c"
+                              "ui/ui_camera.c"
                               "ui/ui_mode_panel.c"
                               "ui/ui_adj_panel.c"
                               "ui/ui_settings.c"
@@ -58,7 +58,9 @@ idf_component_register(SRCS "usb_audio.c" "wallpaper.c" "sd_bulk_read.c" "ebook.
                                   app_update esp_app_format esp_bootloader_format bootloader_support
                                   esp_serial_slave_link
                                   esp_lcd esp_lcd_touch_cst820
-                                  esp_hw_support esp_timer driver
+                                  esp_hw_support esp_timer driver esp_mm
+                                  esp_driver_cam esp_driver_isp esp_driver_ppa
+                                  esp_cam_sensor
                                   esp_lvgl_port
                                   usb_device_uac tinyusb
                                   esp_audio_codec spiffs nvs_flash esp_adc esp_driver_i2s)

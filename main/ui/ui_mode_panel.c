@@ -10,6 +10,8 @@
  * 模式顺序：音乐、视频、图片、电子书、USB 声卡、拍照。按钮仍是 80x80、
  * 间距 12px；六个按钮的总高度超过可用高度，面板沿用已有的“纵向可滚动”
  * 设置（LV_DIR_VER），上下拖动即可看到后面的模式，滚动条保持隐藏。
+ * 拍照按钮默认隐藏，只有摄像头模块检测成功后才参与布局（LVGL flex
+ * 会跳过 HIDDEN 对象，不会留下空位）。
  * 新增模式只追加在表尾，不改变原有四项的顺序和按钮尺寸。
  *
  * 动画：面板从屏幕左侧外滑入/滑出，渐慢曲线。
@@ -26,6 +28,17 @@ static lv_obj_t *s_overlay = NULL; /**< 全屏透明命中层，用于点击空�
 static lv_obj_t *s_panel   = NULL; /**< 左侧面板容器 */
 static bool s_visible = false;
 static ui_mode_switch_cb_t s_switch_cb = NULL;
+static lv_obj_t *s_buttons[UI_MODE_MAX];
+/* 拍照入口默认隐藏，只有 camera_module 识别到 OV5647 后才会打开。
+ * 其余入口保持原有行为。 */
+static bool s_available[UI_MODE_MAX] = {
+    [UI_MODE_MUSIC] = true,
+    [UI_MODE_VIDEO] = true,
+    [UI_MODE_IMAGE] = true,
+    [UI_MODE_EBOOK] = true,
+    [UI_MODE_USB_AUDIO] = true,
+    [UI_MODE_CAMERA] = false,
+};
 
 /** 模式按钮图标的来源。内置符号字体没有相机字符，需要单独绘制。 */
 typedef enum {
@@ -147,6 +160,8 @@ void ui_mode_panel_create(lv_obj_t *parent)
 
         lv_obj_add_event_cb(btn, mode_btn_cb, LV_EVENT_CLICKED,
                             (void *)(uintptr_t)s_modes[i].mode);
+        s_buttons[s_modes[i].mode] = btn;
+        if (!s_available[s_modes[i].mode]) lv_obj_add_flag(btn, LV_OBJ_FLAG_HIDDEN);
     }
 
     lv_obj_add_flag(s_panel, LV_OBJ_FLAG_HIDDEN);
@@ -233,4 +248,27 @@ bool ui_mode_panel_is_visible(void)
 void ui_mode_panel_set_callback(ui_mode_switch_cb_t cb)
 {
     s_switch_cb = cb;
+}
+
+void ui_mode_panel_set_available(ui_mode_t mode, bool available)
+{
+    if (mode >= UI_MODE_MAX) return;
+    s_available[mode] = available;
+    lv_obj_t *btn = s_buttons[mode];
+    if (!btn) return;
+    if (available) {
+        lv_obj_remove_flag(btn, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_clear_state(btn, LV_STATE_PRESSED);
+        lv_obj_add_flag(btn, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_panel && s_visible) {
+        lv_obj_update_layout(s_panel);
+        lv_obj_invalidate(s_panel);
+    }
+}
+
+bool ui_mode_panel_is_available(ui_mode_t mode)
+{
+    return mode < UI_MODE_MAX && s_available[mode];
 }

@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdbool.h>
+#include <stdatomic.h>
 
 #define VOLUME_UP_GPIO GPIO_NUM_35
 #define VOLUME_DOWN_GPIO GPIO_NUM_34
@@ -26,6 +27,9 @@ typedef struct {
 static volume_key_t s_keys[2];
 static TaskHandle_t s_task;
 static int s_pending;
+static atomic_int s_mode;
+static volume_keys_camera_cb_t s_camera_cb;
+static volume_keys_mode_t s_seen_mode = VOLUME_KEYS_MODE_VOLUME;
 
 /* 启动或熄屏且无音频任务时，不把已经按住的键当作新按下。
  * 音频准备/播放阻止 Light-sleep，此时熄屏只停止显示，音量键应继续工作。
@@ -38,16 +42,23 @@ static void reset_keys(TickType_t now)
     s_pending = 0;
 }
 
-static int scan_key(volume_key_t *key, bool down, TickType_t now)
+static int scan_key(volume_key_t *key, bool down, TickType_t now, bool single_shot)
 {
     if (down != key->raw) { key->raw = down; key->changed = now; }
     if (down != key->stable && now - key->changed >= pdMS_TO_TICKS(KEY_DEBOUNCE_MS)) {
         key->stable = down;
         if (!down) { key->armed = true; key->repeating = false; return 0; }
-        if (key->armed) { key->repeated = now; key->repeating = false; return 1; }
+        if (key->armed) {
+            key->repeated = now;
+            key->repeating = false;
+            /* 相机模式一次按下只产生一个事件；清除 armed 直到释放，
+             * 避免 400ms/100ms 连发误触发多次快门或模式切换。 */
+            if (single_shot) key->armed = false;
+            return 1;
+        }
     }
     /* 原始输入已经释放时不连发；释放抖动稳定后才允许下一次新按下。 */
-    if (down && key->stable && key->armed &&
+    if (!single_shot && down && key->stable && key->armed &&
         now - key->repeated >= pdMS_TO_TICKS(key->repeating ? KEY_REPEAT_MS : KEY_HOLD_MS)) {
         key->repeated = now;
         key->repeating = true;
@@ -65,9 +76,42 @@ static bool can_adjust_volume(void)
            (audio_output_is_active() && !system_power_is_active());
 }
 
+static void poll_camera_keys(TickType_t now)
+{
+    /* 相机页只在亮屏时存在；关机流程活跃或屏幕已暗时丢弃，避免按键
+     * 被相机语义截获后无法调节音量。 */
+    if (screen_power_is_dark() || system_power_is_active()) {
+        reset_keys(now);
+        return;
+    }
+    bool up = gpio_get_level(VOLUME_UP_GPIO) == KEY_ACTIVE_LEVEL;
+    bool down = gpio_get_level(VOLUME_DOWN_GPIO) == KEY_ACTIVE_LEVEL;
+    if (up && down) {
+        reset_keys(now);
+        return;
+    }
+    if (scan_key(&s_keys[0], up, now, true) && s_camera_cb)
+        s_camera_cb(CAMERA_KEY_SHUTTER);
+    if (scan_key(&s_keys[1], down, now, true) && s_camera_cb)
+        s_camera_cb(CAMERA_KEY_MODE);
+    s_pending = 0;
+}
+
 static void poll_keys(void)
 {
     TickType_t now = xTaskGetTickCount();
+    volume_keys_mode_t mode = (volume_keys_mode_t)atomic_load(&s_mode);
+    if (mode != s_seen_mode) {
+        /* 模式切换时丢弃跨模式的按下/连发状态；下一次真实按下才生效。 */
+        s_seen_mode = mode;
+        reset_keys(now);
+        s_pending = 0;
+        return;
+    }
+    if (mode == VOLUME_KEYS_MODE_CAMERA) {
+        poll_camera_keys(now);
+        return;
+    }
     if (!can_adjust_volume()) { reset_keys(now); return; }
     bool up = gpio_get_level(VOLUME_UP_GPIO) == KEY_ACTIVE_LEVEL;
     bool down = gpio_get_level(VOLUME_DOWN_GPIO) == KEY_ACTIVE_LEVEL;
@@ -77,7 +121,8 @@ static void poll_keys(void)
         reset_keys(now);
         return;
     }
-    int delta = (scan_key(&s_keys[0], up, now) - scan_key(&s_keys[1], down, now)) * VOLUME_STEP;
+    int delta = (scan_key(&s_keys[0], up, now, false) -
+                 scan_key(&s_keys[1], down, now, false)) * VOLUME_STEP;
     s_pending += delta;
     if (s_pending > 100) s_pending = 100;
     if (s_pending < -100) s_pending = -100;
@@ -103,6 +148,16 @@ static void key_task(void *arg)
         poll_keys();
         vTaskDelay(pdMS_TO_TICKS(KEY_SCAN_MS));
     }
+}
+
+void volume_keys_set_mode(volume_keys_mode_t mode)
+{
+    atomic_store(&s_mode, (int)mode);
+}
+
+void volume_keys_set_camera_callback(volume_keys_camera_cb_t cb)
+{
+    s_camera_cb = cb;
 }
 
 esp_err_t volume_keys_init(void)

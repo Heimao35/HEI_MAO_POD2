@@ -16,6 +16,8 @@ static const char *TAG = "axp2101";
 
 #define PMIC_SDA_GPIO       GPIO_NUM_48
 #define PMIC_SCL_GPIO       GPIO_NUM_47
+// #define PMIC_SDA_GPIO       GPIO_NUM_7
+// #define PMIC_SCL_GPIO       GPIO_NUM_8
 #define PMIC_IRQ_GPIO       GPIO_NUM_10
 #define PMIC_I2C_ADDRESS    0x34
 #define PMIC_I2C_TIMEOUT_MS 100

@@ -1,0 +1,25 @@
+/**
+ * @file camera_module_private.h
+ * @brief camera_module 与 camera_preview 之间的 sensor 句柄交接。
+ *
+ * 只允许摄像头实现文件包含；UI/host 测试不应依赖 esp_cam_sensor 类型。
+ */
+#ifndef CAMERA_MODULE_PRIVATE_H
+#define CAMERA_MODULE_PRIVATE_H
+
+#include "esp_cam_sensor.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** 开机初始化后常驻的 OV5647 设备；未检测到时为 NULL。 */
+esp_cam_sensor_device_t *camera_module_sensor(void);
+const esp_cam_sensor_format_t *camera_module_preview_format(void);
+const esp_cam_sensor_format_t *camera_module_still_format(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CAMERA_MODULE_PRIVATE_H */

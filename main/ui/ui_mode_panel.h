@@ -48,6 +48,18 @@ bool ui_mode_panel_is_visible(void);
  */
 void ui_mode_panel_set_callback(ui_mode_switch_cb_t cb);
 
+/**
+ * @brief 设置某个模式入口是否可用（例如摄像头模块是否插入）。
+ *
+ * 不可用的按钮只加 LV_OBJ_FLAG_HIDDEN：LVGL flex 布局会跳过隐藏对象，
+ * 不留下空位。拍照按钮在创建时默认不可用，只有 camera_module 识别到
+ * OV5647 后才由 ui_manager 打开。
+ */
+void ui_mode_panel_set_available(ui_mode_t mode, bool available);
+
+/** @brief 查询某个模式入口当前是否可用。 */
+bool ui_mode_panel_is_available(ui_mode_t mode);
+
 #ifdef __cplusplus
 }
 #endif

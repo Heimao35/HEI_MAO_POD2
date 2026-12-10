@@ -15,6 +15,7 @@ static bool light_ready, manual_during_sample;
 static uint8_t light_target;
 static bool power_active;
 bool system_power_is_active(void) { return power_active; }
+bool camera_preview_is_active(void) { return false; }
 static bool ui_locked, locked = true, anim_idle = true, playing, ui_busy;
 static bool sd_available = true, sd_locked, pmic_idle = true, pmic_paused;
 static int touch_level = 1, pmic_level = 1, motion_level = 1;
