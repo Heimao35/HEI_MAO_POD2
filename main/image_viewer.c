@@ -90,6 +90,12 @@ static uint32_t s_generation[IMAGE_FOLDER_COUNT];
 /* 固定 PSRAM 缓冲，首次扫描时一起分配。 */
 static uint8_t *s_jpeg_buf;
 static uint8_t *s_scratch;
+/* 非 460x460 图片的原生尺寸解码缓冲：JPEG 解码器没有硬件缩放，必须
+ * 先解全图再软件缩放到 464x464/缩略图。按 1920x1080 + 16 对齐预留
+ * （1920x1088，横竖两个方向字节数相同），只在首次遇到这类图片时分配。 */
+#define IMAGE_NATIVE_MAX_DIM     2048U
+#define IMAGE_NATIVE_MAX_BYTES   (1920U * 1088U * 2U)
+static uint8_t *s_native_pixels;
 static uint8_t *s_full_pixels[2];
 static uint8_t *s_thumb_pixels[IMAGE_MAX_THUMB_SLOTS];
 static uint8_t *s_home_pixels[IMAGE_FOLDER_COUNT];
@@ -147,6 +153,8 @@ static void free_buffers(void)
     s_jpeg_buf = NULL;
     heap_caps_free(s_scratch);
     s_scratch = NULL;
+    heap_caps_free(s_native_pixels);
+    s_native_pixels = NULL;
     for (unsigned i = 0; i < 2; ++i) {
         heap_caps_free(s_full_pixels[i]);
         s_full_pixels[i] = NULL;
@@ -423,20 +431,138 @@ static size_t read_jpeg(image_folder_t folder, uint32_t index)
 
 /* ============================ 解码/缩放 ============================ */
 
+/* 读取 JPEG 主图的 SOF 宽高。按段长度跳过 APP0..APP15（含 EXIF 内嵌
+ * 缩略图），因此不会像 jpeg_decoder_get_info() 那样把缩略图当主图。 */
+static bool jpeg_get_size(const uint8_t *data, size_t len,
+                          unsigned *out_w, unsigned *out_h)
+{
+    if (!data || !out_w || !out_h || len < 4 ||
+        data[0] != 0xFF || data[1] != 0xD8) {
+        return false;
+    }
+    size_t off = 2;
+    while (off + 3 < len) {
+        if (data[off] != 0xFF) {
+            ++off;
+            continue;
+        }
+        const uint8_t marker = data[off + 1];
+        if (marker == 0xFF) { /* fill byte */
+            ++off;
+            continue;
+        }
+        off += 2;
+        if (marker == 0xD8 || marker == 0x01 ||
+            (marker >= 0xD0 && marker <= 0xD7)) {
+            continue;
+        }
+        if (marker == 0xD9) break;
+        if (off + 1 >= len) break;
+        const size_t seglen = ((size_t)data[off] << 8) | data[off + 1];
+        if (seglen < 2 || off + seglen > len) break;
+        const bool is_sof = (marker >= 0xC0 && marker <= 0xC3) ||
+                            (marker >= 0xC5 && marker <= 0xC7) ||
+                            (marker >= 0xC9 && marker <= 0xCB) ||
+                            (marker >= 0xCD && marker <= 0xCF);
+        if (is_sof && seglen >= 7) {
+            const unsigned h = ((unsigned)data[off + 3] << 8) | data[off + 4];
+            const unsigned w = ((unsigned)data[off + 5] << 8) | data[off + 6];
+            if (!w || !h) return false;
+            *out_w = w;
+            *out_h = h;
+            return true;
+        }
+        off += seglen;
+    }
+    return false;
+}
+
+/* 把 RGB565 图像按 box filter 缩放（可指定源裁剪窗口）。 */
+static void scale_box(const uint16_t *src, unsigned src_stride,
+                      unsigned sx, unsigned sy, unsigned cw, unsigned ch,
+                      uint16_t *dst, unsigned dw, unsigned dh,
+                      unsigned dst_stride)
+{
+    for (unsigned y = 0; y < dh; ++y) {
+        const unsigned yy0 = sy + (unsigned)((uint64_t)y * ch / dh);
+        unsigned yy1 = sy + (unsigned)((uint64_t)(y + 1) * ch / dh);
+        if (yy1 <= yy0) yy1 = yy0 + 1U;
+        if (yy1 > sy + ch) yy1 = sy + ch;
+        for (unsigned x = 0; x < dw; ++x) {
+            const unsigned x0 = sx + (unsigned)((uint64_t)x * cw / dw);
+            unsigned x1 = sx + (unsigned)((uint64_t)(x + 1) * cw / dw);
+            if (x1 <= x0) x1 = x0 + 1U;
+            if (x1 > sx + cw) x1 = sx + cw;
+            uint32_t r = 0, g = 0, b = 0, n = 0;
+            for (unsigned yy = yy0; yy < yy1; ++yy) {
+                const uint16_t *row = src + (size_t)yy * src_stride;
+                for (unsigned xx = x0; xx < x1; ++xx) {
+                    const uint16_t p = row[xx];
+                    r += (p >> 11) & 0x1FU;
+                    g += (p >> 5) & 0x3FU;
+                    b += p & 0x1FU;
+                    ++n;
+                }
+            }
+            if (!n) n = 1;
+            dst[(size_t)y * dst_stride + x] =
+                (uint16_t)(((r / n) << 11) | ((g / n) << 5) | (b / n));
+        }
+    }
+}
+
+/* 把 464 行 stride 的 460x460 RGB565 图缩成 dw x dh。 */
+static void downscale_460(const uint8_t *src, uint8_t *dst,
+                          unsigned dw, unsigned dh)
+{
+    scale_box((const uint16_t *)src, IMAGE_FULL_PAD_W,
+              0, 0, IMAGE_FULL_W, IMAGE_FULL_H,
+              (uint16_t *)dst, dw, dh, dw);
+}
+
+/* 非 460x460 图片：等比例装入 460x460，居中并留黑边。 */
+static void blit_fit_464(const uint8_t *src, unsigned sw, unsigned sh,
+                         unsigned src_stride, uint8_t *dst)
+{
+    unsigned fit_w, fit_h;
+    if ((uint64_t)sw * IMAGE_FULL_H >= (uint64_t)sh * IMAGE_FULL_W) {
+        fit_w = IMAGE_FULL_W;
+        fit_h = (unsigned)((uint64_t)sh * IMAGE_FULL_W / sw);
+    } else {
+        fit_h = IMAGE_FULL_H;
+        fit_w = (unsigned)((uint64_t)sw * IMAGE_FULL_H / sh);
+    }
+    if (!fit_w) fit_w = 1;
+    if (!fit_h) fit_h = 1;
+    memset(dst, 0, IMAGE_FULL_BYTES);
+    const unsigned dx = (IMAGE_FULL_W - fit_w) / 2U;
+    const unsigned dy = (IMAGE_FULL_H - fit_h) / 2U;
+    scale_box((const uint16_t *)src, src_stride,
+              0, 0, sw, sh,
+              (uint16_t *)dst + (size_t)dy * IMAGE_FULL_PAD_W + dx,
+              fit_w, fit_h, IMAGE_FULL_PAD_W);
+}
+
+/* 非 460x460 图片的缩略图：中心裁正方形后缩放，避免出现细长黑边。 */
+static void blit_cover_thumb(const uint8_t *src, unsigned sw, unsigned sh,
+                             unsigned src_stride, uint8_t *dst,
+                             unsigned dw, unsigned dh)
+{
+    const unsigned side = sw < sh ? sw : sh;
+    const unsigned sx = (sw - side) / 2U;
+    const unsigned sy = (sh - side) / 2U;
+    scale_box((const uint16_t *)src, src_stride,
+              sx, sy, side, side,
+              (uint16_t *)dst, dw, dh, dw);
+}
+
 /**
- * @brief 把输入缓冲解码到指定 464x464 RGB565 输出缓冲。
+ * @brief 460x460 JPEG 直接解码到 464x464 输出缓冲（原有快路径）。
  *
- * 不再先用 jpeg_decoder_get_info() 预检查尺寸：IDF 这个辅助函数只扫描
- * 第一个 FFC0，不会跳过 APP1/EXIF，带内嵌缩略图的 460x460 主图会被误判
- * 成缩略图尺寸。这里直接交给硬件解码器，它的 jpeg_parse_marker() 会按
- * 长度跳过 APP0..APP15，再解析主图 SOF0；输出尺寸/格式由解码结果判断。
- *
- * - 输出缓冲只有 464x464，主图大于该尺寸时驱动返回 ESP_ERR_INVALID_ARG；
- * - progressive/非 baseline JPEG 返回 ESP_ERR_NOT_SUPPORTED；
- * - 尺寸小于 460 的图会成功解码但 out_size != 464x464，仍按尺寸不符处理。
- * 这样既保留 460x460 要求，又不会把 EXIF 缩略图当成主图。
+ * 输出缓冲只有 464x464，主图大于该尺寸时驱动返回 ESP_ERR_INVALID_ARG；
+ * progressive/非 baseline JPEG 返回 ESP_ERR_NOT_SUPPORTED。
  */
-static bool decode_full(size_t bytes, uint8_t *out)
+static bool decode_direct_464(size_t bytes, uint8_t *out)
 {
     s_last_error = IMAGE_ERROR_NONE;
     if (!bytes || !out) {
@@ -454,10 +580,8 @@ static bool decode_full(size_t bytes, uint8_t *out)
     if (ret != ESP_OK) {
         if (ret == ESP_ERR_INVALID_ARG) {
             s_last_error = IMAGE_ERROR_SIZE; /* 主图输出大于464x464缓冲 */
-        } else if (ret == ESP_ERR_NOT_SUPPORTED) {
-            s_last_error = IMAGE_ERROR_FORMAT; /* progressive/非baseline */
         } else {
-            s_last_error = IMAGE_ERROR_FORMAT;
+            s_last_error = IMAGE_ERROR_FORMAT; /* progressive/非baseline */
         }
         ESP_LOGW(TAG, "JPEG decode failed: %s (%u bytes, out=%u/%u)",
                  esp_err_to_name(ret), (unsigned)bytes, (unsigned)out_size,
@@ -473,48 +597,111 @@ static bool decode_full(size_t bytes, uint8_t *out)
     return true;
 }
 
-/**
- * @brief 把 464 行 stride 的 460x460 RGB565 图缩成 dw x dh。
- *
- * 源图 stride 是 JPEG 输出按 16 对齐后的 464；只采样有效 460x460 区域。
- * box filter 的中间累加使用 32 位，100/148 目标尺寸下不会溢出。
- */
-static void downscale_460(const uint8_t *src, uint8_t *dst,
-                          unsigned dw, unsigned dh)
+/* 按需分配原生尺寸解码缓冲（只分配一次，PSRAM 对齐由分配器保证）。 */
+static bool ensure_native_buffer(void)
 {
-    const uint16_t *s = (const uint16_t *)src;
-    uint16_t *d = (uint16_t *)dst;
-    const unsigned sw = IMAGE_FULL_W;
-    const unsigned sh = IMAGE_FULL_H;
-    for (unsigned y = 0; y < dh; ++y) {
-        unsigned y0 = y * sh / dh;
-        unsigned y1 = (y + 1) * sh / dh;
-        if (y1 <= y0) y1 = y0 + 1;
-        for (unsigned x = 0; x < dw; ++x) {
-            unsigned x0 = x * sw / dw;
-            unsigned x1 = (x + 1) * sw / dw;
-            if (x1 <= x0) x1 = x0 + 1;
-            uint32_t r = 0, g = 0, b = 0, n = 0;
-            for (unsigned sy = y0; sy < y1; ++sy) {
-                const uint16_t *row = s + (size_t)sy * IMAGE_FULL_PAD_W;
-                for (unsigned sx = x0; sx < x1; ++sx) {
-                    uint16_t p = row[sx];
-                    r += (p >> 11) & 0x1F;
-                    g += (p >> 5) & 0x3F;
-                    b += p & 0x1F;
-                    ++n;
-                }
-            }
-            if (!n) n = 1;
-            d[(size_t)y * dw + x] =
-                (uint16_t)(((r / n) << 11) | ((g / n) << 5) | (b / n));
-        }
+    if (s_native_pixels) return true;
+    jpeg_decode_memory_alloc_cfg_t out_mem = {
+        .buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER,
+    };
+    size_t actual = 0;
+    s_native_pixels = jpeg_alloc_decoder_mem(IMAGE_NATIVE_MAX_BYTES,
+                                             &out_mem, &actual);
+    if (!s_native_pixels || actual < IMAGE_NATIVE_MAX_BYTES) {
+        heap_caps_free(s_native_pixels);
+        s_native_pixels = NULL;
+        ESP_LOGW(TAG, "Native JPEG buffer unavailable (%u B)",
+                 (unsigned)IMAGE_NATIVE_MAX_BYTES);
+        return false;
     }
+    ESP_LOGI(TAG, "Native JPEG buffer ready: %u B", (unsigned)actual);
+    return true;
 }
 
-static bool decode_to_scratch(size_t bytes)
+/* 解码任意尺寸 JPEG 到原生缓冲；宽高由 SOF 解析得到。 */
+static bool decode_native(size_t bytes, unsigned w, unsigned h)
 {
-    return decode_full(bytes, s_scratch);
+    const unsigned stride = (w + 15U) & ~15U;
+    const unsigned max_pad_h = (h + 15U) & ~15U;
+    if (!w || !h || w > IMAGE_NATIVE_MAX_DIM || h > IMAGE_NATIVE_MAX_DIM ||
+        (size_t)stride * max_pad_h * 2U > IMAGE_NATIVE_MAX_BYTES) {
+        s_last_error = IMAGE_ERROR_SIZE;
+        ESP_LOGW(TAG, "JPEG too large: %ux%u (native buffer %u B)",
+                 w, h, (unsigned)IMAGE_NATIVE_MAX_BYTES);
+        return false;
+    }
+    if (!ensure_native_buffer()) {
+        s_last_error = IMAGE_ERROR_READ;
+        return false;
+    }
+
+    jpeg_decode_cfg_t cfg = {
+        .output_format = JPEG_DECODE_OUT_FORMAT_RGB565,
+        .rgb_order = JPEG_DEC_RGB_ELEMENT_ORDER_BGR,
+    };
+    uint32_t out_size = 0;
+    esp_err_t ret = jpeg_codec_process(&cfg, s_jpeg_buf, (uint32_t)bytes,
+                                       s_native_pixels, IMAGE_NATIVE_MAX_BYTES,
+                                       &out_size, 1000);
+    if (ret != ESP_OK) {
+        s_last_error = (ret == ESP_ERR_INVALID_ARG) ? IMAGE_ERROR_SIZE
+                                                    : IMAGE_ERROR_FORMAT;
+        ESP_LOGW(TAG, "Native JPEG decode failed: %s (%u bytes, %ux%u)",
+                 esp_err_to_name(ret), (unsigned)bytes, w, h);
+        return false;
+    }
+    /* 解码器按 MCU 对齐输出：stride 固定 16 对齐，高度可能是 8/16 的
+     * 倍数。用 out_size 反推 padded_h，只使用实际 w/h 区域。 */
+    if (!out_size || (out_size % (stride * 2U)) != 0) {
+        s_last_error = IMAGE_ERROR_SIZE;
+        ESP_LOGW(TAG, "Native JPEG output %u not aligned to stride %u",
+                 (unsigned)out_size, stride);
+        return false;
+    }
+    const unsigned padded_h = (unsigned)(out_size / (stride * 2U));
+    if (padded_h < h || padded_h > h + 15U) {
+        s_last_error = IMAGE_ERROR_SIZE;
+        ESP_LOGW(TAG, "Native JPEG padded height %u unexpected for %ux%u",
+                 padded_h, w, h);
+        return false;
+    }
+    s_last_error = IMAGE_ERROR_NONE;
+    return true;
+}
+
+static bool decode_full_image(size_t bytes, uint8_t *out)
+{
+    unsigned w = 0, h = 0;
+    if (!jpeg_get_size(s_jpeg_buf, bytes, &w, &h)) {
+        s_last_error = IMAGE_ERROR_FORMAT;
+        ESP_LOGW(TAG, "JPEG SOF missing (%u bytes)", (unsigned)bytes);
+        return false;
+    }
+    if (w == IMAGE_FULL_W && h == IMAGE_FULL_H) {
+        return decode_direct_464(bytes, out);
+    }
+    if (!decode_native(bytes, w, h)) return false;
+    blit_fit_464(s_native_pixels, w, h, (w + 15U) & ~15U, out);
+    return true;
+}
+
+static bool decode_thumb_image(size_t bytes, uint8_t *dst,
+                               unsigned dw, unsigned dh)
+{
+    unsigned w = 0, h = 0;
+    if (!jpeg_get_size(s_jpeg_buf, bytes, &w, &h)) {
+        s_last_error = IMAGE_ERROR_FORMAT;
+        ESP_LOGW(TAG, "JPEG SOF missing (%u bytes)", (unsigned)bytes);
+        return false;
+    }
+    if (w == IMAGE_FULL_W && h == IMAGE_FULL_H) {
+        if (!decode_direct_464(bytes, s_scratch)) return false;
+        downscale_460(s_scratch, dst, dw, dh);
+        return true;
+    }
+    if (!decode_native(bytes, w, h)) return false;
+    blit_cover_thumb(s_native_pixels, w, h, (w + 15U) & ~15U, dst, dw, dh);
+    return true;
 }
 
 /* ============================ UI 发布 ============================ */
@@ -698,7 +885,7 @@ static bool process_prefetch(void)
             return true;
         }
         size_t bytes = read_jpeg(slot->folder, slot->index);
-        bool ok = bytes && decode_full(bytes, slot->pixels);
+        bool ok = bytes && decode_full_image(bytes, slot->pixels);
         if (!atomic_load(&s_full_active)) {
             slot->valid = false;
             return true;
@@ -759,9 +946,8 @@ static void do_scan(void)
                 continue;
             }
             size_t bytes = read_jpeg((image_folder_t)f, 0);
-            if (bytes && decode_to_scratch(bytes)) {
-                downscale_460(s_scratch, s_home_pixels[f],
-                              IMAGE_HOME_W, IMAGE_HOME_H);
+            if (bytes && decode_thumb_image(bytes, s_home_pixels[f],
+                                            IMAGE_HOME_W, IMAGE_HOME_H)) {
                 home_ok[f] = true;
                 if (path_ok)
                     thumb_cache_store(THUMB_CACHE_HOME, path, IMAGE_HOME_W,
@@ -813,7 +999,7 @@ static bool process_full(void)
             size_t bytes = read_jpeg(folder, index);
             if (!bytes) {
                 error = s_last_error;
-            } else if (!decode_full(bytes, out)) {
+            } else if (!decode_full_image(bytes, out)) {
                 error = s_last_error;
             } else {
                 ok = true;
@@ -882,9 +1068,8 @@ static bool process_one_thumbnail(void)
                 from_cache = true;
             } else {
                 size_t bytes = read_jpeg(req.folder, req.index);
-                if (bytes && decode_to_scratch(bytes)) {
-                    downscale_460(s_scratch, s_thumb_pixels[slot],
-                                  IMAGE_THUMB_W, IMAGE_THUMB_H);
+                if (bytes && decode_thumb_image(bytes, s_thumb_pixels[slot],
+                                                IMAGE_THUMB_W, IMAGE_THUMB_H)) {
                     ok = true;
                 }
             }

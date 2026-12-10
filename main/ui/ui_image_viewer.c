@@ -918,7 +918,7 @@ static void full_image_cb(const uint8_t *pixels, uint16_t w, uint16_t h,
         s_full_switch_dir = 0;
         const char *text = "图片读取失败";
         if (error == IMAGE_ERROR_BUSY) text = "SD 卡忙，请稍后重试";
-        else if (error == IMAGE_ERROR_SIZE) text = "图片尺寸需为460x460";
+        else if (error == IMAGE_ERROR_SIZE) text = "图片尺寸不受支持";
         else if (error == IMAGE_ERROR_FORMAT) text = "图片格式不支持";
         set_label(s_full_status, text);
         controls_show();

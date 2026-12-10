@@ -8,8 +8,10 @@
  * - 大缓冲在首次使用时一次性从 PSRAM 分配并复用，绝不按图片数量或单张
  *   图片重复分配；文件名表有固定上限，超出时设置 truncated，不能假装
  *   已经列出全部文件。
- * - 只接受 460x460 JPEG（用户按导出说明制作）。尺寸不符、文件过大或
- *   解码失败时回调 ok=false，由 UI 显示占位/错误，绝不伪造图片。
+ * - 460x460 JPEG 走直接解码快路径；其他尺寸（最大 1920x1080）先原生
+ *   解码再缩放：全屏等比装入 460x460 并留黑边，缩略图中心裁切填满。
+ *   超过原生解码上限、文件过大或解码失败时回调 ok=false，由 UI 显示
+ *   占位/错误，绝不伪造图片。
  * - 缩略图请求采用“每槽位最新请求”模型而不是无界队列：快速滚动时旧
  *   请求可以被新 token 丢弃，不会为每个文件创建任务或堆积内存。
  */
@@ -37,10 +39,10 @@ typedef enum {
 #define IMAGE_THUMB_H          100U  /**< 总览网格缩略图高度 */
 #define IMAGE_HOME_W           148U  /**< 首页卡片预览宽度 */
 #define IMAGE_HOME_H           148U  /**< 首页卡片预览高度 */
-#define IMAGE_FULL_W           460U  /**< 全屏图片要求宽度 */
-#define IMAGE_FULL_H           460U  /**< 全屏图片要求高度 */
-#define IMAGE_FULL_PAD_W       464U  /**< JPEG 解码输出按 16 对齐后的宽度 */
-#define IMAGE_FULL_PAD_H       464U  /**< JPEG 解码输出按 16 对齐后的高度 */
+#define IMAGE_FULL_W           460U  /**< 全屏可见区域宽度（等比装入） */
+#define IMAGE_FULL_H           460U  /**< 全屏可见区域高度（等比装入） */
+#define IMAGE_FULL_PAD_W       464U  /**< 显示缓冲按 16 对齐后的宽度 */
+#define IMAGE_FULL_PAD_H       464U  /**< 显示缓冲按 16 对齐后的高度 */
 #define IMAGE_FULL_BYTES       (IMAGE_FULL_PAD_W * IMAGE_FULL_PAD_H * 2U)
 #define IMAGE_MAX_THUMB_SLOTS  32U   /**< UI 网格同时存在的缩略图槽位上限 */
 #define IMAGE_JPEG_MAX_BYTES   (2U * 1024U * 1024U) /**< 单张 JPEG 输入上限 */
@@ -57,7 +59,7 @@ typedef enum {
     IMAGE_ERROR_NONE = 0,
     IMAGE_ERROR_READ,    /**< 打开/读取失败 */
     IMAGE_ERROR_BUSY,    /**< SD 卡忙/正在重挂载，稍后重试 */
-    IMAGE_ERROR_SIZE,    /**< 不是 460x460 */
+    IMAGE_ERROR_SIZE,    /**< 图片尺寸不受支持/超过原生解码上限 */
     IMAGE_ERROR_FORMAT,  /**< JPEG 解码失败（如 progressive/损坏） */
 } image_error_t;
 
@@ -80,7 +82,8 @@ typedef struct {
     /** 网格缩略图；slot 由 UI 指定，token 用于丢弃过期解码。 */
     void (*thumbnail)(uint32_t slot, const uint8_t *pixels, uint16_t w,
                       uint16_t h, uint32_t token, bool ok, void *ctx);
-    /** 全屏图；pixels 为 464x464 RGB565，页面裁剪右侧/下侧 4 像素。 */
+    /** 全屏图；pixels 为 464x464 RGB565 显示缓冲。非 460x460 图片已
+     *  等比装入 460x460 并留黑边；页面裁剪右侧/下侧 4 像素。 */
     void (*full_image)(const uint8_t *pixels, uint16_t w, uint16_t h,
                        image_folder_t folder, uint32_t index, const char *name,
                        uint32_t token, bool ok, image_error_t error, void *ctx);
