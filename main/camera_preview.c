@@ -4,10 +4,10 @@
  *
  * 预览链路：
  *   OV5647 RAW8 800x800@50 -> MIPI CSI 2-lane -> CSI DMA/ISP 800x800
- *   -> PPA 中心裁切 640x640 并缩放 460x460 -> LVGL canvas（只切换缓冲指针）。
+ *   -> PPA 中心 736x736 精确缩放 460x460 -> LVGL canvas（只切换缓冲指针）。
  *
  * 拍照链路：
- *   OV5647 RAW10 1920x1080@30 -> CSI DMA(ISP crop 1080x1080)
+ *   OV5647 RAW10 1920x1080@30 -> CSI DMA/ISP 1920x1080
  *   -> P4 硬件 JPEG -> SD 分块写入。
  *
  * 音视频策略：进入拍照页时复用视频播放的 music_player_adapter_pause()
@@ -53,16 +53,18 @@
 static const char *TAG = "camera_preview";
 
 /* ---- 预览几何 --------------------------------------------------------- */
-/* 与已验证可工作的 esp-who 工程保持一致：OV5647 使用 800x800 RAW8。 */
+/* OV5647 使用 800x800 RAW8。注意 PPA 的缩放因子只有 1/16 精度：
+ * ppa_srm.c 会把 float scale 截成 int+frag（`& 0xF`），
+ *   460/800 = 0.575 → 9/16 = 0.5625 → 硬件只写出 450x450，
+ * 右侧/下侧就会留下 10 px 黑边（旧的 640 裁切是 11/16，会留 20 px）。
+ * 这里取中心 736x736：736 * 10/16 = 460 恰好整数，0.625 可精确表示，
+ * PPA 输出正好铺满 460x460；736/800 仍保留 92% 的取景视野。 */
 #define PREVIEW_SENSOR_W          800
 #define PREVIEW_SENSOR_H          800
-#define PREVIEW_CROP_X            80
-#define PREVIEW_CROP_Y            80
-#define PREVIEW_CROP_W            640
-#define PREVIEW_CROP_H            640
-/* 预览不在 ISP 里裁切：CSI/ISP 都按 sensor 全宽 800x640 出帧，PPA 再
- * 取中心 640x640 并缩放。这样 CSI 的帧尺寸与 sensor 输出一致，避免
- * ISP crop 输出尺寸与 CSI DMA 帧尺寸不一致时收不到完整帧。 */
+#define PREVIEW_CROP_W            736
+#define PREVIEW_CROP_H            736
+#define PREVIEW_CROP_X            ((PREVIEW_SENSOR_W - PREVIEW_CROP_W) / 2)
+#define PREVIEW_CROP_Y            ((PREVIEW_SENSOR_H - PREVIEW_CROP_H) / 2)
 #define PREVIEW_RAW_W             PREVIEW_SENSOR_W
 #define PREVIEW_RAW_H             PREVIEW_SENSOR_H
 #define PREVIEW_OUT_W             460
@@ -72,12 +74,10 @@ static const char *TAG = "camera_preview";
 #define PREVIEW_OUT_BUFFERS       3
 
 /* ---- 拍照几何 --------------------------------------------------------- */
+/* 照片保存整幅 1920x1080（不再裁成 1080x1080）；预览与照片构图不要求
+ * 一致，屏幕只负责取景参考，优先保证照片分辨率和画质。 */
 #define STILL_SENSOR_W            1920
 #define STILL_SENSOR_H            1080
-#define STILL_CROP_W              1080
-#define STILL_CROP_H              1080
-#define STILL_CROP_X              ((STILL_SENSOR_W - STILL_CROP_W) / 2)
-#define STILL_CROP_Y              ((STILL_SENSOR_H - STILL_CROP_H) / 2)
 #define STILL_JPEG_QUALITY        85
 #define STILL_JPEG_BUF_BYTES      (2U * 1024U * 1024U)
 
@@ -126,6 +126,9 @@ static size_t s_csi_buf_bytes;
 /* ---- 预览管线 ---- */
 static esp_cam_ctlr_handle_t s_csi;
 static isp_proc_handle_t s_isp;
+/* 只有真正 enable 过 crop 才调用 disable，避免 ISP 驱动反复打印
+ * "crop isn't enabled yet"（预览已不使用 ISP crop）。 */
+static bool s_isp_crop_enabled;
 static ppa_client_handle_t s_ppa;
 static esp_ldo_channel_handle_t s_mipi_ldo;
 static size_t s_alloc_align = 128;
@@ -315,7 +318,10 @@ static void isp_release(void)
 {
     if (!s_isp) return;
     /* 先撤销子模块，再复位 ISP FSM。未启用的子模块返回错误可忽略。 */
-    (void)esp_isp_crop_disable(s_isp);
+    if (s_isp_crop_enabled) {
+        (void)esp_isp_crop_disable(s_isp);
+        s_isp_crop_enabled = false;
+    }
     (void)esp_isp_color_disable(s_isp);
     (void)esp_isp_ccm_disable(s_isp);
     (void)esp_isp_demosaic_disable(s_isp);
@@ -471,6 +477,7 @@ static esp_err_t csi_isp_start(const esp_cam_sensor_format_t *fmt,
         ret = esp_isp_crop_configure(s_isp, &crop);
         if (ret == ESP_OK) ret = esp_isp_crop_enable(s_isp);
         if (ret != ESP_OK) return ret;
+        s_isp_crop_enabled = true;
     }
 
     ret = esp_isp_enable(s_isp);
@@ -722,7 +729,7 @@ static void process_preview_frames(void)
 static bool still_capture_frame(void **frame_out)
 {
     *frame_out = NULL;
-    const size_t bytes = STILL_CROP_W * STILL_CROP_H * 2U;
+    const size_t bytes = STILL_SENSOR_W * STILL_SENSOR_H * 2U;
     uint8_t *frame = alloc_psram(bytes);
     if (!frame) return false;
 
@@ -744,11 +751,10 @@ static bool still_capture_frame(void **frame_out)
     esp_err_t ret = esp_cam_sensor_set_format(s_sensor, s_still_fmt);
     if (ret == ESP_OK) {
         ret = csi_isp_start(s_still_fmt,
-                            STILL_CROP_W, STILL_CROP_H,
                             STILL_SENSOR_W, STILL_SENSOR_H,
-                            STILL_CROP_X, STILL_CROP_Y,
-                            STILL_CROP_W, STILL_CROP_H,
-                            true,
+                            STILL_SENSOR_W, STILL_SENSOR_H,
+                            0, 0, 0, 0,
+                            false,
                             ISP_COLOR_RAW10);
     }
     if (ret == ESP_OK) {
@@ -875,15 +881,15 @@ static esp_err_t encode_and_save(const uint8_t *frame)
     }
 
     const jpeg_encode_cfg_t cfg = {
-        .width = STILL_CROP_W,
-        .height = STILL_CROP_H,
+        .width = STILL_SENSOR_W,
+        .height = STILL_SENSOR_H,
         .src_type = JPEG_ENCODE_IN_FORMAT_RGB565,
         .sub_sample = JPEG_DOWN_SAMPLING_YUV422,
         .image_quality = STILL_JPEG_QUALITY,
     };
     uint32_t jpg_size = 0;
     ret = jpeg_encoder_process(enc, &cfg, frame,
-                               STILL_CROP_W * STILL_CROP_H * 2U,
+                               STILL_SENSOR_W * STILL_SENSOR_H * 2U,
                                jpg, (uint32_t)jpg_cap, &jpg_size);
     (void)jpeg_del_encoder_engine(enc);
     if (ret == ESP_OK) ret = write_photo(jpg, jpg_size);
