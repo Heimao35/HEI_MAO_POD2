@@ -8,11 +8,11 @@
  *
  * IO28：模块 10 kΩ 下拉，P4 内部约 45 kΩ 上拉，插入约 0.6 V。不要加
  * 4.7–10 kΩ 外部上拉，否则分压会进入不确定区。
- * IO27：模块 CLK，方向/频率未知。实测在内部弱下拉时模块仍把它驱动为
- * 高（开机日志 IO27=1），且同一轮启动 SCCB 初始化成功，说明它不是
- * “高电平关断”的 PWDN/EN 别名。现保持输入 + 内部弱上拉（约 45 kΩ），
- * 既不会和模块输出形成强驱动冲突，也避免引脚悬空。若确认是时钟输入，
- * 再改为 LEDC 输出。
+ * IO27：已确认是模块的时钟输入相关引脚，外部上拉/下拉会改变模块状态；
+ * 硬件已断开该脚与系统的连接。固件不再配置、上拉/下拉或驱动 IO27，
+ * 保持芯片复位后的默认输入状态，避免再次干扰模块时钟。
+ * IO29：模块 GPIO1，疑为 RESETB（低有效），外部 10 kΩ 上拉。
+ * 初始化 I2C 前先开漏拉低 10 ms 再释放，释放后等待 20 ms 才访问 SCCB。
  * IO30/31：PDM 麦克风，留给后续阶段。
  */
 #include "camera_module.h"
@@ -35,7 +35,9 @@
 static const char *TAG = "camera_module";
 
 #define CAMERA_DETECT_GPIO        GPIO_NUM_28
-#define CAMERA_AF_CLK_GPIO        GPIO_NUM_27
+#define CAMERA_RESET_GPIO         GPIO_NUM_29
+#define CAMERA_RESET_LOW_MS       10U
+#define CAMERA_RESET_SETTLE_MS    20U
 #define CAMERA_PREVIEW_FMT_NAME   "MIPI_2lane_24Minput_RAW8_800x800_50fps"
 #define CAMERA_STILL_FMT_NAME     "MIPI_2lane_24Minput_RAW10_1920x1080_30fps"
 
@@ -248,6 +250,50 @@ fail:
     return ret;
 }
 
+/* 模块 GPIO1 飞线到 IO29，用户怀疑它是 OV5647 的 RESETB（低有效），
+ * 线路上有 10 kΩ 外部上拉。这里用开漏输出断言低电平：即使该脚实际是
+ * 模块输出，P4 也不会主动驱动高电平与它对推；释放后改回输入，由外部
+ * 上拉恢复高电平。OV5647 要求 RESETB 释放后至少 20 ms 才能访问 SCCB，
+ * 因此脉冲后等待 settle 再让上层开始 I2C 探测。 */
+static void camera_hw_reset(void)
+{
+    const gpio_config_t assert_cfg = {
+        .pin_bit_mask = 1ULL << CAMERA_RESET_GPIO,
+        .mode = GPIO_MODE_OUTPUT_OD,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    esp_err_t ret = gpio_config(&assert_cfg);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Camera reset GPIO assert config failed: %s",
+                 esp_err_to_name(ret));
+        return;
+    }
+    gpio_set_level(CAMERA_RESET_GPIO, 0);
+    vTaskDelay(pdMS_TO_TICKS(CAMERA_RESET_LOW_MS));
+    /* 开漏输出 1 = 高阻释放，由外部 10 kΩ 上拉拉高。 */
+    gpio_set_level(CAMERA_RESET_GPIO, 1);
+
+    const gpio_config_t release_cfg = {
+        .pin_bit_mask = 1ULL << CAMERA_RESET_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        /* 外部 10 kΩ 已上拉；内部上下拉都关掉，避免和外部电阻分压。 */
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ret = gpio_config(&release_cfg);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Camera reset GPIO release config failed: %s",
+                 esp_err_to_name(ret));
+    }
+    vTaskDelay(pdMS_TO_TICKS(CAMERA_RESET_SETTLE_MS));
+    ESP_LOGI(TAG, "Camera reset on IO29: %u ms low, released, IO29=%d",
+             (unsigned)CAMERA_RESET_LOW_MS,
+             gpio_get_level(CAMERA_RESET_GPIO));
+}
+
 esp_err_t camera_module_init(void)
 {
     if (atomic_exchange(&s_initialized, true)) return ESP_OK;
@@ -263,27 +309,22 @@ esp_err_t camera_module_init(void)
     esp_err_t ret = gpio_config(&detect_cfg);
     if (ret != ESP_OK) return ret;
 
-    const gpio_config_t af_clk_cfg = {
-        .pin_bit_mask = 1ULL << CAMERA_AF_CLK_GPIO,
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    ret = gpio_config(&af_clk_cfg);
-    if (ret != ESP_OK) return ret;
-
-    ESP_LOGI(TAG, "Boot levels: IO28=%d IO27=%d",
-             gpio_get_level(CAMERA_DETECT_GPIO), gpio_get_level(CAMERA_AF_CLK_GPIO));
+    /* IO27（模块 CLK 输入）硬件已断开，固件不再对它做任何配置或驱动，
+     * 保持复位默认的输入状态，避免内部上下拉再次影响模块时钟状态。 */
+    const int detect_level = gpio_get_level(CAMERA_DETECT_GPIO);
+    ESP_LOGI(TAG, "Boot level: IO28=%d", detect_level);
 
     /* 开机只读一次；模块插入/拔出后不再重新检测。 */
-    if (gpio_get_level(CAMERA_DETECT_GPIO) != 0) {
+    if (detect_level != 0) {
         ESP_LOGI(TAG, "No camera module at boot; camera entry stays hidden");
         atomic_store(&s_present, false);
         atomic_store(&s_type, CAMERA_MODULE_NONE);
         return ESP_OK;
     }
-    /* 等模块板载振荡器/电源稳定后再做唯一一次 SCCB 初始化。 */
+    /* 模块 GPIO1→IO29 疑为 RESETB：先做一次硬件复位（低 10 ms 后释放，
+     * 已在上方等待 20 ms settle），再等板载振荡器/电源稳定，最后做唯一
+     * 一次 SCCB 初始化。 */
+    camera_hw_reset();
     vTaskDelay(pdMS_TO_TICKS(100));
 
     /* 一次开机内允许有限重试：模块 3.3 V/板载稳压器/晶振从冷启动到
