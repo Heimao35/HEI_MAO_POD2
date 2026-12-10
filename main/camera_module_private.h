@@ -18,6 +18,14 @@ esp_cam_sensor_device_t *camera_module_sensor(void);
 const esp_cam_sensor_format_t *camera_module_preview_format(void);
 const esp_cam_sensor_format_t *camera_module_still_format(void);
 
+/**
+ * @brief 传感器 SCCB 无响应时做一次使能周期（IO29），确认 0x36 重新 ACK。
+ *
+ * 用于预览停流/重新进入时写寄存器失败的自愈；成功后调用方需要重新
+ * esp_cam_sensor_set_format() 写回格式。
+ */
+esp_err_t camera_module_recover(void);
+
 #ifdef __cplusplus
 }
 #endif

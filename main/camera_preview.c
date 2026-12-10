@@ -267,16 +267,18 @@ static esp_err_t sensor_open(void)
     return esp_cam_sensor_set_format(s_sensor, s_preview_fmt);
 }
 
-static void sensor_close(void)
+static esp_err_t sensor_close(void)
 {
+    esp_err_t ret = ESP_OK;
     /* sensor 句柄由 camera_module 持有到本轮开机结束；停止预览只停流。 */
     if (s_sensor) {
         int off = 0;
-        (void)esp_cam_sensor_ioctl(s_sensor, ESP_CAM_SENSOR_IOC_S_STREAM, &off);
+        ret = esp_cam_sensor_ioctl(s_sensor, ESP_CAM_SENSOR_IOC_S_STREAM, &off);
     }
     s_sensor = NULL;
     s_preview_fmt = NULL;
     s_still_fmt = NULL;
+    return ret;
 }
 
 static esp_err_t alloc_preview_outputs(void)
@@ -491,7 +493,11 @@ static bool csi_isp_stop(void)
 {
     if (s_sensor) {
         int off = 0;
-        (void)esp_cam_sensor_ioctl(s_sensor, ESP_CAM_SENSOR_IOC_S_STREAM, &off);
+        esp_err_t stream_ret =
+            esp_cam_sensor_ioctl(s_sensor, ESP_CAM_SENSOR_IOC_S_STREAM, &off);
+        if (stream_ret != ESP_OK)
+            ESP_LOGW(TAG, "Sensor stream off failed: %s",
+                     esp_err_to_name(stream_ret));
     }
     if (s_csi) {
         esp_err_t ret = esp_cam_ctlr_stop(s_csi);
@@ -942,8 +948,10 @@ static void start_preview(void)
     if (!camera_pause_music()) goto abort;
     if (atomic_load(&s_stop_requested)) goto abort;
 
-    if (sensor_open() != ESP_OK) goto fail;
-    if (preview_pipeline_open() != ESP_OK) goto fail;
+    esp_err_t open_ret = sensor_open();
+    if (open_ret != ESP_OK) goto fail;
+    open_ret = preview_pipeline_open();
+    if (open_ret != ESP_OK) goto fail;
 
     atomic_store(&s_state, CAMERA_PREVIEW_STREAMING);
     ESP_LOGI(TAG, "Preview streaming: PSRAM free %u B",
@@ -953,6 +961,24 @@ static void start_preview(void)
 fail:
     preview_pipeline_close();
     sensor_close();
+    /* 传感器可能在流式传输期间 SCCB 挂死，软件复位写不进去。GPIO1 已
+     * 确认是模块使能脚，这里做一次使能周期 + 重新确认 PID 可读，然后
+     * 重试一次完整打开；避免退出再进入拍照页就永久“相机不可用”。
+     * 纯内存/CSI 资源失败（NO_MEM）不做硬件周期，重试也没有意义。 */
+    if (open_ret != ESP_ERR_NO_MEM &&
+        !atomic_load(&s_stop_requested) &&
+        camera_module_recover() == ESP_OK &&
+        !atomic_load(&s_stop_requested)) {
+        ESP_LOGW(TAG, "Retrying preview start after camera recovery");
+        if (sensor_open() == ESP_OK && preview_pipeline_open() == ESP_OK) {
+            atomic_store(&s_state, CAMERA_PREVIEW_STREAMING);
+            ESP_LOGI(TAG, "Preview streaming after recovery: PSRAM free %u B",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+            return;
+        }
+        preview_pipeline_close();
+        sensor_close();
+    }
     atomic_store(&s_state, CAMERA_PREVIEW_ERROR);
 abort:
     camera_resume_music();
@@ -963,7 +989,14 @@ abort:
 static void stop_preview(void)
 {
     preview_pipeline_close();
-    sensor_close();
+    esp_err_t stream_ret = sensor_close();
+    if (stream_ret != ESP_OK) {
+        /* 停流失败说明传感器 SCCB 已不响应；主动做一次使能周期，让下次
+         * 进入拍照模式时可以重新初始化，而不是一直停在“相机不可用”。 */
+        ESP_LOGW(TAG, "Sensor stream off failed on exit: %s",
+                 esp_err_to_name(stream_ret));
+        (void)camera_module_recover();
+    }
     camera_resume_music();
     atomic_store(&s_state, CAMERA_PREVIEW_IDLE);
     atomic_store(&s_stop_requested, false);
