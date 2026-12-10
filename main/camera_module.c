@@ -39,6 +39,9 @@ static const char *TAG = "camera_module";
 #define CAMERA_RESET_GPIO         GPIO_NUM_29
 #define CAMERA_RESET_LOW_MS       10U
 #define CAMERA_RESET_SETTLE_MS    20U
+/* ov5647_set_format() 的 reset 表在软件复位后只等 10 ms 就开始写整张
+ * 格式表；偶发传感器还没准备好就 NACK。这里再补 10 ms。 */
+#define CAMERA_SW_RESET_EXTRA_MS  10U
 #define CAMERA_PREVIEW_FMT_NAME   "MIPI_2lane_24Minput_RAW8_800x800_50fps"
 #define CAMERA_STILL_FMT_NAME     "MIPI_2lane_24Minput_RAW10_1920x1080_30fps"
 
@@ -76,7 +79,14 @@ static esp_err_t raw_sccb_transmit(esp_sccb_io_t *handle, const uint8_t *write_b
 {
     (void)handle;
     if (!s_sensor_dev) return ESP_ERR_INVALID_STATE;
-    return i2c_master_transmit(s_sensor_dev, write_buffer, write_size, xfer_timeout_ms);
+    esp_err_t ret = i2c_master_transmit(s_sensor_dev, write_buffer, write_size, xfer_timeout_ms);
+    /* 软件复位 0x0103=1 成功后额外等待，给 OV5647 内部复位留足时间；
+     * 驱动 reset 表随后还有自己的 10 ms delay，合计约 20 ms。 */
+    if (ret == ESP_OK && write_buffer && write_size >= 3 &&
+        write_buffer[0] == 0x01 && write_buffer[1] == 0x03 && write_buffer[2] == 0x01) {
+        vTaskDelay(pdMS_TO_TICKS(CAMERA_SW_RESET_EXTRA_MS));
+    }
+    return ret;
 }
 
 static esp_err_t raw_sccb_receive_v16(esp_sccb_io_t *handle, uint8_t *read_buffer,

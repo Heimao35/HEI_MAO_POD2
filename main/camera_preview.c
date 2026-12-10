@@ -986,7 +986,15 @@ static void capture_still(void)
     preview_pipeline_close();
 
     void *frame = NULL;
-    const bool got = still_capture_frame(&frame);
+    bool got = still_capture_frame(&frame);
+    if (!got && !atomic_load(&s_stop_requested)) {
+        /* 切 1920x1080 时传感器偶发 SCCB NACK/挂死；做一次使能周期恢复
+         * 后重试整次拍照，避免快门偶尔直接变成“相机不可用”。 */
+        ESP_LOGW(TAG, "Still capture failed; attempting camera recovery and retry");
+        if (camera_module_recover() == ESP_OK && !atomic_load(&s_stop_requested)) {
+            got = still_capture_frame(&frame);
+        }
+    }
     /* 如果锁屏/退出发生在取景阶段，取消编码，避免硬件 JPEG 与锁屏
      * MJPEG 同时启动；已经进入编码的短窗口由后续 stop 等待收尾。 */
     esp_err_t ret;
@@ -1003,6 +1011,18 @@ static void capture_still(void)
     if (!atomic_load(&s_stop_requested)) {
         esp_err_t restore = esp_cam_sensor_set_format(s_sensor, s_preview_fmt);
         if (restore == ESP_OK) restore = preview_pipeline_open();
+        if (restore != ESP_OK && !atomic_load(&s_stop_requested)) {
+            /* 拍照过程中的 SCCB 挂死可能连带让预览恢复失败；同样先做
+             * 一次使能周期恢复，再重试一次恢复。 */
+            ESP_LOGW(TAG, "Preview restore failed (%s); attempting camera recovery",
+                     esp_err_to_name(restore));
+            preview_pipeline_close();
+            if (camera_module_recover() == ESP_OK &&
+                !atomic_load(&s_stop_requested)) {
+                restore = esp_cam_sensor_set_format(s_sensor, s_preview_fmt);
+                if (restore == ESP_OK) restore = preview_pipeline_open();
+            }
+        }
         if (restore == ESP_OK) {
             atomic_store(&s_state, CAMERA_PREVIEW_STREAMING);
         } else {
