@@ -80,6 +80,10 @@ static const char *TAG = "camera_preview";
 #define STILL_SENSOR_H            1080
 #define STILL_JPEG_QUALITY        85
 #define STILL_JPEG_BUF_BYTES      (2U * 1024U * 1024U)
+/* 从 800x800 预览切到 1920x1080 拍照时，set_format 会软件复位传感器，
+ * AE/增益需要若干帧才收敛；直接取第一帧会得到全黑照片。先跳过约 20 帧
+ * （30fps 下约 0.67 s）再取图。 */
+#define STILL_SKIP_FRAMES         20U
 
 /* PPA 方向/颜色修正：实物方向确认后只改这里。 */
 #define CAMERA_PREVIEW_ROTATION   PPA_SRM_ROTATION_ANGLE_0
@@ -122,6 +126,9 @@ static QueueHandle_t s_csi_done_q;
 static void *s_csi_bufs[PREVIEW_RAW_BUFFERS];
 static unsigned s_csi_buf_count;
 static size_t s_csi_buf_bytes;
+/* 拍照切到 1920x1080 后跳过前若干帧（AE/增益收敛）。只在 ISR 里递减，
+ * worker 启动前设置；使用 volatile 避免在 ISR 中调用非 IRAM 的原子库。 */
+static volatile uint32_t s_still_skip_frames;
 
 /* ---- 预览管线 ---- */
 static esp_cam_ctlr_handle_t s_csi;
@@ -250,6 +257,13 @@ static bool IRAM_ATTR camera_trans_finished(esp_cam_ctlr_handle_t handle,
      * 不能送进 PPA/JPEG，也不能回收到 free 队列。 */
     if (!csi_buffer_is_ours(trans->buffer)) return false;
     atomic_fetch_add(&s_csi_done_count, 1);
+    /* 1920x1080 拍照启动初期丢弃若干帧，等 AE/增益稳定后再把帧交给
+     * JPEG；否则第一帧通常是全黑。缓冲立即归还，CSI 可以继续下一帧。 */
+    if (s_still_skip_frames) {
+        --s_still_skip_frames;
+        if (s_csi_free_q) xQueueSendFromISR(s_csi_free_q, &trans->buffer, &woken);
+        return woken == pdTRUE;
+    }
     if (xQueueSendFromISR(s_csi_done_q, &trans->buffer, &woken) != pdTRUE) {
         /* done 队列满：直接丢弃这一帧并归还缓冲，避免阻塞 CSI。 */
         if (s_csi_free_q) xQueueSendFromISR(s_csi_free_q, &trans->buffer, &woken);
@@ -748,6 +762,8 @@ static bool still_capture_frame(void **frame_out)
     s_csi_buf_count = 1;
     s_csi_buf_bytes = bytes;
 
+    /* 切到 1920x1080 后先丢帧，等 AE/增益收敛；否则第一帧全黑。 */
+    s_still_skip_frames = STILL_SKIP_FRAMES;
     esp_err_t ret = esp_cam_sensor_set_format(s_sensor, s_still_fmt);
     if (ret == ESP_OK) {
         ret = csi_isp_start(s_still_fmt,
@@ -768,6 +784,8 @@ static bool still_capture_frame(void **frame_out)
         got = xQueueReceive(done_q, &done, pdMS_TO_TICKS(2000)) == pdTRUE && done == frame;
     }
     const bool csi_released = csi_isp_stop();
+    /* CSI 已停止，清掉可能剩余的丢帧计数，避免影响随后恢复的预览。 */
+    s_still_skip_frames = 0;
     vQueueDelete(free_q);
     vQueueDelete(done_q);
     s_csi_bufs[0] = NULL;
@@ -776,8 +794,9 @@ static bool still_capture_frame(void **frame_out)
 
     if (!csi_released) {
         /* CSI 控制器可能仍在写这块 frame；既不能释放也不能交给调用方。
-         * 这里泄漏这一块（约 2.3 MB），等 start_preview() 重试删除 CSI
-         * 成功后再恢复正常流程，优先保证不出现 use-after-free。 */
+         * 这里泄漏这一块（1920x1080x2 ≈ 4.15 MB），等 start_preview()
+         * 重试删除 CSI 成功后再恢复正常流程，优先保证不出现
+         * use-after-free。 */
         ESP_LOGE(TAG, "CSI still active after still capture; frame buffer retained");
         return false;
     }
@@ -804,6 +823,14 @@ static void make_photo_stem(char *out, size_t cap)
     }
 }
 
+/* FatFs 的磁盘级错误（区别于文件不存在/重名等逻辑错误）。写照片时一旦
+ * 出现，说明 SD 卡/主机链路已经不可靠，继续操作只会连累其它读写。 */
+static bool fatfs_is_disk_error(FRESULT fr)
+{
+    return fr == FR_DISK_ERR || fr == FR_INT_ERR ||
+           fr == FR_NOT_READY || fr == FR_TIMEOUT;
+}
+
 static esp_err_t write_photo(const uint8_t *data, size_t size)
 {
     if (!sd_card_is_mounted()) return ESP_ERR_INVALID_STATE;
@@ -811,6 +838,17 @@ static esp_err_t write_photo(const uint8_t *data, size_t size)
 
     FIL *fil = heap_caps_calloc(1, sizeof(FIL), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!fil) {
+        sd_card_io_unlock();
+        return ESP_ERR_NO_MEM;
+    }
+    /* 当前 1920x1080 JPEG 用整段 f_write 时，FatFs 会把多个 512 字节扇区
+     * 合并成一次多块 CMD25；在本板（两张不同 SD 卡都复现）该路径会在数据
+     * 阶段等满 SDMMC 的 5 s 写超时。改用片内 512B 暂存并每次 f_write
+     * 512B，强制走单块 CMD24，先保证照片能保存；后续再单独查多块写/PSRAM
+     * 源缓冲的问题。 */
+    uint8_t *stage = heap_caps_malloc(512, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+    if (!stage) {
+        heap_caps_free(fil);
         sd_card_io_unlock();
         return ESP_ERR_NO_MEM;
     }
@@ -822,6 +860,7 @@ static esp_err_t write_photo(const uint8_t *data, size_t size)
     char tmp_vfs[256];
     char tmp_fat[256];
     FRESULT fr = FR_INT_ERR;
+    bool disk_error = false;
     unsigned suffix = 0;
     FILINFO fi;
     for (; suffix < 100; ++suffix) {
@@ -837,9 +876,12 @@ static esp_err_t write_photo(const uint8_t *data, size_t size)
             fr = FR_INVALID_NAME;
             break;
         }
-        if (f_stat(fat, &fi) == FR_OK) continue; /* 同一秒已有照片 */
+        FRESULT stat_fr = f_stat(fat, &fi);
+        if (stat_fr == FR_OK) continue; /* 同一秒已有照片 */
+        if (fatfs_is_disk_error(stat_fr)) disk_error = true;
         fr = f_open(fil, tmp_fat, FA_WRITE | FA_CREATE_NEW);
         if (fr == FR_OK) break;
+        if (fatfs_is_disk_error(fr)) disk_error = true;
         if (fr != FR_EXIST) break;
     }
 
@@ -847,18 +889,54 @@ static esp_err_t write_photo(const uint8_t *data, size_t size)
     if (fr != FR_OK) {
         ret = ESP_FAIL;
     } else {
-        UINT written = 0;
-        fr = f_write(fil, data, (UINT)size, &written);
-        if (fr != FR_OK || written != (UINT)size) ret = ESP_FAIL;
-        if (ret == ESP_OK && f_sync(fil) != FR_OK) ret = ESP_FAIL;
-        if (f_close(fil) != FR_OK && ret == ESP_OK) ret = ESP_FAIL;
-        if (ret == ESP_OK) {
-            if (f_rename(tmp_fat, fat) != FR_OK) ret = ESP_FAIL;
+        size_t off = 0;
+        while (off < size) {
+            size_t chunk = size - off;
+            if (chunk > 512U) chunk = 512U;
+            memcpy(stage, data + off, chunk);
+            UINT written = 0;
+            fr = f_write(fil, stage, (UINT)chunk, &written);
+            if (fr != FR_OK || written != (UINT)chunk) {
+                ESP_LOGE(TAG, "Photo write failed at %u/%u: fr=%d written=%u",
+                         (unsigned)off, (unsigned)size, (int)fr, (unsigned)written);
+                if (fatfs_is_disk_error(fr)) disk_error = true;
+                ret = ESP_FAIL;
+                break;
+            }
+            off += chunk;
         }
-        if (ret != ESP_OK) (void)f_unlink(tmp_fat);
+        if (ret == ESP_OK) {
+            FRESULT sync_fr = f_sync(fil);
+            if (sync_fr != FR_OK) {
+                if (fatfs_is_disk_error(sync_fr)) disk_error = true;
+                ret = ESP_FAIL;
+            }
+        }
+        FRESULT close_fr = f_close(fil);
+        if (close_fr != FR_OK && ret == ESP_OK) {
+            if (fatfs_is_disk_error(close_fr)) disk_error = true;
+            ret = ESP_FAIL;
+        }
+        if (ret == ESP_OK) {
+            FRESULT rename_fr = f_rename(tmp_fat, fat);
+            if (rename_fr != FR_OK) {
+                if (fatfs_is_disk_error(rename_fr)) disk_error = true;
+                ret = ESP_FAIL;
+            }
+        }
+        if (ret != ESP_OK) {
+            if (fatfs_is_disk_error(f_unlink(tmp_fat))) disk_error = true;
+        }
     }
+    heap_caps_free(stage);
     heap_caps_free(fil);
     sd_card_io_unlock();
+    if (ret != ESP_OK && disk_error) {
+        /* 卡/host 已经卡住；只重试这张照片没有意义，先让 sd_det 任务
+         * 在 SD 锁外卸载并重新挂载（会重新初始化 SDMMC 主机）。 */
+        ESP_LOGW(TAG, "Photo save hit SD disk error; requesting safe remount");
+        sd_card_request_safe_remount();
+    }
     if (ret == ESP_OK) ESP_LOGI(TAG, "Photo saved: %s (%u bytes)", vfs, (unsigned)size);
     return ret;
 }
