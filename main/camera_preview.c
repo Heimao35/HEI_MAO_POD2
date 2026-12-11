@@ -73,6 +73,13 @@ static const char *TAG = "camera_preview";
 #define PREVIEW_FPS               90
 #define PREVIEW_RAW_BUFFERS       3
 #define PREVIEW_OUT_BUFFERS       3
+/* 800x800（2x2 binning）与 1920x1080 的读窗/输出映射不同：两个模式都
+ * 开水平镜像，预览中心会落在照片中心左侧。按窗口中心差 250 调整后实机
+ * 仍有偏差，用户实测把预览 X 读窗左移 500 后取景中心对齐效果可接受。
+ * 若更换模块/镜头后再次偏移，只调整 PREVIEW_WINDOW_X_SHIFT。 */
+#define PREVIEW_WINDOW_X_SHIFT    500
+#define PREVIEW_WINDOW_X_START    (500 - PREVIEW_WINDOW_X_SHIFT)
+#define PREVIEW_WINDOW_X_END      (2623 - PREVIEW_WINDOW_X_SHIFT)
 
 /* ---- 拍照几何 --------------------------------------------------------- */
 /* 照片保存整幅 1920x1080（不再裁成 1080x1080）；预览与照片构图不要求
@@ -563,6 +570,22 @@ static esp_err_t camera_sensor_enable_line_sync(void)
     return ret;
 }
 
+/* 把预览 800x800 模式的 X 读窗左移到与 1920x1080 拍照读窗中心对齐。
+ * set_format() 已写好原始窗口且当前处于停流状态；这里直接覆盖窗口
+ * 起止寄存器（0x3800/01/0x3804/05），不改组件内的格式表。 */
+static esp_err_t camera_sensor_apply_preview_window(void)
+{
+    if (!s_sensor) return ESP_ERR_INVALID_STATE;
+    esp_err_t ret = camera_sensor_write_reg(0x3800, (PREVIEW_WINDOW_X_START >> 8) & 0x0F);
+    if (ret == ESP_OK)
+        ret = camera_sensor_write_reg(0x3801, PREVIEW_WINDOW_X_START & 0xFF);
+    if (ret == ESP_OK)
+        ret = camera_sensor_write_reg(0x3804, (PREVIEW_WINDOW_X_END >> 8) & 0x0F);
+    if (ret == ESP_OK)
+        ret = camera_sensor_write_reg(0x3805, PREVIEW_WINDOW_X_END & 0xFF);
+    return ret;
+}
+
 static void log_sensor_state(void)
 {
     if (!s_sensor) return;
@@ -571,6 +594,7 @@ static void log_sensor_state(void)
         0x4800, /* MIPI control */
         0x3018, /* lane count */
         0x3034, 0x3035, 0x3036, /* PLL */
+        0x3800, 0x3801, 0x3804, 0x3805, /* X readout window */
         0x3808, 0x3809, 0x380A, 0x380B, /* output width/height */
     };
     for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); ++i) {
@@ -587,6 +611,14 @@ static esp_err_t preview_pipeline_open(void)
     if (!s_preview_fmt) return ESP_ERR_INVALID_STATE;
     esp_err_t ret = esp_cam_sensor_set_format(s_sensor, s_preview_fmt);
     if (ret != ESP_OK) return ret;
+
+    /* 预览窗口左移，使预览中心与 1920x1080 照片中心一致。失败只告警，
+     * 后续开流/取帧仍可给出诊断日志。 */
+    ret = camera_sensor_apply_preview_window();
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Preview window override failed: %s",
+                 esp_err_to_name(ret));
+    }
 
     /* DSI 已在 main 中占用 LDO_VO3（2.5 V）供 VDD_MIPI_DPHY；这里用
      * 完全相同的非可调配置再加一次引用，明确保证 CSI PHY 与 DSI 共用
