@@ -184,7 +184,7 @@ typedef enum {
      * 上下滑动方向，新增项只会出现在电子书之后，原有四页的动画方向
      * 与顺序完全不受影响。 */
     UI_MODE_USB_AUDIO,    /**< USB 声卡模式（UAC2 扬声器） */
-    UI_MODE_CAMERA,       /**< 拍照模式（OV5647 实时预览/单张拍照；录像待实现） */
+    UI_MODE_CAMERA,       /**< 拍照模式（OV5647 实时预览/单张拍照） */
     UI_MODE_MAX           /**< 模式总数，用于数组大小 */
 } ui_mode_t;
 

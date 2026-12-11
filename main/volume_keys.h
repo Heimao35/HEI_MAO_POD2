@@ -6,8 +6,8 @@
  * screen_power_init 完成后在 LVGL 锁外调用。无 GPIO ISR、无音频 I/O。
  * 熄屏且音频准备/播放中允许静默调节，不亮屏；无音频时不添加唤醒源。
  *
- * 拍照模式复用同一对按键：GPIO35=快门，GPIO34=拍照/录像切换。
- * 退出拍照页/锁屏后必须恢复 VOLUME_KEYS_MODE_VOLUME，音量值不变。 */
+ * 拍照模式只复用 GPIO35 作为快门；GPIO34 在拍照页不再具有切换/动作
+ * 语义。退出拍照页/锁屏后必须恢复 VOLUME_KEYS_MODE_VOLUME，音量值不变。 */
 esp_err_t volume_keys_init(void);
 
 typedef enum {

@@ -52,7 +52,7 @@ static int scan_key(volume_key_t *key, bool down, TickType_t now, bool single_sh
             key->repeated = now;
             key->repeating = false;
             /* 相机模式一次按下只产生一个事件；清除 armed 直到释放，
-             * 避免 400ms/100ms 连发误触发多次快门或模式切换。 */
+             * 避免 400ms/100ms 连发误触发多次快门。 */
             if (single_shot) key->armed = false;
             return 1;
         }
@@ -92,8 +92,8 @@ static void poll_camera_keys(TickType_t now)
     }
     if (scan_key(&s_keys[0], up, now, true) && s_camera_cb)
         s_camera_cb(CAMERA_KEY_SHUTTER);
-    if (scan_key(&s_keys[1], down, now, true) && s_camera_cb)
-        s_camera_cb(CAMERA_KEY_MODE);
+    /* 录像已移除：GPIO34 在拍照页不再触发拍照/录像切换，也不映射为
+     * 其它动作；两键同按的保险仍在上面处理。 */
     s_pending = 0;
 }
 

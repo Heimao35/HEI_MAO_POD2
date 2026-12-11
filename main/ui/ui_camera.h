@@ -1,6 +1,6 @@
 /**
  * @file ui_camera.h
- * @brief 拍照模式页面（实时预览 + 拍照/录像模式状态）。
+ * @brief 拍照模式页面（实时预览 + 单张拍照）。
  *
  * 页面本身不访问 CSI/ISP/PPA/I2C/SD；camera_preview worker 负责硬件，
  * 本模块只维护 canvas、提示文字和物理按键语义。

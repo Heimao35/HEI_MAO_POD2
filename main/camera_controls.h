@@ -1,9 +1,12 @@
 /**
  * @file camera_controls.h
- * @brief 拍照模式共用的按键/拍摄模式定义。
+ * @brief 拍照模式的物理键事件定义。
  *
  * 这里只放纯枚举，避免 volume_keys、ui_camera 和 camera_preview 之间
  * 互相包含实现头文件。物理键映射在 volume_keys.c 内集中定义。
+ *
+ * 录像功能已从主分支移除：GPIO34 在拍照页不再具有“拍照/录像切换”
+ * 语义；拍照页只使用 GPIO35 快门事件。
  */
 #ifndef CAMERA_CONTROLS_H
 #define CAMERA_CONTROLS_H
@@ -14,15 +17,8 @@ extern "C" {
 
 /** 拍照模式下的物理键事件。 */
 typedef enum {
-    CAMERA_KEY_SHUTTER = 0,   /**< 快门：拍照/开始或停止录像（录像后续实现）。 */
-    CAMERA_KEY_MODE,          /**< 在拍照与录像模式之间切换。 */
+    CAMERA_KEY_SHUTTER = 0,   /**< 快门：拍摄单张照片。 */
 } camera_key_event_t;
-
-/** 拍照页当前拍摄模式。 */
-typedef enum {
-    CAMERA_CAPTURE_PHOTO = 0, /**< 单张拍照。 */
-    CAMERA_CAPTURE_VIDEO,     /**< 录像（本轮只保留状态/UI，录制管线后续实现）。 */
-} camera_capture_mode_t;
 
 #ifdef __cplusplus
 }
