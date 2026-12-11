@@ -87,6 +87,17 @@ static const thumb_kind_info_t s_kinds[THUMB_CACHE_KIND_COUNT] = {
 static bool s_dir_ready[THUMB_CACHE_KIND_COUNT];
 static uint32_t s_dir_generation;
 
+/* 缩略图缓存写盘的 512B 片内暂存。
+ *
+ * 本板对 PSRAM 源的大块 fwrite 会触发 SDMMC 多块 CMD25：卡在 RCV 状态，
+ * 5 s 后 ACMD22 超时（0x107），随后主机 HLE，整张卡掉线。相机保存照片
+ * 时已经用“片内 512B 暂存 + 每次 f_write 512B”绕开；缩略图/首页缓存
+ * 也走同一路径，否则进入相机目录生成新缩略图时会直接触发同一问题。
+ *
+ * 只在 thumb_cache_store() 持有 SD 锁时使用，三种缓存（img/home/vid）
+ * 串行访问，不需要额外互斥。 */
+static uint8_t s_write_stage[512] __attribute__((aligned(4)));
+
 /* ============================ 小工具 ============================ */
 
 static bool make_dir(const char *path)
@@ -241,12 +252,27 @@ void thumb_cache_store(thumb_cache_kind_t kind, const char *source_path,
                 head.key = key;
                 head.source_size = size;
                 head.source_mtime = mtime;
-                bool ok = fwrite(&head, sizeof(head), 1, fp) == 1 &&
-                          fwrite(pixels, 1, info->data_bytes, fp) == info->data_bytes;
+                /* 与照片保存相同的绕行：用片内 512B 暂存分块 fwrite，
+                 * 强制 FatFs 逐扇区写（单块 CMD24），避免 PSRAM 源的大
+                 * 块 fwrite 触发多块 CMD25 超时导致 SD 卡掉线。 */
+                bool ok = fwrite(&head, sizeof(head), 1, fp) == 1;
+                for (size_t off = 0; ok && off < info->data_bytes;) {
+                    size_t chunk = info->data_bytes - off;
+                    if (chunk > sizeof(s_write_stage)) chunk = sizeof(s_write_stage);
+                    memcpy(s_write_stage, pixels + off, chunk);
+                    if (fwrite(s_write_stage, 1, chunk, fp) != chunk) {
+                        ok = false;
+                        break;
+                    }
+                    off += chunk;
+                }
                 if (fclose(fp) != 0) ok = false;
                 /* 掉电/写满留下不完整文件时删除；下次读取本来也会因 CRC
                  * 或长度失败，删除只是避免继续占用卡空间。 */
-                if (!ok) remove(file);
+                if (!ok) {
+                    ESP_LOGW(TAG, "Cache write failed: %s", file);
+                    remove(file);
+                }
             }
         }
     }
