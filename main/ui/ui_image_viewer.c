@@ -119,6 +119,9 @@ static image_scan_result_t s_scan_result = IMAGE_SCAN_OK;
 static bool s_scan_pending;
 static uint32_t s_last_scan_tick;
 static uint32_t s_sd_generation;
+/* 上次进入图片模式时看到的相机目录变化计数；拍照保存后该计数递增，
+ * 下次进入必须重扫一次，否则新照片不在缓存的目录列表里。 */
+static uint32_t s_camera_changes_seen;
 
 static bool s_overview_visible;
 static bool s_overview_transition;
@@ -1065,7 +1068,10 @@ void ui_image_viewer_on_mode_enter(void)
     set_hidden(s_home, false);
     ui_statusbar_set_visible(true);
     s_sd_generation = sd_card_get_generation();
-    if (!s_ready[0] || !s_ready[1] ||
+    const uint32_t camera_changes = image_viewer_camera_change_count();
+    const bool camera_changed = camera_changes != s_camera_changes_seen;
+    s_camera_changes_seen = camera_changes;
+    if (camera_changed || !s_ready[0] || !s_ready[1] ||
         s_generation[0] != s_sd_generation ||
         s_generation[1] != s_sd_generation)
         request_scan();

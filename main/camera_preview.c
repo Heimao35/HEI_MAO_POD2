@@ -26,6 +26,7 @@
 #include "camera_controls.h"
 #include "camera_module.h"
 #include "camera_module_private.h"
+#include "image_viewer.h"
 #include "esp_cam_ctlr.h"
 #include "esp_cam_ctlr_csi.h"
 #include "esp_cam_sensor.h"
@@ -988,7 +989,7 @@ static void capture_still(void)
     void *frame = NULL;
     bool got = still_capture_frame(&frame);
     if (!got && !atomic_load(&s_stop_requested)) {
-        /* 切 1920x1080 时传感器偶发 SCCB NACK/挂死；做一次使能周期恢复
+        /* 切 1920x1080 时传感器偶发 SCCB NACK/挂死；做一次 I2C 总线恢复
          * 后重试整次拍照，避免快门偶尔直接变成“相机不可用”。 */
         ESP_LOGW(TAG, "Still capture failed; attempting camera recovery and retry");
         if (camera_module_recover() == ESP_OK && !atomic_load(&s_stop_requested)) {
@@ -1004,6 +1005,11 @@ static void capture_still(void)
         ret = got ? encode_and_save((const uint8_t *)frame) : ESP_FAIL;
     }
     if (frame) heap_caps_free(frame);
+    if (ret == ESP_OK) {
+        /* 新照片已落盘：通知图片查看器/壁纸选择页下次打开时重扫相机
+         * 目录。这里只递增原子计数，不访问 SD/JPEG/UI。 */
+        image_viewer_note_camera_changed();
+    }
     atomic_store(&s_capture_result, ret == ESP_OK ? 1 : -(int)ret);
 
     /* 恢复预览；若期间收到停止请求，下面的主循环会立即处理 STOP。 */
@@ -1013,7 +1019,7 @@ static void capture_still(void)
         if (restore == ESP_OK) restore = preview_pipeline_open();
         if (restore != ESP_OK && !atomic_load(&s_stop_requested)) {
             /* 拍照过程中的 SCCB 挂死可能连带让预览恢复失败；同样先做
-             * 一次使能周期恢复，再重试一次恢复。 */
+             * 一次 I2C 总线恢复，再重试一次恢复。 */
             ESP_LOGW(TAG, "Preview restore failed (%s); attempting camera recovery",
                      esp_err_to_name(restore));
             preview_pipeline_close();
@@ -1065,10 +1071,10 @@ static void start_preview(void)
 fail:
     preview_pipeline_close();
     sensor_close();
-    /* 传感器可能在流式传输期间 SCCB 挂死，软件复位写不进去。GPIO1 已
-     * 确认是模块使能脚，这里做一次使能周期 + 重新确认 PID 可读，然后
+    /* 传感器可能在流式传输期间 SCCB 挂死，软件复位写不进去。IO27/IO29
+     * 已由硬件固定，这里做一次 I2C 总线复位 + 重新确认 PID 可读，然后
      * 重试一次完整打开；避免退出再进入拍照页就永久“相机不可用”。
-     * 纯内存/CSI 资源失败（NO_MEM）不做硬件周期，重试也没有意义。 */
+     * 纯内存/CSI 资源失败（NO_MEM）不做总线恢复，重试也没有意义。 */
     if (open_ret != ESP_ERR_NO_MEM &&
         !atomic_load(&s_stop_requested) &&
         camera_module_recover() == ESP_OK &&
@@ -1095,8 +1101,8 @@ static void stop_preview(void)
     preview_pipeline_close();
     esp_err_t stream_ret = sensor_close();
     if (stream_ret != ESP_OK) {
-        /* 停流失败说明传感器 SCCB 已不响应；主动做一次使能周期，让下次
-         * 进入拍照模式时可以重新初始化，而不是一直停在“相机不可用”。 */
+        /* 停流失败说明传感器 SCCB 已不响应；主动做一次 I2C 总线恢复，
+         * 让下次进入拍照模式时可以重新初始化，而不是一直停在“相机不可用”。 */
         ESP_LOGW(TAG, "Sensor stream off failed on exit: %s",
                  esp_err_to_name(stream_ret));
         (void)camera_module_recover();

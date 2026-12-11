@@ -28,6 +28,7 @@ void image_viewer_set_ops(const image_viewer_ops_t *value, void *ctx)
 }
 
 void image_viewer_request_scan(void) { ++scan_requests; }
+uint32_t image_viewer_camera_change_count(void) { return 0; }
 
 void image_viewer_request_thumbnail(image_folder_t folder, uint32_t index,
                                     uint32_t slot, uint32_t token)

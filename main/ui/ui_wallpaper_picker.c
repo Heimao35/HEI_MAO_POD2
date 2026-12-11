@@ -101,6 +101,9 @@ static image_scan_result_t s_scan_result = IMAGE_SCAN_OK;
 static bool s_scan_pending;
 static uint32_t s_last_scan_tick;
 static uint32_t s_sd_generation;
+/* 相机目录变化计数（拍照保存后递增）：变化时必须重扫，否则新照片
+ * 不在缓存列表里。首次打开时计数为 0，s_seen 也是 0，不额外重扫。 */
+static uint32_t s_camera_changes_seen;
 
 static bool s_full_active;
 static bool s_full_loading;
@@ -749,7 +752,10 @@ void ui_wallpaper_picker_show(void)
      * 若这里无条件 request_scan()，后台 do_scan() 会作废全部缩略图身份，
      * 造成每次进入都重新加载——这正是要避免的。 */
     uint32_t generation = sd_card_get_generation();
-    bool need_scan = !s_ready || s_generation != generation;
+    const uint32_t camera_changes = image_viewer_camera_change_count();
+    bool need_scan = !s_ready || s_generation != generation ||
+                     camera_changes != s_camera_changes_seen;
+    s_camera_changes_seen = camera_changes;
     s_sd_generation = generation;
     /* 上次可能在扫描途中关闭了本页；结果已交给图片查看器，本页不能再
      * 卡在 pending 上，否则新的扫描要等 15 秒超时。 */

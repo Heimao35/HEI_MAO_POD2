@@ -73,7 +73,8 @@ typedef struct {
     /** 每个文件夹扫描结果；即使失败也会回调 count=0 以清除旧列表。 */
     void (*library)(image_folder_t folder, uint32_t count, bool truncated,
                     uint32_t generation, void *ctx);
-    /** 首页第一张图片缩略图；ok=false 时保持占位图。 */
+    /** 首页封面缩略图（相机目录取最新一张，其他目录取第一张）；
+     *  ok=false 时保持占位图。 */
     void (*home_preview)(image_folder_t folder, const uint8_t *pixels,
                          uint16_t w, uint16_t h, uint32_t generation,
                          bool ok, void *ctx);
@@ -110,6 +111,17 @@ void image_viewer_set_ops(const image_viewer_ops_t *ops, void *ctx);
 
 /** @brief 请求重新扫描两个文件夹；重复请求会合并。 */
 void image_viewer_request_scan(void);
+
+/**
+ * @brief 摄像头保存新照片后调用：只递增“相机目录变化”计数。
+ *
+ * 不访问 SD/JPEG/UI，可在相机 worker 中调用。图片查看器/壁纸选择页
+ * 下次打开时比较该计数并请求重扫，避免新照片不在缓存的目录列表里。
+ */
+void image_viewer_note_camera_changed(void);
+
+/** @brief 相机目录变化计数（单调递增，仅用于判断是否需要重扫）。 */
+uint32_t image_viewer_camera_change_count(void);
 
 /**
  * @brief 请求一个网格缩略图。

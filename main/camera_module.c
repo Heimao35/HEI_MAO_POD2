@@ -8,12 +8,9 @@
  *
  * IO28：模块 10 kΩ 下拉，P4 内部约 45 kΩ 上拉，插入约 0.6 V。不要加
  * 4.7–10 kΩ 外部上拉，否则分压会进入不确定区。
- * IO27：已确认是模块的时钟输入相关引脚，外部上拉/下拉会改变模块状态；
- * 硬件已断开该脚与系统的连接。固件不再配置、上拉/下拉或驱动 IO27，
- * 保持芯片复位后的默认输入状态，避免再次干扰模块时钟。
- * IO29：模块 GPIO1，已确认为模块使能脚（高=使能，低=关闭），外部
- * 10 kΩ 上拉。开机和 SCCB 恢复时用开漏输出拉低 10 ms 再释放，释放后
- * 等待 20 ms（再加 100 ms 上电余量）才访问 SCCB。
+ * IO27/IO29：模块 CLK 与 GPIO1（使能脚）现在都由硬件上拉，且已断开与
+ * P4 的连接。固件不再配置、上拉/下拉或驱动这两个脚，保持芯片复位后的
+ * 默认输入状态，避免内部上下拉再次干扰模块时钟/使能。
  * IO30/31：PDM 麦克风，留给后续阶段。
  */
 #include "camera_module.h"
@@ -36,9 +33,6 @@
 static const char *TAG = "camera_module";
 
 #define CAMERA_DETECT_GPIO        GPIO_NUM_28
-#define CAMERA_RESET_GPIO         GPIO_NUM_29
-#define CAMERA_RESET_LOW_MS       10U
-#define CAMERA_RESET_SETTLE_MS    20U
 /* ov5647_set_format() 的 reset 表在软件复位后只等 10 ms 就开始写整张
  * 格式表；偶发传感器还没准备好就 NACK。这里再补 10 ms。 */
 #define CAMERA_SW_RESET_EXTRA_MS  10U
@@ -261,49 +255,6 @@ fail:
     return ret;
 }
 
-/* 模块 GPIO1 已确认为使能脚（高=使能），经 IO29 控制，线路上有 10 kΩ
- * 外部上拉。这里用开漏输出断言低电平关闭模块：即使该脚实际由模块驱动，
- * P4 也不会主动输出高电平与它对推；释放后改回输入，由外部上拉重新
- * 使能模块。释放后等待 20 ms 让模块上电，再由上层补充 100 ms 余量。 */
-static void camera_module_enable_cycle(void)
-{
-    const gpio_config_t assert_cfg = {
-        .pin_bit_mask = 1ULL << CAMERA_RESET_GPIO,
-        .mode = GPIO_MODE_OUTPUT_OD,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    esp_err_t ret = gpio_config(&assert_cfg);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Camera reset GPIO assert config failed: %s",
-                 esp_err_to_name(ret));
-        return;
-    }
-    gpio_set_level(CAMERA_RESET_GPIO, 0);
-    vTaskDelay(pdMS_TO_TICKS(CAMERA_RESET_LOW_MS));
-    /* 开漏输出 1 = 高阻释放，由外部 10 kΩ 上拉拉高。 */
-    gpio_set_level(CAMERA_RESET_GPIO, 1);
-
-    const gpio_config_t release_cfg = {
-        .pin_bit_mask = 1ULL << CAMERA_RESET_GPIO,
-        .mode = GPIO_MODE_INPUT,
-        /* 外部 10 kΩ 已上拉；内部上下拉都关掉，避免和外部电阻分压。 */
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    ret = gpio_config(&release_cfg);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "Camera reset GPIO release config failed: %s",
-                 esp_err_to_name(ret));
-    }
-    vTaskDelay(pdMS_TO_TICKS(CAMERA_RESET_SETTLE_MS));
-    ESP_LOGI(TAG, "Camera enable cycle on IO29: %u ms low, released, IO29=%d",
-             (unsigned)CAMERA_RESET_LOW_MS,
-             gpio_get_level(CAMERA_RESET_GPIO));
-}
-
 esp_err_t camera_module_init(void)
 {
     if (atomic_exchange(&s_initialized, true)) return ESP_OK;
@@ -331,10 +282,8 @@ esp_err_t camera_module_init(void)
         atomic_store(&s_type, CAMERA_MODULE_NONE);
         return ESP_OK;
     }
-    /* 模块 GPIO1→IO29 是使能脚：先做一次使能周期（低 10 ms 后释放，
-     * 已在上方等待 20 ms settle），再等板载振荡器/电源稳定，最后做唯一
-     * 一次 SCCB 初始化。 */
-    camera_module_enable_cycle();
+    /* IO27/IO29 已由硬件上拉并断开，模块上电后保持使能；这里只留
+     * 100 ms 让板载振荡器/电源稳定，再做唯一一次 SCCB 初始化。 */
     vTaskDelay(pdMS_TO_TICKS(100));
 
     /* 一次开机内允许有限重试：模块 3.3 V/板载稳压器/晶振从冷启动到
@@ -370,33 +319,29 @@ static esp_err_t camera_module_ping(void)
     return esp_cam_sensor_ioctl(s_sensor, ESP_CAM_SENSOR_IOC_G_REG, &pid_h);
 }
 
-/* 预览/停流过程中若 SCCB 突然无响应（传感器挂死或把 SDA 留在低电平），
- * 软件复位写不进去，只能先做一次硬件使能周期。恢复后确认 PID 可读；
- * 必要时再补一次 I2C 总线 clear（9 clocks + STOP）。 */
+/* SCCB 偶发无响应（NACK/总线卡住）时复位 I2C 总线并重新确认 PID。
+ * IO27/IO29 现在都是硬件上拉、P4 不控制的常使能，固件不再通过拉使能脚
+ * 给模块重新上电；这里只做软件总线恢复。 */
 esp_err_t camera_module_recover(void)
 {
     if (!atomic_load(&s_present) || !s_sensor || !s_bus) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    ESP_LOGW(TAG, "Camera SCCB unresponsive; performing module enable cycle");
-    camera_module_enable_cycle();
-    vTaskDelay(pdMS_TO_TICKS(100)); /* 与开机相同，脉冲后共约 120 ms 余量 */
+    ESP_LOGW(TAG, "Camera SCCB unresponsive; clearing I2C bus");
+    if (i2c_master_bus_reset(s_bus) != ESP_OK) {
+        ESP_LOGW(TAG, "I2C bus reset failed");
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
 
     esp_err_t ret = camera_module_ping();
     if (ret != ESP_OK) {
-        /* 使能周期后仍读不到 PID：传感器可能把 SDA 留在了低电平。驱动
-         * 的超时路径会自行 clear 总线，但 NACK 路径不会；这里补一次。 */
-        ESP_LOGW(TAG, "Still no SCCB response (%s); clearing I2C bus",
-                 esp_err_to_name(ret));
-        if (i2c_master_bus_reset(s_bus) == ESP_OK) {
-            vTaskDelay(pdMS_TO_TICKS(5));
-            ret = camera_module_ping();
-        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+        ret = camera_module_ping();
     }
 
     if (ret == ESP_OK) {
-        ESP_LOGI(TAG, "Camera module recovered and responding again");
+        ESP_LOGI(TAG, "Camera module responding again");
     } else {
         ESP_LOGE(TAG, "Camera module recovery failed: %s", esp_err_to_name(ret));
     }

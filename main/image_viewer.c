@@ -123,6 +123,8 @@ static atomic_bool s_full_active; /* UI 全屏状态：控制预取开关 */
 
 /* 请求状态由 s_req_mux 保护；扫描标志是无锁原子。 */
 static atomic_bool s_scan_requested;
+/* 相机保存新照片时递增；UI 打开图片列表时比较此计数决定是否重扫。 */
+static atomic_uint s_camera_changes;
 static bool s_full_pending;
 static image_folder_t s_full_folder;
 static uint32_t s_full_index;
@@ -900,6 +902,14 @@ static bool process_prefetch(void)
 
 /* ============================ worker 工作项 ============================ */
 
+/* 首页封面：相机目录文件名是 IMG_YYYYMMDD_HHMMSS，升序排序的最后一张
+ * 就是最新拍摄；其他图片目录保持第一张。 */
+static uint32_t home_preview_index(image_folder_t folder)
+{
+    if (folder >= IMAGE_FOLDER_COUNT || s_count[folder] == 0) return 0;
+    return folder == IMAGE_FOLDER_CAM ? s_count[folder] - 1U : 0;
+}
+
 static void do_scan(void)
 {
     atomic_store(&s_scan_requested, false);
@@ -935,17 +945,20 @@ static void do_scan(void)
     if (result == IMAGE_SCAN_OK) {
         for (unsigned f = 0; f < IMAGE_FOLDER_COUNT; ++f) {
             if (!s_ready[f] || !s_count[f]) continue;
+            /* 相机封面取最新一张（升序名字表的最后一项），其他目录取
+             * 第一张；这样拍完新照片并重扫后封面会自动跟着更新。 */
+            const uint32_t home_idx = home_preview_index((image_folder_t)f);
             char path[sizeof(IMAGE_DIR_PICTURES) + IMAGE_NAME_MAX + 4];
-            bool path_ok = build_path((image_folder_t)f, 0, path, sizeof(path));
-            /* 首页预览也走缩略图缓存：避免每次扫描都解码两张 460x460
-             * 原图。源文件没变时直接复用上次缩小后的 148x148 小图。 */
+            bool path_ok = build_path((image_folder_t)f, home_idx, path, sizeof(path));
+            /* 首页预览也走缩略图缓存：避免每次扫描都解码原图。源文件
+             * 没变时直接复用上次缩小后的 148x148 小图。 */
             if (path_ok &&
                 thumb_cache_load(THUMB_CACHE_HOME, path, IMAGE_HOME_W,
                                  IMAGE_HOME_H, s_home_pixels[f])) {
                 home_ok[f] = true;
                 continue;
             }
-            size_t bytes = read_jpeg((image_folder_t)f, 0);
+            size_t bytes = read_jpeg((image_folder_t)f, home_idx);
             if (bytes && decode_thumb_image(bytes, s_home_pixels[f],
                                             IMAGE_HOME_W, IMAGE_HOME_H)) {
                 home_ok[f] = true;
@@ -1201,6 +1214,16 @@ void image_viewer_request_scan(void)
     if (!s_task) return;
     atomic_store(&s_scan_requested, true);
     notify_worker();
+}
+
+void image_viewer_note_camera_changed(void)
+{
+    atomic_fetch_add(&s_camera_changes, 1);
+}
+
+uint32_t image_viewer_camera_change_count(void)
+{
+    return atomic_load(&s_camera_changes);
 }
 
 void image_viewer_request_thumbnail(image_folder_t folder, uint32_t index,
