@@ -70,8 +70,8 @@ static const char *TAG = "camera_preview";
 #define PREVIEW_RAW_H             PREVIEW_SENSOR_H
 #define PREVIEW_OUT_W             460
 #define PREVIEW_OUT_H             460
-#define PREVIEW_FPS               30
-#define PREVIEW_RAW_BUFFERS       2
+#define PREVIEW_FPS               90
+#define PREVIEW_RAW_BUFFERS       3
 #define PREVIEW_OUT_BUFFERS       3
 
 /* ---- 拍照几何 --------------------------------------------------------- */
