@@ -11,6 +11,16 @@
  *   GPIO35（音量+） = 快门
  *   GPIO34（音量-） = 拍照/录像模式切换
  * 退出拍照页/锁屏时恢复普通音量键。
+ *
+ * 页面底部中央另有一个触摸快门键：白色实心圆 + 带空隙的白色外圈，
+ * 与 GPIO35 等价。拍照/录像模式不再用左下角文字表示，而是由按键
+ * 中心的红色圆点（录像待机）和红色圆角矩形（录制中）表示；录像
+ * 管线尚未实现，录像键只切换这个 UI 图标。
+ *
+ * 页面中央区域左右滑动（起点避开屏幕左右 30 px 边缘）与 GPIO34
+ * 等价，切换拍照/录像；边缘滑动仍留给主屏的模式栏/声光栏手势。
+ * 点击对焦在拍照和录像模式下都可用；录像红点/圆角矩形只是 UI 状态，
+ * 不影响 AF，录像键的忙碌互斥规则与拍照键一致。
  */
 #include "ui_camera.h"
 
@@ -35,21 +45,53 @@ static const char *TAG = "ui_camera";
 /* 点击与滑动的分界：主屏手势阈值是 40 px，这里取 20 px，既能把点击
  * 与边缘滑动区分开，又不会把轻微手抖当成滑动。 */
 #define CAMERA_TAP_MAX_DRIFT 20
+/* 左右滑动切换拍照/录像的最小水平位移；与主屏 GESTURE_MIN_DIST 一致。
+ * 起点必须离开 UI_EDGE_THRESHOLD，避免抢走模式栏/声光栏的边缘手势。 */
+#define CAMERA_SWIPE_MIN_DIST 40
 #define CAMERA_FOCUS_BOX_SIZE 72
+
+/* ---- 底部快门键几何 ----
+ * 视觉结构（从外到内）：
+ *   1. 外圈：92x92 的透明圆形，2 px 白色边框，作为“白色圆环”；
+ *   2. 内圈：64x64 的白色实心圆，作为拍照/录像按键本体；
+ *   3. 两者之间留约 12 px 的透明空隙（外圈 2 px 边框画在 92 px 内），
+ *      透出取景画面；
+ *   4. 录像模式下，内圈中心再画一个 24x24 红色圆；
+ *      开始“录制”后变成 26x26、圆角 6 px 的红色圆角矩形。
+ * 整个 92x92 外圈都是点击热区：内圈和红点都设为不可点击，触摸会落到
+ * 外圈；这样点白圆、点空隙或点圆环都能触发同一个动作。外圈不设置
+ * EVENT_BUBBLE，因此不会触发 page 上的点击对焦，也不会把事件传给
+ * 主屏手势（按钮位于屏幕底部中央，远离左右边缘手势起点）。 */
+#define CAMERA_SHUTTER_OUTER_SIZE 92
+#define CAMERA_SHUTTER_INNER_SIZE 64
+#define CAMERA_SHUTTER_BOTTOM     24
+#define CAMERA_SHUTTER_RING_WIDTH 2
+#define CAMERA_RECORD_DOT_SIZE    24
+#define CAMERA_RECORD_STOP_SIZE   26
+#define CAMERA_RECORD_STOP_RADIUS 6
+/* 录像 UI 使用标准红色；录像管线尚未实现，仅切换图标。 */
+#define CAMERA_RECORD_RED         lv_color_hex(0xFF3B30)
 
 static lv_obj_t *s_page;
 static lv_obj_t *s_canvas;
 static lv_obj_t *s_hint;
-static lv_obj_t *s_mode_label;
-static lv_obj_t *s_focus_box;      /* 点击对焦框（页面内、canvas 之上） */
+static lv_obj_t *s_focus_box;       /* 点击对焦框（页面内、canvas 之上） */
+static lv_obj_t *s_shutter;         /* 底部快门：外圈圆环 + 点击热区 */
+static lv_obj_t *s_shutter_inner;   /* 底部快门：白色实心圆 */
+static lv_obj_t *s_record_dot;      /* 录像模式中心红点/停止圆角矩形 */
 static lv_point_t s_tap_press;
 static bool s_tap_press_valid;
-static bool s_focus_waiting;       /* 已请求对焦，等待结果 */
-static uint32_t s_focus_box_until; /* 对焦结果框的保留截止 tick */
+static bool s_focus_waiting;        /* 已请求对焦，等待结果 */
+static uint32_t s_focus_box_until;  /* 对焦结果框的保留截止 tick */
 static camera_capture_mode_t s_capture_mode = CAMERA_CAPTURE_PHOTO;
+/* 录像 UI 状态：没有真实录像管线，只用来切换红点/圆角矩形。 */
+static bool s_video_recording;
 static uint32_t s_notice_until;
 static bool s_canvas_visible;
 static bool s_has_frame; /* 至少成功把一帧交给 canvas，避免显示未初始化缓冲。 */
+
+/* 物理模式键与页面左右滑动共用的拍照/录像切换（定义在下方）。 */
+static void camera_toggle_capture_mode(void);
 
 static bool page_is_shown(void)
 {
@@ -63,13 +105,6 @@ static void set_hint(const char *text, bool visible)
         lv_label_set_text(s_hint, text);
     if (visible) lv_obj_remove_flag(s_hint, LV_OBJ_FLAG_HIDDEN);
     else lv_obj_add_flag(s_hint, LV_OBJ_FLAG_HIDDEN);
-}
-
-static void set_mode_label(void)
-{
-    if (!s_mode_label) return;
-    lv_label_set_text(s_mode_label, s_capture_mode == CAMERA_CAPTURE_PHOTO ? "拍照" : "录像");
-    lv_obj_remove_flag(s_mode_label, LV_OBJ_FLAG_HIDDEN);
 }
 
 /* 对焦框：比 canvas 晚创建，位于画面之上；不接收触摸，点击仍由 page
@@ -96,8 +131,8 @@ static void focus_box_show(int x, int y, lv_color_t color)
     lv_obj_remove_flag(s_focus_box, LV_OBJ_FLAG_HIDDEN);
 }
 
-/* 点击对焦的按下/释放处理：只记录起点，释放时位移小于阈值才算点击。
- * 不调用 lv_event_stop_bubbling()，主屏的边缘手势（40 px）继续有效。 */
+/* 点击对焦/左右滑动的按下释放处理：只记录起点，释放时按位移判定。
+ * 不调用 lv_event_stop_bubbling()，主屏的边缘面板手势继续有效。 */
 static bool camera_page_tap_allowed(void)
 {
     return s_page && page_is_shown() && !ui_lockscreen_is_visible() &&
@@ -122,7 +157,6 @@ static void camera_page_released_cb(lv_event_t *e)
     if (!s_tap_press_valid) return;
     s_tap_press_valid = false;
     if (!camera_page_tap_allowed()) return;
-    if (s_capture_mode != CAMERA_CAPTURE_PHOTO) return;
 
     lv_indev_t *indev = lv_indev_active();
     if (!indev) return;
@@ -132,8 +166,23 @@ static void camera_page_released_cb(lv_event_t *e)
     int dy = rel.y - s_tap_press.y;
     if (dx < 0) dx = -dx;
     if (dy < 0) dy = -dy;
-    if (dx >= CAMERA_TAP_MAX_DRIFT || dy >= CAMERA_TAP_MAX_DRIFT) return;
 
+    /* 横向滑动切换拍照/录像：左右两个方向都等价于按一次物理模式键。
+     * 起点必须避开主屏左右 UI_EDGE_THRESHOLD 的边缘手势区，否则会和
+     * 模式切换栏/声光调节栏冲突；阈值 40 px 且水平分量必须大于垂直
+     * 分量，避免把对角滑动误判为模式切换。 */
+    if (dx >= CAMERA_SWIPE_MIN_DIST && dx > dy) {
+        if (s_tap_press.x < UI_EDGE_THRESHOLD ||
+            s_tap_press.x > UI_HOR_RES - UI_EDGE_THRESHOLD) {
+            return; /* 边缘横向滑动交给 ui_manager 的面板手势 */
+        }
+        camera_toggle_capture_mode();
+        return;
+    }
+
+    /* 小位移点击在拍照和录像模式下都执行点击对焦。录像模式的红点/
+     * 圆角矩形只是 UI 状态，不影响 AF；AF 只依赖预览是否 STREAMING。 */
+    if (dx >= CAMERA_TAP_MAX_DRIFT || dy >= CAMERA_TAP_MAX_DRIFT) return;
     if (camera_preview_capture_busy() || camera_preview_focus_busy()) return;
     if (!camera_preview_request_focus((uint16_t)rel.x, (uint16_t)rel.y)) return;
 
@@ -141,6 +190,100 @@ static void camera_page_released_cb(lv_event_t *e)
     s_focus_waiting = true;
     s_focus_box_until = 0;
     focus_box_show(rel.x, rel.y, lv_color_white());
+}
+
+/* 录像按钮中心图标：
+ * - 拍照模式：隐藏红点；
+ * - 录像待机：24x24 红色圆；
+ * - 录像中：26x26、圆角 6 px 的红色圆角矩形（停止图标）。
+ * 只改尺寸和圆角后重新居中；不做动画，避免和预览刷新叠加。 */
+static void record_dot_update(void)
+{
+    if (!s_record_dot) return;
+    if (s_capture_mode != CAMERA_CAPTURE_VIDEO) {
+        lv_obj_add_flag(s_record_dot, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    lv_obj_remove_flag(s_record_dot, LV_OBJ_FLAG_HIDDEN);
+    if (s_video_recording) {
+        lv_obj_set_size(s_record_dot, CAMERA_RECORD_STOP_SIZE, CAMERA_RECORD_STOP_SIZE);
+        lv_obj_set_style_radius(s_record_dot, CAMERA_RECORD_STOP_RADIUS, 0);
+    } else {
+        lv_obj_set_size(s_record_dot, CAMERA_RECORD_DOT_SIZE, CAMERA_RECORD_DOT_SIZE);
+        lv_obj_set_style_radius(s_record_dot, LV_RADIUS_CIRCLE, 0);
+    }
+    lv_obj_center(s_record_dot);
+}
+
+/* 切换拍照/录像模式（调用方必须已持 LVGL 锁）。
+ * 物理模式键和页面左右滑动共用这一套逻辑：
+ * - 模式只由按键中心红点/圆角矩形表达，不显示文字；
+ * - 切换时复位仅供 UI 展示的录像状态；
+ * - 对焦/拍照在途或正在保存照片时忽略，避免中途切模式。 */
+static void camera_toggle_capture_mode(void)
+{
+    if (camera_preview_capture_busy() || camera_preview_focus_busy()) return;
+    if (camera_preview_get_state() == CAMERA_PREVIEW_CAPTURING) return;
+
+    s_capture_mode = s_capture_mode == CAMERA_CAPTURE_PHOTO
+                         ? CAMERA_CAPTURE_VIDEO
+                         : CAMERA_CAPTURE_PHOTO;
+    s_video_recording = false;
+    record_dot_update();
+    ESP_LOGI(TAG, "Capture mode -> %s",
+             s_capture_mode == CAMERA_CAPTURE_PHOTO ? "photo" : "video");
+}
+
+/* 快门动作（调用方必须已持 LVGL 锁）：
+ * - 拍照模式：请求单张拍照；预览未就绪时提示“相机未就绪”；
+ * - 录像模式：只切换中心红点/圆角矩形，不启动任何录像管线；
+ * - 对焦/拍照在途时直接忽略，连击不会排队第二次动作。 */
+static void camera_shutter_action(void)
+{
+    if (camera_preview_capture_busy() || camera_preview_focus_busy()) return;
+
+    if (s_capture_mode == CAMERA_CAPTURE_VIDEO) {
+        if (camera_preview_get_state() != CAMERA_PREVIEW_STREAMING) {
+            s_notice_until = lv_tick_get() + CAMERA_NOTICE_MS;
+            set_hint("相机未就绪", true);
+            return;
+        }
+        s_video_recording = !s_video_recording;
+        record_dot_update();
+        ESP_LOGI(TAG, "Video UI %s (pipeline not implemented)",
+                 s_video_recording ? "recording" : "idle");
+        return;
+    }
+
+    if (camera_preview_get_state() == CAMERA_PREVIEW_STREAMING) {
+        camera_preview_request_capture();
+        s_notice_until = 0;
+        set_hint("保存中...", true);
+    } else {
+        s_notice_until = lv_tick_get() + CAMERA_NOTICE_MS;
+        set_hint("相机未就绪", true);
+    }
+}
+
+/* 外圈按下的视觉反馈：白色内圆（连同中心红点）降到 70% 不透明度；
+ * 松开或按压丢失时恢复。外圈圆环本身保持不变，避免整块按钮闪烁。 */
+static void shutter_pressed_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_shutter_inner) lv_obj_set_style_opa(s_shutter_inner, LV_OPA_70, 0);
+}
+
+static void shutter_released_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_shutter_inner) lv_obj_set_style_opa(s_shutter_inner, LV_OPA_COVER, 0);
+}
+
+static void shutter_clicked_cb(lv_event_t *e)
+{
+    (void)e;
+    if (!camera_page_tap_allowed()) return;
+    camera_shutter_action();
 }
 
 static void set_canvas_visible(bool visible)
@@ -168,7 +311,6 @@ static void camera_frame_cb(const void *frame, uint32_t sequence)
     s_has_frame = true;
     set_canvas_visible(true);
     set_hint(NULL, false);
-    set_mode_label();
     lv_obj_invalidate(s_canvas);
     static bool logged_first_frame;
     if (!logged_first_frame) {
@@ -243,11 +385,9 @@ static void camera_timer_cb(lv_timer_t *timer)
     case CAMERA_PREVIEW_STREAMING:
         if (!s_notice_until) set_hint(NULL, false);
         set_canvas_visible(s_has_frame);
-        set_mode_label();
         break;
     case CAMERA_PREVIEW_CAPTURING:
         set_hint("保存中...", true);
-        set_mode_label();
         break;
     case CAMERA_PREVIEW_ERROR:
         set_hint("相机不可用", true);
@@ -298,12 +438,60 @@ void ui_camera_create(lv_obj_t *parent)
     lv_obj_center(s_hint);
     lv_obj_add_flag(s_hint, LV_OBJ_FLAG_HIDDEN);
 
-    s_mode_label = lv_label_create(s_page);
-    lv_label_set_text(s_mode_label, "拍照");
-    lv_obj_set_style_text_color(s_mode_label, UI_COLOR_TEXT_SECONDARY, 0);
-    lv_obj_set_style_text_font(s_mode_label, ui_font_18(), 0);
-    lv_obj_align(s_mode_label, LV_ALIGN_BOTTOM_LEFT, 18, -16);
-    lv_obj_add_flag(s_mode_label, LV_OBJ_FLAG_HIDDEN);
+    /* ---- 底部快门键 ----
+     * 外圈是 92x92 的透明圆形容器，只有 2 px 白色边框；内圈是 64x64
+     * 白色实心圆。两者之间约 12 px 的透明空隙透出取景画面，形成
+     * “白色圆环包围按键”的视觉。外圈最后创建，位于 canvas/对焦框之上。
+     *
+     * 点击热区是整个外圈：内圈和红点都不可点击，触摸会落到外圈；
+     * 外圈不设 EVENT_BUBBLE，所以点按钮不会触发 page 的点击对焦，
+     * 也不会干扰主屏手势（按钮位于底部中央，远离左右边缘起点）。 */
+    s_shutter = lv_obj_create(s_page);
+    lv_obj_remove_style_all(s_shutter);
+    lv_obj_set_size(s_shutter, CAMERA_SHUTTER_OUTER_SIZE, CAMERA_SHUTTER_OUTER_SIZE);
+    lv_obj_set_style_bg_opa(s_shutter, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_shutter, CAMERA_SHUTTER_RING_WIDTH, 0);
+    lv_obj_set_style_border_color(s_shutter, lv_color_white(), 0);
+    lv_obj_set_style_radius(s_shutter, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_pad_all(s_shutter, 0, 0);
+    lv_obj_remove_flag(s_shutter, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_shutter, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_align(s_shutter, LV_ALIGN_BOTTOM_MID, 0, -CAMERA_SHUTTER_BOTTOM);
+
+    s_shutter_inner = lv_obj_create(s_shutter);
+    lv_obj_remove_style_all(s_shutter_inner);
+    lv_obj_set_size(s_shutter_inner, CAMERA_SHUTTER_INNER_SIZE,
+                    CAMERA_SHUTTER_INNER_SIZE);
+    lv_obj_set_style_bg_color(s_shutter_inner, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(s_shutter_inner, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(s_shutter_inner, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_pad_all(s_shutter_inner, 0, 0);
+    lv_obj_remove_flag(s_shutter_inner,
+                       LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_center(s_shutter_inner);
+
+    /* 中心红点：录像待机为 24x24 红色圆；录制中改为 26x26、圆角 6 px
+     * 的红色圆角矩形（停止图标）。先隐藏，切到录像模式时由
+     * record_dot_update() 显示。红点不可点击，点击仍由外圈接收。 */
+    s_record_dot = lv_obj_create(s_shutter_inner);
+    lv_obj_remove_style_all(s_record_dot);
+    lv_obj_set_size(s_record_dot, CAMERA_RECORD_DOT_SIZE, CAMERA_RECORD_DOT_SIZE);
+    lv_obj_set_style_bg_color(s_record_dot, CAMERA_RECORD_RED, 0);
+    lv_obj_set_style_bg_opa(s_record_dot, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(s_record_dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_pad_all(s_record_dot, 0, 0);
+    lv_obj_remove_flag(s_record_dot,
+                       LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_center(s_record_dot);
+    lv_obj_add_flag(s_record_dot, LV_OBJ_FLAG_HIDDEN);
+
+    /* 外圈事件：按下把内圈（含红点）降到 70% 不透明度；松开/滑出恢复；
+     * CLICKED 时执行快门动作。PRESS_LOST 与 RELEASED 共用恢复回调，
+     * 避免手指滑出按钮后一直保持半透明。 */
+    lv_obj_add_event_cb(s_shutter, shutter_pressed_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_shutter, shutter_released_cb, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(s_shutter, shutter_released_cb, LV_EVENT_PRESS_LOST, NULL);
+    lv_obj_add_event_cb(s_shutter, shutter_clicked_cb, LV_EVENT_CLICKED, NULL);
 
     camera_preview_set_frame_callback(camera_frame_cb);
     volume_keys_set_camera_callback(ui_camera_handle_key);
@@ -322,14 +510,17 @@ lv_obj_t *ui_camera_get_page(void)
 
 void ui_camera_on_mode_enter(void)
 {
+    /* 每次进入拍照页都回到拍照模式；录像红点隐藏，快门键恢复不透明。 */
     s_capture_mode = CAMERA_CAPTURE_PHOTO;
+    s_video_recording = false;
+    record_dot_update();
+    if (s_shutter_inner) lv_obj_set_style_opa(s_shutter_inner, LV_OPA_COVER, 0);
     s_notice_until = 0;
     focus_box_hide();
     s_tap_press_valid = false;
     (void)camera_preview_take_focus_result();
     set_canvas_visible(false);
     set_hint("正在启动相机...", true);
-    set_mode_label();
     volume_keys_set_mode(VOLUME_KEYS_MODE_CAMERA);
     camera_preview_request_start();
 }
@@ -338,26 +529,33 @@ void ui_camera_on_mode_leave(void)
 {
     volume_keys_set_mode(VOLUME_KEYS_MODE_VOLUME);
     camera_preview_request_stop();
+    /* 离开页面时结束仅供 UI 展示的录像状态，避免下次进入残留停止图标；
+     * 同时恢复快门键透明度，防止按压中途退出后一直变暗。 */
+    s_video_recording = false;
+    record_dot_update();
+    if (s_shutter_inner) lv_obj_set_style_opa(s_shutter_inner, LV_OPA_COVER, 0);
     focus_box_hide();
     s_tap_press_valid = false;
     (void)camera_preview_take_focus_result();
     set_canvas_visible(false);
     set_hint(NULL, false);
-    if (s_mode_label) lv_obj_add_flag(s_mode_label, LV_OBJ_FLAG_HIDDEN);
 }
 
 void ui_camera_close_for_lock(void)
 {
     /* 锁屏盖住本页；先恢复音量键语义并停止 CSI/PPA，防止锁屏 MJPEG
-     * 与摄像头同时占用硬件资源。解锁后 500 ms 定时器会自动重启预览。 */
+     * 与摄像头同时占用硬件资源。解锁后 500 ms 定时器会自动重启预览。
+     * 录像管线未实现，锁屏只把 UI 状态复位为红色圆点，不涉及录制。 */
     volume_keys_set_mode(VOLUME_KEYS_MODE_VOLUME);
     camera_preview_request_stop();
+    s_video_recording = false;
+    record_dot_update();
+    if (s_shutter_inner) lv_obj_set_style_opa(s_shutter_inner, LV_OPA_COVER, 0);
     focus_box_hide();
     s_tap_press_valid = false;
     (void)camera_preview_take_focus_result();
     set_canvas_visible(false);
     set_hint(NULL, false);
-    if (s_mode_label) lv_obj_add_flag(s_mode_label, LV_OBJ_FLAG_HIDDEN);
 }
 
 void ui_camera_handle_key(camera_key_event_t event)
@@ -377,36 +575,14 @@ void ui_camera_handle_key(camera_key_event_t event)
     }
 
     if (event == CAMERA_KEY_MODE) {
-        if (camera_preview_get_state() == CAMERA_PREVIEW_CAPTURING) {
-            lvgl_port_unlock();
-            return;
-        }
-        s_capture_mode = s_capture_mode == CAMERA_CAPTURE_PHOTO
-                             ? CAMERA_CAPTURE_VIDEO
-                             : CAMERA_CAPTURE_PHOTO;
-        set_mode_label();
-        s_notice_until = lv_tick_get() + CAMERA_NOTICE_MS;
-        set_hint(s_capture_mode == CAMERA_CAPTURE_PHOTO ? "拍照模式" : "录像模式", true);
+        /* 物理模式键与页面左右滑动共用同一套切换逻辑。 */
+        camera_toggle_capture_mode();
         lvgl_port_unlock();
         return;
     }
 
-    if (s_capture_mode == CAMERA_CAPTURE_VIDEO) {
-        /* 录像管线（MJPEG/AVI + PDM 音频）后续实现；本轮先把键位和
-         * 模式状态固定下来，避免快门键在录像模式误拍单张。 */
-        s_notice_until = lv_tick_get() + CAMERA_NOTICE_MS;
-        set_hint("录像功能开发中", true);
-        lvgl_port_unlock();
-        return;
-    }
-
-    if (camera_preview_get_state() == CAMERA_PREVIEW_STREAMING) {
-        camera_preview_request_capture();
-        s_notice_until = 0;
-        set_hint("保存中...", true);
-    } else {
-        s_notice_until = lv_tick_get() + CAMERA_NOTICE_MS;
-        set_hint("相机未就绪", true);
-    }
+    /* 物理快门与底部按键走同一套动作：拍照模式拍单张，录像模式只切换
+     * 红点/圆角矩形（录像管线尚未实现）。 */
+    camera_shutter_action();
     lvgl_port_unlock();
 }
