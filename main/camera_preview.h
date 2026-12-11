@@ -50,6 +50,9 @@ camera_preview_state_t camera_preview_get_state(void);
 bool camera_preview_is_active(void);
 bool camera_preview_is_idle(void);
 
+/** 一轮拍照动作（取图/编码/保存/预览恢复）是否仍在进行。 */
+bool camera_preview_capture_busy(void);
+
 /** 最近一次拍照结果：0=无新结果，1=成功，<0=esp_err_t。读取即清零。 */
 int camera_preview_take_capture_result(void);
 

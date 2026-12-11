@@ -112,6 +112,9 @@ static TaskHandle_t s_task;
 static atomic_int s_state;
 static atomic_bool s_stop_requested;
 static atomic_bool s_music_paused;
+/* 一次拍照请求从入队到预览恢复完成的独占标志；期间拒绝新的快门，
+ * 防止连击排队第二个 CAPTURE 事件。 */
+static atomic_bool s_capture_busy;
 static atomic_uint s_frame_count;
 static atomic_int s_capture_result;
 static camera_frame_cb_t s_frame_cb;
@@ -1164,6 +1167,9 @@ static void camera_task(void *arg)
                 break;
             case CAM_EVT_CAPTURE:
                 if (atomic_load(&s_state) == CAMERA_PREVIEW_STREAMING) capture_still();
+                /* capture_still 已包含取图/编码/保存/预览恢复；到这里才算
+                 * 一轮拍照动作完成，释放快门。 */
+                atomic_store(&s_capture_busy, false);
                 break;
             default:
                 break;
@@ -1239,8 +1245,14 @@ void camera_preview_request_stop(void)
 void camera_preview_request_capture(void)
 {
     if (!s_events) return;
+    if (atomic_load(&s_state) != CAMERA_PREVIEW_STREAMING) return;
+    /* 一轮拍照动作（取图/编码/保存/预览恢复）结束前拒绝新的快门，
+     * 避免连击把第二个 CAPTURE 事件排进队列后再次拍照。 */
+    if (atomic_exchange(&s_capture_busy, true)) return;
     const cam_event_t ev = CAM_EVT_CAPTURE;
-    xQueueSend(s_events, &ev, 0);
+    if (xQueueSend(s_events, &ev, 0) != pdTRUE) {
+        atomic_store(&s_capture_busy, false);
+    }
 }
 
 camera_preview_state_t camera_preview_get_state(void)
@@ -1259,6 +1271,11 @@ bool camera_preview_is_idle(void)
 {
     const camera_preview_state_t st = camera_preview_get_state();
     return st == CAMERA_PREVIEW_IDLE || st == CAMERA_PREVIEW_ERROR;
+}
+
+bool camera_preview_capture_busy(void)
+{
+    return atomic_load(&s_capture_busy);
 }
 
 int camera_preview_take_capture_result(void)

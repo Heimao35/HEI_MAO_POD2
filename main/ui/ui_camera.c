@@ -239,6 +239,13 @@ void ui_camera_handle_key(camera_key_event_t event)
         return;
     }
 
+    /* 一轮拍照动作（取图/编码/保存/预览恢复）完成前不响应快门键，
+     * 模式切换也一并忽略；连击事件直接丢弃，避免排队第二次拍照。 */
+    if (camera_preview_capture_busy()) {
+        lvgl_port_unlock();
+        return;
+    }
+
     if (event == CAMERA_KEY_MODE) {
         if (camera_preview_get_state() == CAMERA_PREVIEW_CAPTURING) {
             lvgl_port_unlock();
