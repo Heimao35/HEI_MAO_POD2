@@ -44,6 +44,15 @@ static atomic_bool s_present;
 static atomic_int s_type;
 static i2c_master_bus_handle_t s_bus;
 static i2c_master_dev_handle_t s_sensor_dev;
+/* ---- DW9714P 自动对焦 VCM（与 OV5647 共用 I2C1） ---- */
+#define DW9714P_ADDR_PRIMARY      0x0C
+#define DW9714P_ADDR_ALT          0x18
+#define DW9714P_DAC_MAX           1023
+#define DW9714P_I2C_TIMEOUT_MS    50
+static i2c_master_dev_handle_t s_vcm_dev;
+static atomic_bool s_vcm_initialized;
+static atomic_bool s_vcm_present;
+static atomic_int s_vcm_position;
 static esp_cam_sensor_device_t *s_sensor;
 static const esp_cam_sensor_format_t *s_preview_fmt;
 static const esp_cam_sensor_format_t *s_still_fmt;
@@ -255,6 +264,137 @@ fail:
     return ret;
 }
 
+/* -------------------------------------------------------------------------
+ * DW9714P AF VCM（FM50AF 镜头）
+ *
+ * 参考 DW9714P 数据手册 Rev.0.07 与商家 MTK 平台示例 FM50AF.c：
+ *  - 普通模式每次写 2 字节，没有寄存器地址；
+ *    Byte1 = PD(0) FLAG(0) D9..D4，Byte2 = D3..D0 S3..S0；
+ *  - S[3:2]=00 为 direct driving，上电后不需要 DLC/LSC 初始化；
+ *    MTK 示例固定 S[3:0]=0b0011，这里保持一致；
+ *  - 输出电流 = DAC * 120mA / 1023，线性保证 32..992 code。
+ *
+ * 实测确认 XSD 接在 OV5647 GPIO0 上；这里按 esp_cam_sensor 的
+ * CONFIG_CAMERA_OV5647_ENABLE_MOTOR_BY_GPIO0 做法，在探测前把
+ * 0x3002/0x3010/0x300D 写 1 把 GPIO0 拉高，并等 12 ms。
+ * 每次 set_format 后格式表会把 0x3002 写回 0，camera_preview 会再调用
+ * camera_module_af_pad_high() 并写回上次的 DAC 位置。
+ * ---------------------------------------------------------------------- */
+esp_err_t camera_module_af_pad_high(void)
+{
+    if (!s_sensor) return ESP_ERR_INVALID_STATE;
+
+    static const uint16_t regs[] = {0x3002, 0x3010, 0x300D};
+    for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); ++i) {
+        esp_cam_sensor_reg_val_t r = {.regaddr = regs[i], .value = 1};
+        esp_err_t ret = esp_cam_sensor_ioctl(s_sensor, ESP_CAM_SENSOR_IOC_S_REG, &r);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "GPIO0 pad write 0x%04X failed: %s",
+                     regs[i], esp_err_to_name(ret));
+            return ret;
+        }
+    }
+    /* XSD 拉高后 DW9714P 需要 tOPR >= 1 ms，12 ms 与驱动实现一致。 */
+    vTaskDelay(pdMS_TO_TICKS(12));
+    return ESP_OK;
+}
+
+static int vcm_read_position(void)
+{
+    if (!s_vcm_dev) return -1;
+
+    /* 普通模式读操作：直接读 2 字节，不需要寄存器地址。
+     * 该芯片第一次读可能 NACK 或返回全 0，失败后重试一次即可。 */
+    uint8_t buf[2] = {0};
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (i2c_master_receive(s_vcm_dev, buf, sizeof(buf),
+                               DW9714P_I2C_TIMEOUT_MS) == ESP_OK) {
+            return (int)(((unsigned)buf[0] << 4 | (buf[1] >> 4)) & 0x3FF);
+        }
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    return -1;
+}
+
+esp_err_t camera_module_af_set_position(int position)
+{
+    if (!atomic_load(&s_vcm_present) || !s_vcm_dev) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (position < 0) position = 0;
+    if (position > DW9714P_DAC_MAX) position = DW9714P_DAC_MAX;
+
+    /* direct write：PD=0、FLAG=0、D9..D4 / D3..D0、S=0b0011。
+     * 与 MTK 示例的 {(data >> 4), ((data & 0xF) << 4) | 3} 完全一致。 */
+    const uint8_t cmd[2] = {
+        (uint8_t)((position >> 4) & 0x3F),
+        (uint8_t)(((position & 0x0F) << 4) | 0x03),
+    };
+    esp_err_t ret = i2c_master_transmit(s_vcm_dev, cmd, sizeof(cmd),
+                                        DW9714P_I2C_TIMEOUT_MS);
+    if (ret == ESP_OK) atomic_store(&s_vcm_position, position);
+    return ret;
+}
+
+int camera_module_af_get_position(void)
+{
+    return atomic_load(&s_vcm_position);
+}
+
+bool camera_module_af_supported(void)
+{
+    return atomic_load(&s_vcm_present);
+}
+
+static void vcm_init_once(void)
+{
+    if (atomic_exchange(&s_vcm_initialized, true)) return;
+    if (!s_bus) return;
+
+    /* XSD 已确认接在 OV5647 GPIO0：必须先拉高再探测，否则 VCM 处于
+     * shutdown，0x0C/0x18 都不会应答。 */
+    esp_err_t pad_ret = camera_module_af_pad_high();
+    if (pad_ret != ESP_OK) {
+        ESP_LOGW(TAG, "OV5647 GPIO0 high failed: %s", esp_err_to_name(pad_ret));
+    }
+
+    /* 手册写 “I2C address 0x18”，通常是 8-bit 写地址；7-bit 为 0x0C。
+     * MTK 示例按 0x18 访问，Espressif 组件/示例按 0x0C 访问，因此两个
+     * 7-bit 地址都探测一次，先 0x0C。I2C1 上 0x0C/0x18 没有其他器件。 */
+    uint16_t addr = DW9714P_ADDR_PRIMARY;
+    esp_err_t ret = i2c_master_probe(s_bus, addr, 50);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "DW9714P not found at 0x%02X; probing 0x%02X",
+                 DW9714P_ADDR_PRIMARY, DW9714P_ADDR_ALT);
+        addr = DW9714P_ADDR_ALT;
+        ret = i2c_master_probe(s_bus, addr, 50);
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "No DW9714P AF VCM on I2C1 (0x0C/0x18)");
+        return;
+    }
+
+    const i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = addr,
+        .scl_speed_hz = 100000,
+    };
+    if (i2c_master_bus_add_device(s_bus, &dev_cfg, &s_vcm_dev) != ESP_OK) {
+        ESP_LOGE(TAG, "Add DW9714P I2C device failed");
+        return;
+    }
+
+    atomic_store(&s_vcm_present, true);
+    const int pos = vcm_read_position();
+    if (pos >= 0) {
+        atomic_store(&s_vcm_position, pos);
+        ESP_LOGI(TAG, "DW9714P AF VCM at 0x%02X, DAC=%d", addr, pos);
+    } else {
+        atomic_store(&s_vcm_position, 0);
+        ESP_LOGI(TAG, "DW9714P AF VCM at 0x%02X (position read failed)", addr);
+    }
+}
+
 esp_err_t camera_module_init(void)
 {
     if (atomic_exchange(&s_initialized, true)) return ESP_OK;
@@ -299,6 +439,9 @@ esp_err_t camera_module_init(void)
         if (ret == ESP_OK) {
             atomic_store(&s_type, CAMERA_MODULE_OV5647);
             atomic_store(&s_present, true);
+            /* sensor 的预览格式已经写好，I2C1 也稳定；此时再探测 VCM。
+             * 没有 VCM 不影响拍照，只是点击对焦会提示不支持。 */
+            vcm_init_once();
             return ESP_OK;
         }
         if (attempt + 1 < 10) vTaskDelay(pdMS_TO_TICKS(200));

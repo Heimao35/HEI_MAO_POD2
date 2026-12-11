@@ -32,11 +32,20 @@ static const char *TAG = "ui_camera";
 
 #define CAMERA_HINT_POLL_MS 500
 #define CAMERA_NOTICE_MS    1600
+/* 点击与滑动的分界：主屏手势阈值是 40 px，这里取 20 px，既能把点击
+ * 与边缘滑动区分开，又不会把轻微手抖当成滑动。 */
+#define CAMERA_TAP_MAX_DRIFT 20
+#define CAMERA_FOCUS_BOX_SIZE 72
 
 static lv_obj_t *s_page;
 static lv_obj_t *s_canvas;
 static lv_obj_t *s_hint;
 static lv_obj_t *s_mode_label;
+static lv_obj_t *s_focus_box;      /* 点击对焦框（页面内、canvas 之上） */
+static lv_point_t s_tap_press;
+static bool s_tap_press_valid;
+static bool s_focus_waiting;       /* 已请求对焦，等待结果 */
+static uint32_t s_focus_box_until; /* 对焦结果框的保留截止 tick */
 static camera_capture_mode_t s_capture_mode = CAMERA_CAPTURE_PHOTO;
 static uint32_t s_notice_until;
 static bool s_canvas_visible;
@@ -61,6 +70,77 @@ static void set_mode_label(void)
     if (!s_mode_label) return;
     lv_label_set_text(s_mode_label, s_capture_mode == CAMERA_CAPTURE_PHOTO ? "拍照" : "录像");
     lv_obj_remove_flag(s_mode_label, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* 对焦框：比 canvas 晚创建，位于画面之上；不接收触摸，点击仍由 page
+ * 处理。颜色只表达状态（白=对焦中，绿=成功，红=失败）。 */
+static void focus_box_hide(void)
+{
+    if (s_focus_box) lv_obj_add_flag(s_focus_box, LV_OBJ_FLAG_HIDDEN);
+    s_focus_waiting = false;
+    s_focus_box_until = 0;
+}
+
+static void focus_box_show(int x, int y, lv_color_t color)
+{
+    if (!s_focus_box) return;
+    const int size = CAMERA_FOCUS_BOX_SIZE;
+    int left = x - size / 2;
+    int top = y - size / 2;
+    if (left < 0) left = 0;
+    if (top < 0) top = 0;
+    if (left > UI_HOR_RES - size) left = UI_HOR_RES - size;
+    if (top > UI_VER_RES - size) top = UI_VER_RES - size;
+    lv_obj_set_pos(s_focus_box, left, top);
+    lv_obj_set_style_border_color(s_focus_box, color, 0);
+    lv_obj_remove_flag(s_focus_box, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* 点击对焦的按下/释放处理：只记录起点，释放时位移小于阈值才算点击。
+ * 不调用 lv_event_stop_bubbling()，主屏的边缘手势（40 px）继续有效。 */
+static bool camera_page_tap_allowed(void)
+{
+    return s_page && page_is_shown() && !ui_lockscreen_is_visible() &&
+           !system_power_is_active() &&
+           ui_manager_get_current_mode() == UI_MODE_CAMERA;
+}
+
+static void camera_page_pressed_cb(lv_event_t *e)
+{
+    (void)e;
+    s_tap_press_valid = false;
+    if (!camera_page_tap_allowed()) return;
+    lv_indev_t *indev = lv_indev_active();
+    if (!indev) return;
+    lv_indev_get_point(indev, &s_tap_press);
+    s_tap_press_valid = true;
+}
+
+static void camera_page_released_cb(lv_event_t *e)
+{
+    (void)e;
+    if (!s_tap_press_valid) return;
+    s_tap_press_valid = false;
+    if (!camera_page_tap_allowed()) return;
+    if (s_capture_mode != CAMERA_CAPTURE_PHOTO) return;
+
+    lv_indev_t *indev = lv_indev_active();
+    if (!indev) return;
+    lv_point_t rel;
+    lv_indev_get_point(indev, &rel);
+    int dx = rel.x - s_tap_press.x;
+    int dy = rel.y - s_tap_press.y;
+    if (dx < 0) dx = -dx;
+    if (dy < 0) dy = -dy;
+    if (dx >= CAMERA_TAP_MAX_DRIFT || dy >= CAMERA_TAP_MAX_DRIFT) return;
+
+    if (camera_preview_capture_busy() || camera_preview_focus_busy()) return;
+    if (!camera_preview_request_focus((uint16_t)rel.x, (uint16_t)rel.y)) return;
+
+    /* 只保留对焦框：白色=对焦中，结果由定时器改成绿/红。 */
+    s_focus_waiting = true;
+    s_focus_box_until = 0;
+    focus_box_show(rel.x, rel.y, lv_color_white());
 }
 
 static void set_canvas_visible(bool visible)
@@ -114,6 +194,31 @@ static void camera_timer_cb(lv_timer_t *timer)
             s_notice_until = lv_tick_get() + CAMERA_NOTICE_MS;
             set_hint("保存失败", true);
         }
+    }
+
+    /* 对焦结果：先读 busy 再读结果。worker 的写入顺序是“先结果、后清
+     * busy”，所以看到 busy=false 时结果一定已经就绪；否则可能把刚完成
+     * 的一轮对焦误判为中止。对焦只改框颜色，不显示文字提示。 */
+    const bool focus_busy = camera_preview_focus_busy();
+    const int focus_result = camera_preview_take_focus_result();
+    if (focus_result > 0) {
+        s_focus_waiting = false;
+        s_focus_box_until = lv_tick_get() + CAMERA_NOTICE_MS;
+        if (s_focus_box)
+            lv_obj_set_style_border_color(s_focus_box, lv_color_hex(0x4CD964), 0);
+    } else if (focus_result < 0) {
+        s_focus_waiting = false;
+        s_focus_box_until = lv_tick_get() + CAMERA_NOTICE_MS;
+        if (s_focus_box)
+            lv_obj_set_style_border_color(s_focus_box, lv_color_hex(0xFF3B30), 0);
+    }
+    if (s_focus_waiting && !focus_busy) {
+        /* 停止预览/锁屏/切模式会中止对焦且不产生结果，直接收起对焦框。 */
+        focus_box_hide();
+    }
+    if (s_focus_box_until &&
+        (int32_t)(lv_tick_get() - s_focus_box_until) >= 0) {
+        focus_box_hide();
     }
 
     const camera_preview_state_t state = camera_preview_get_state();
@@ -173,6 +278,18 @@ void ui_camera_create(lv_obj_t *parent)
     lv_obj_remove_flag(s_canvas, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_canvas, LV_OBJ_FLAG_HIDDEN);
 
+    /* 对焦框：透明底色、白色 2 px 边框；不接收触摸，点击交给 page。 */
+    s_focus_box = lv_obj_create(s_page);
+    lv_obj_remove_style_all(s_focus_box);
+    lv_obj_set_size(s_focus_box, CAMERA_FOCUS_BOX_SIZE, CAMERA_FOCUS_BOX_SIZE);
+    lv_obj_set_style_bg_opa(s_focus_box, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_focus_box, 2, 0);
+    lv_obj_set_style_border_color(s_focus_box, lv_color_white(), 0);
+    lv_obj_set_style_radius(s_focus_box, 8, 0);
+    lv_obj_set_style_pad_all(s_focus_box, 0, 0);
+    lv_obj_remove_flag(s_focus_box, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_focus_box, LV_OBJ_FLAG_HIDDEN);
+
     s_hint = lv_label_create(s_page);
     lv_label_set_text(s_hint, "正在启动相机...");
     lv_obj_set_style_text_color(s_hint, UI_COLOR_TEXT, 0);
@@ -191,6 +308,10 @@ void ui_camera_create(lv_obj_t *parent)
     camera_preview_set_frame_callback(camera_frame_cb);
     volume_keys_set_camera_callback(ui_camera_handle_key);
     lv_timer_create(camera_timer_cb, CAMERA_HINT_POLL_MS, NULL);
+    /* 点击对焦：page 本身是 clickable，canvas 被显式设为不可点击，因此
+     * canvas 上的触摸会落到 page；EVENT_BUBBLE 保持边缘手势不受影响。 */
+    lv_obj_add_event_cb(s_page, camera_page_pressed_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_page, camera_page_released_cb, LV_EVENT_RELEASED, NULL);
     ESP_LOGI(TAG, "Camera page ready; GPIO35=shutter GPIO34=photo/video");
 }
 
@@ -203,6 +324,9 @@ void ui_camera_on_mode_enter(void)
 {
     s_capture_mode = CAMERA_CAPTURE_PHOTO;
     s_notice_until = 0;
+    focus_box_hide();
+    s_tap_press_valid = false;
+    (void)camera_preview_take_focus_result();
     set_canvas_visible(false);
     set_hint("正在启动相机...", true);
     set_mode_label();
@@ -214,6 +338,9 @@ void ui_camera_on_mode_leave(void)
 {
     volume_keys_set_mode(VOLUME_KEYS_MODE_VOLUME);
     camera_preview_request_stop();
+    focus_box_hide();
+    s_tap_press_valid = false;
+    (void)camera_preview_take_focus_result();
     set_canvas_visible(false);
     set_hint(NULL, false);
     if (s_mode_label) lv_obj_add_flag(s_mode_label, LV_OBJ_FLAG_HIDDEN);
@@ -225,6 +352,9 @@ void ui_camera_close_for_lock(void)
      * 与摄像头同时占用硬件资源。解锁后 500 ms 定时器会自动重启预览。 */
     volume_keys_set_mode(VOLUME_KEYS_MODE_VOLUME);
     camera_preview_request_stop();
+    focus_box_hide();
+    s_tap_press_valid = false;
+    (void)camera_preview_take_focus_result();
     set_canvas_visible(false);
     set_hint(NULL, false);
     if (s_mode_label) lv_obj_add_flag(s_mode_label, LV_OBJ_FLAG_HIDDEN);
@@ -239,9 +369,9 @@ void ui_camera_handle_key(camera_key_event_t event)
         return;
     }
 
-    /* 一轮拍照动作（取图/编码/保存/预览恢复）完成前不响应快门键，
-     * 模式切换也一并忽略；连击事件直接丢弃，避免排队第二次拍照。 */
-    if (camera_preview_capture_busy()) {
+    /* 一轮拍照（取图/编码/保存/预览恢复）或点击对焦完成前不响应
+     * 快门/模式键；连击事件直接丢弃，避免排队第二次拍照或中途移镜。 */
+    if (camera_preview_capture_busy() || camera_preview_focus_busy()) {
         lvgl_port_unlock();
         return;
     }

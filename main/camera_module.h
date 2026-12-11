@@ -39,6 +39,28 @@ bool camera_module_is_present(void);
 /** @brief 本轮开机识别到的模块类型。 */
 camera_module_type_t camera_module_get_type(void);
 
+/**
+ * @brief 本轮开机是否检测到 DW9714P 自动对焦 VCM。
+ *
+ * DW9714P 与 OV5647 共用 I2C1：先探测 0x0C（7-bit，手册 0x18 8-bit
+ * 写地址的常见解释），再探测 0x18。没有 VCM 时点击对焦直接提示不支持。
+ */
+bool camera_module_af_supported(void);
+
+/**
+ * @brief 设置 DW9714P DAC 焦点位置。
+ *
+ * 使用普通模式 direct write（2 字节，不写寄存器地址、不做 DLC/LSC
+ * 初始化），与 MTK FM50AF 示例一致。只能在相机 worker 中调用。
+ *
+ * @param position 0..1023；0 为镜头 INF 端，1023 为 MACRO 端。
+ * @return ESP_OK 或 I2C 错误；未检测到 VCM 时返回 ESP_ERR_INVALID_STATE。
+ */
+esp_err_t camera_module_af_set_position(int position);
+
+/** @brief 当前记录的 DAC 位置；未检测到 VCM 时为 0。 */
+int camera_module_af_get_position(void);
+
 #ifdef __cplusplus
 }
 #endif

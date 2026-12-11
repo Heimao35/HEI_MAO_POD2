@@ -56,6 +56,25 @@ bool camera_preview_capture_busy(void);
 /** 最近一次拍照结果：0=无新结果，1=成功，<0=esp_err_t。读取即清零。 */
 int camera_preview_take_capture_result(void);
 
+/** 是否检测到可用的 DW9714P AF VCM（开机探测结果）。 */
+bool camera_preview_focus_supported(void);
+
+/**
+ * @brief 请求以 (x,y) 为中心执行一轮点击对焦。
+ *
+ * 坐标为 460x460 预览页屏幕坐标。只在 STREAMING 且没有拍照/对焦在途
+ * 时接受；对焦在 camera worker 中异步执行，预览继续刷新。
+ *
+ * @return true 表示请求已接受；false 表示当前状态/硬件不允许。
+ */
+bool camera_preview_request_focus(uint16_t x, uint16_t y);
+
+/** 一轮点击对焦是否仍在进行。 */
+bool camera_preview_focus_busy(void);
+
+/** 最近一次对焦结果：0=无新结果/被中止，1=成功，<0=失败。读取即清零。 */
+int camera_preview_take_focus_result(void);
+
 /** 已发布预览帧计数（诊断/测试）。 */
 uint32_t camera_preview_frame_count(void);
 

@@ -100,11 +100,37 @@ static const char *TAG = "camera_preview";
 #define CAMERA_PREVIEW_RGB_SWAP   0
 #define CAMERA_PREVIEW_BYTE_SWAP  0
 
+/* ---- 点击对焦（DW9714P + FM50AF） ------------------------------------- */
+/* 评分直接使用 PPA 输出的 460x460 RGB565：点击坐标就是输出坐标，ROI 不
+ * 需要再做 sensor/PPA 坐标映射；评分和显示使用同一块缓冲，所见即所评。
+ *
+ * 实机日志确认有效焦段与 MTK FM50AF 示例一致：0..350 内出现峰值，
+ * 420 以后评分骤降。因此粗扫直接采用示例的 11 个位置：
+ *   {0, 15, 30, 50, 95, 140, 184, 224, 262, 300, 350}
+ * 细扫在粗扫峰值附近 ±32、步长 8。粗扫 11 点 + 细扫 9 点约 1.1 s，
+ * 预览在评分期间继续刷新。 */
+#define FOCUS_ROI_W               120
+#define FOCUS_ROI_H               120
+#define FOCUS_SETTLE_US           50000
+#define FOCUS_TIMEOUT_US          5000000   /* 一轮对焦的兜底上限 */
+#define FOCUS_EDGE_MIN            2
+#define FOCUS_MIN_SCORE           1500U
+#define FOCUS_MIN_MEAN            4U
+#define FOCUS_DAC_MAX             1023
+
+static const int16_t k_focus_coarse[] = {
+    /* 实机确认 FM50AF 有效焦段；峰值在 200..260 附近，350 后明显下降。 */
+    0, 15, 30, 50, 95, 140, 184, 224, 262, 300, 350,
+};
+#define FOCUS_COARSE_COUNT (sizeof(k_focus_coarse) / sizeof(k_focus_coarse[0]))
+#define FOCUS_FINE_COUNT   9
+
 
 typedef enum {
     CAM_EVT_START = 0,
     CAM_EVT_STOP,
     CAM_EVT_CAPTURE,
+    CAM_EVT_FOCUS,
 } cam_event_t;
 
 static QueueHandle_t s_events;
@@ -118,6 +144,31 @@ static atomic_bool s_capture_busy;
 static atomic_uint s_frame_count;
 static atomic_int s_capture_result;
 static camera_frame_cb_t s_frame_cb;
+
+/* ---- 点击对焦状态 ---- */
+static atomic_bool s_focus_busy;      /* UI 与 worker 共享 */
+static atomic_int s_focus_result;     /* 0=无/中止，1=成功，<0=失败 */
+static atomic_uint s_focus_x;         /* 点击点（460x460 预览坐标） */
+static atomic_uint s_focus_y;
+/* 以下只在 camera worker 中读写。 */
+static bool s_focus_active;
+static uint16_t s_focus_roi_x;
+static uint16_t s_focus_roi_y;
+static int s_focus_phase;             /* 0=粗扫，1=细扫 */
+static int s_focus_index;
+static int s_focus_pos;
+static int s_focus_prev_pos;
+static int64_t s_focus_settle_until_us;
+static int64_t s_focus_deadline_us;
+static uint32_t s_focus_coarse_score[FOCUS_COARSE_COUNT];
+static int16_t s_focus_fine_pos[FOCUS_FINE_COUNT];
+static uint32_t s_focus_fine_score[FOCUS_FINE_COUNT];
+static uint32_t s_focus_fine_mean[FOCUS_FINE_COUNT];
+static int s_focus_fine_count;
+
+/* 在 pipeline close / 帧发布路径中调用，定义在文件后半部分。 */
+static void camera_focus_abort(void);
+static void camera_focus_on_frame(const uint8_t *rgb565);
 
 /* 预览链路诊断：ISR 只累加，worker 每秒打印一次。 */
 static atomic_uint s_csi_get_count;
@@ -282,6 +333,21 @@ static bool IRAM_ATTR camera_trans_finished(esp_cam_ctlr_handle_t handle,
     return woken == pdTRUE;
 }
 
+/* OV5647 的格式表/软复位会把 0x3002 写回 0，GPIO0 会停止驱动 DW9714P
+ * 的 XSD（已实测确认 XSD 接在 GPIO0）。每次 set_format 成功后重新拉高
+ * GPIO0，并把上次的 DAC 位置写回，保证预览/1080p 切换和拍照后镜头
+ * 供电与焦点都不丢。 */
+static void camera_af_restore_after_format(void)
+{
+    if (!camera_module_af_supported()) return;
+    esp_err_t ret = camera_module_af_pad_high();
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "OV5647 GPIO0 high failed: %s", esp_err_to_name(ret));
+        return;
+    }
+    (void)camera_module_af_set_position(camera_module_af_get_position());
+}
+
 static esp_err_t sensor_open(void)
 {
     if (!s_sensor) {
@@ -292,7 +358,9 @@ static esp_err_t sensor_open(void)
         s_still_fmt = camera_module_still_format();
     }
     if (!s_sensor || !s_preview_fmt || !s_still_fmt) return ESP_ERR_NOT_FOUND;
-    return esp_cam_sensor_set_format(s_sensor, s_preview_fmt);
+    esp_err_t ret = esp_cam_sensor_set_format(s_sensor, s_preview_fmt);
+    if (ret == ESP_OK) camera_af_restore_after_format();
+    return ret;
 }
 
 static esp_err_t sensor_close(void)
@@ -614,6 +682,9 @@ static esp_err_t preview_pipeline_open(void)
     if (!s_preview_fmt) return ESP_ERR_INVALID_STATE;
     esp_err_t ret = esp_cam_sensor_set_format(s_sensor, s_preview_fmt);
     if (ret != ESP_OK) return ret;
+    /* set_format 会把 0x3002 写回 0；VCM 的 XSD 接在 GPIO0，必须马上
+     * 重新拉高并恢复上次焦点，否则预览打开时镜头会掉电失焦。 */
+    camera_af_restore_after_format();
 
     /* 预览窗口左移，使预览中心与 1920x1080 照片中心一致。失败只告警，
      * 后续开流/取帧仍可给出诊断日志。 */
@@ -679,6 +750,9 @@ static esp_err_t preview_pipeline_open(void)
 
 static void preview_pipeline_close(void)
 {
+    /* 停流/切 1080p/退出页面前先结束对焦，恢复对焦前 VCM 位置，避免
+     * 镜头停在粗扫中间位置。正常拍照路径也会在这里兜底一次。 */
+    camera_focus_abort();
     const bool csi_released = csi_isp_stop();
     if (s_mipi_ldo) {
         (void)esp_ldo_release_channel(s_mipi_ldo);
@@ -755,6 +829,9 @@ static void publish_preview_frame(void *raw)
     if (ret == ESP_OK) {
         atomic_fetch_add(&s_ppa_ok_count, 1);
         s_last_frame_us = now;
+        /* 评分使用刚完成的 PPA 输出；放在 frame callback 之前，避免 UI
+         * 等 LVGL 锁拖慢对焦节奏。 */
+        camera_focus_on_frame(s_out_bufs[idx]);
         const uint32_t seq = atomic_fetch_add(&s_frame_count, 1) + 1;
         if (s_frame_cb) {
             atomic_fetch_add(&s_frame_cb_count, 1);
@@ -765,6 +842,223 @@ static void publish_preview_frame(void *raw)
         if (errors <= 3)
             ESP_LOGE(TAG, "PPA frame failed: %s", esp_err_to_name(ret));
     }
+}
+
+/* -------------------------------------------------------------------------
+ * 点击对焦实现
+ *
+ * 使用 460x460 PPA 输出上的绿色通道梯度（Tenengrad 思路）作为清晰度
+ * 评分。选择 CPU 评分而不是 ISP AF controller 的原因：
+ *  - ISP AF controller 的窗口只能在创建时固定，点击 ROI 需要在一轮对焦
+ *    开始时删/建 controller，流中生命周期风险较大；
+ *  - 这里的评分直接读取用户看到的 460x460 缓冲，点击坐标就是 ROI 坐标，
+ *    不需要再映射到 800x800/PPA crop；
+ *  - ROI 只有 120x120，每个位姿算一次，CPU 开销可以忽略。
+ * 如果后续需要硬件 AF 统计，可替换 focus_compute_score() 的数据来源，
+ * 状态机不变。
+ * ---------------------------------------------------------------------- */
+static int focus_clamp_int(int value, int lo, int hi)
+{
+    if (value < lo) return lo;
+    if (value > hi) return hi;
+    return value;
+}
+
+/* 绿色通道梯度评分。忽略幅度小于 FOCUS_EDGE_MIN 的差值以抑制弱光噪声；
+ * 返回平方梯度和，mean_out 返回 ROI 的平均绿色值（0..63）。 */
+static uint32_t focus_compute_score(const uint8_t *buf, uint16_t roi_x,
+                                    uint16_t roi_y, uint32_t *mean_out)
+{
+    const uint16_t *pixels = (const uint16_t *)buf;
+    uint32_t grad = 0;
+    uint32_t luma = 0;
+    uint32_t count = 0;
+
+    for (int y = roi_y; y < roi_y + FOCUS_ROI_H - 1; ++y) {
+        const uint16_t *row = pixels + (size_t)y * PREVIEW_OUT_W + roi_x;
+        const uint16_t *next = row + PREVIEW_OUT_W;
+        for (int x = 0; x < FOCUS_ROI_W - 1; ++x) {
+            const uint32_t g0 = (row[x] >> 5) & 0x3F;
+            const uint32_t gx = (row[x + 1] >> 5) & 0x3F;
+            const uint32_t gy = (next[x] >> 5) & 0x3F;
+            const int dx = (int)gx - (int)g0;
+            const int dy = (int)gy - (int)g0;
+            if (dx >= FOCUS_EDGE_MIN || dx <= -FOCUS_EDGE_MIN)
+                grad += (uint32_t)(dx * dx);
+            if (dy >= FOCUS_EDGE_MIN || dy <= -FOCUS_EDGE_MIN)
+                grad += (uint32_t)(dy * dy);
+            luma += g0;
+            ++count;
+        }
+    }
+    if (mean_out) *mean_out = count ? luma / count : 0;
+    return grad;
+}
+
+/* 把 VCM 移到 position 并重新开始 settle 计时。失败时结束本轮对焦。 */
+static bool camera_focus_move(int position, int64_t now_us)
+{
+    if (camera_module_af_set_position(position) != ESP_OK) {
+        ESP_LOGW(TAG, "AF VCM write failed at DAC %d", position);
+        return false;
+    }
+    s_focus_pos = position;
+    s_focus_settle_until_us = now_us + FOCUS_SETTLE_US;
+    return true;
+}
+
+/* 在粗扫最优点附近生成细扫位置（±32，步长 8）；夹在 0..1023 并去重。 */
+static int camera_focus_build_fine(int center, int16_t *out)
+{
+    static const int offsets[] = {-32, -24, -16, -8, 0, 8, 16, 24, 32};
+    int count = 0;
+    for (unsigned i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+        int pos = focus_clamp_int(center + offsets[i], 0, FOCUS_DAC_MAX);
+        if (count == 0 || out[count - 1] != pos) {
+            out[count++] = (int16_t)pos;
+        }
+    }
+    return count;
+}
+
+/* 对焦被停止/锁屏/拍照中止：恢复对焦前位置，不向 UI 报结果。 */
+static void camera_focus_abort(void)
+{
+    if (!atomic_load(&s_focus_busy) && !s_focus_active) return;
+
+    if (s_focus_active && camera_module_af_supported()) {
+        (void)camera_module_af_set_position(s_focus_prev_pos);
+    }
+    s_focus_active = false;
+    atomic_store(&s_focus_result, 0);
+    atomic_store(&s_focus_busy, false);
+    ESP_LOGI(TAG, "AF aborted");
+}
+
+/* 对焦失败：恢复对焦前位置，向 UI 报负结果。 */
+static void camera_focus_fail(int err)
+{
+    if (camera_module_af_supported()) {
+        (void)camera_module_af_set_position(s_focus_prev_pos);
+    }
+    s_focus_active = false;
+    atomic_store(&s_focus_result, err < 0 ? err : -(int)ESP_FAIL);
+    atomic_store(&s_focus_busy, false);
+    ESP_LOGW(TAG, "AF failed (%d); restored DAC=%d", err, s_focus_prev_pos);
+}
+
+/* 开始一轮点击对焦。调用时 s_focus_busy 已由 request_focus 置位。 */
+static void camera_focus_start(void)
+{
+    if (atomic_load(&s_state) != CAMERA_PREVIEW_STREAMING ||
+        !camera_module_af_supported() || atomic_load(&s_capture_busy)) {
+        atomic_store(&s_focus_result, -(int)ESP_ERR_INVALID_STATE);
+        atomic_store(&s_focus_busy, false);
+        return;
+    }
+
+    s_focus_prev_pos = camera_module_af_get_position();
+    const int tap_x = focus_clamp_int((int)atomic_load(&s_focus_x), 0,
+                                      PREVIEW_OUT_W - 1);
+    const int tap_y = focus_clamp_int((int)atomic_load(&s_focus_y), 0,
+                                      PREVIEW_OUT_H - 1);
+    s_focus_roi_x = (uint16_t)focus_clamp_int(tap_x - FOCUS_ROI_W / 2, 0,
+                                              PREVIEW_OUT_W - FOCUS_ROI_W);
+    s_focus_roi_y = (uint16_t)focus_clamp_int(tap_y - FOCUS_ROI_H / 2, 0,
+                                              PREVIEW_OUT_H - FOCUS_ROI_H);
+    s_focus_phase = 0;
+    s_focus_index = 0;
+    s_focus_active = true;
+
+    const int64_t now = esp_timer_get_time();
+    s_focus_deadline_us = now + FOCUS_TIMEOUT_US;
+    ESP_LOGI(TAG, "AF start tap=(%d,%d) roi=(%u,%u) prev_dac=%d",
+             tap_x, tap_y, (unsigned)s_focus_roi_x, (unsigned)s_focus_roi_y,
+             s_focus_prev_pos);
+    if (!camera_focus_move(k_focus_coarse[0], now)) {
+        camera_focus_fail(-(int)ESP_FAIL);
+    }
+}
+
+/* 每个成功的 PPA 输出帧调用一次；settle 到期后评分并推进搜索。 */
+static void camera_focus_on_frame(const uint8_t *rgb565)
+{
+    if (!s_focus_active) return;
+    const int64_t now = esp_timer_get_time();
+    if (now < s_focus_settle_until_us) return;
+
+    uint32_t mean = 0;
+    const uint32_t score = focus_compute_score(rgb565, s_focus_roi_x,
+                                               s_focus_roi_y, &mean);
+
+    if (s_focus_phase == 0) {
+        s_focus_coarse_score[s_focus_index] = score;
+        ESP_LOGI(TAG, "AF coarse pos=%d score=%u mean=%u",
+                 s_focus_pos, (unsigned)score, (unsigned)mean);
+
+        if (s_focus_index + 1 < (int)FOCUS_COARSE_COUNT) {
+            ++s_focus_index;
+            if (!camera_focus_move(k_focus_coarse[s_focus_index], now)) {
+                camera_focus_fail(-(int)ESP_FAIL);
+            }
+            return;
+        }
+
+        int best = 0;
+        for (int i = 1; i < (int)FOCUS_COARSE_COUNT; ++i) {
+            if (s_focus_coarse_score[i] > s_focus_coarse_score[best]) best = i;
+        }
+        const int center = k_focus_coarse[best];
+        s_focus_fine_count = camera_focus_build_fine(center, s_focus_fine_pos);
+        s_focus_phase = 1;
+        s_focus_index = 0;
+        ESP_LOGI(TAG, "AF coarse best pos=%d score=%u; fine from %d",
+                 center, (unsigned)s_focus_coarse_score[best],
+                 s_focus_fine_pos[0]);
+        if (!camera_focus_move(s_focus_fine_pos[0], now)) {
+            camera_focus_fail(-(int)ESP_FAIL);
+        }
+        return;
+    }
+
+    s_focus_fine_score[s_focus_index] = score;
+    s_focus_fine_mean[s_focus_index] = mean;
+    ESP_LOGI(TAG, "AF fine pos=%d score=%u mean=%u",
+             s_focus_pos, (unsigned)score, (unsigned)mean);
+
+    if (s_focus_index + 1 < s_focus_fine_count) {
+        ++s_focus_index;
+        if (!camera_focus_move(s_focus_fine_pos[s_focus_index], now)) {
+            camera_focus_fail(-(int)ESP_FAIL);
+        }
+        return;
+    }
+
+    int best = 0;
+    for (int i = 1; i < s_focus_fine_count; ++i) {
+        if (s_focus_fine_score[i] > s_focus_fine_score[best]) best = i;
+    }
+    const int best_pos = s_focus_fine_pos[best];
+    const uint32_t best_score = s_focus_fine_score[best];
+    const uint32_t best_mean = s_focus_fine_mean[best];
+    const bool dark = best_mean < FOCUS_MIN_MEAN;
+    const bool ok = !dark && best_score >= FOCUS_MIN_SCORE;
+
+    ESP_LOGI(TAG, "AF done pos=%d score=%u mean=%u %s", best_pos,
+             (unsigned)best_score, (unsigned)best_mean,
+             ok ? "ok" : (dark ? "too-dark" : "low-contrast"));
+    if (!ok) {
+        camera_focus_fail(dark ? -(int)ESP_ERR_INVALID_STATE
+                               : -(int)ESP_ERR_NOT_FOUND);
+        return;
+    }
+    if (camera_module_af_set_position(best_pos) != ESP_OK) {
+        camera_focus_fail(-(int)ESP_FAIL);
+        return;
+    }
+    s_focus_active = false;
+    atomic_store(&s_focus_result, 1);
+    atomic_store(&s_focus_busy, false);
 }
 
 static void process_preview_frames(void)
@@ -802,6 +1096,9 @@ static bool still_capture_frame(void **frame_out)
     s_still_skip_frames = STILL_SKIP_FRAMES;
     esp_err_t ret = esp_cam_sensor_set_format(s_sensor, s_still_fmt);
     if (ret == ESP_OK) {
+        /* 切 1080p 的格式表同样会写 0x3002=0；重新拉高 GPIO0 并写回
+         * 拍照前的焦点位置。后面的 20 帧 AE 等待也覆盖了镜头 settle。 */
+        camera_af_restore_after_format();
         ret = csi_isp_start(s_still_fmt,
                             STILL_SENSOR_W, STILL_SENSOR_H,
                             STILL_SENSOR_W, STILL_SENSOR_H,
@@ -1166,14 +1463,34 @@ static void camera_task(void *arg)
                 stop_preview();
                 break;
             case CAM_EVT_CAPTURE:
-                if (atomic_load(&s_state) == CAMERA_PREVIEW_STREAMING) capture_still();
+                if (atomic_load(&s_state) == CAMERA_PREVIEW_STREAMING &&
+                    !atomic_load(&s_focus_busy)) {
+                    capture_still();
+                } else if (atomic_load(&s_focus_busy)) {
+                    /* 对焦在途时拒绝拍照，避免镜头运动与传感器切模式冲突。
+                     * UI 正常会在按键层拦截，这里只是 worker 兜底。 */
+                    atomic_store(&s_capture_result, -(int)ESP_ERR_INVALID_STATE);
+                }
                 /* capture_still 已包含取图/编码/保存/预览恢复；到这里才算
                  * 一轮拍照动作完成，释放快门。 */
                 atomic_store(&s_capture_busy, false);
                 break;
+            case CAM_EVT_FOCUS:
+                if (atomic_load(&s_state) == CAMERA_PREVIEW_STREAMING) {
+                    camera_focus_start();
+                } else {
+                    atomic_store(&s_focus_result, -(int)ESP_ERR_INVALID_STATE);
+                    atomic_store(&s_focus_busy, false);
+                }
+                break;
             default:
                 break;
             }
+        }
+        /* 预览帧卡住时对焦状态机也不会推进；5 s 兜底结束并恢复原位。 */
+        if (s_focus_active && esp_timer_get_time() > s_focus_deadline_us) {
+            ESP_LOGW(TAG, "AF timeout");
+            camera_focus_fail(-(int)ESP_ERR_TIMEOUT);
         }
         if (atomic_load(&s_state) == CAMERA_PREVIEW_STREAMING)
             process_preview_frames();
@@ -1246,6 +1563,8 @@ void camera_preview_request_capture(void)
 {
     if (!s_events) return;
     if (atomic_load(&s_state) != CAMERA_PREVIEW_STREAMING) return;
+    /* 对焦在途时不允许拍照：镜头正在移动，且拍照会切 ISP/传感器模式。 */
+    if (atomic_load(&s_focus_busy)) return;
     /* 一轮拍照动作（取图/编码/保存/预览恢复）结束前拒绝新的快门，
      * 避免连击把第二个 CAPTURE 事件排进队列后再次拍照。 */
     if (atomic_exchange(&s_capture_busy, true)) return;
@@ -1281,6 +1600,43 @@ bool camera_preview_capture_busy(void)
 int camera_preview_take_capture_result(void)
 {
     return atomic_exchange(&s_capture_result, 0);
+}
+
+bool camera_preview_focus_supported(void)
+{
+    return camera_module_af_supported();
+}
+
+bool camera_preview_request_focus(uint16_t x, uint16_t y)
+{
+    if (!s_events) return false;
+    if (atomic_load(&s_state) != CAMERA_PREVIEW_STREAMING) return false;
+    if (atomic_load(&s_capture_busy)) return false;
+    if (!camera_module_af_supported()) return false;
+
+    /* 先原子占用 busy，再投递事件；连击/重复点击不会排队第二轮。 */
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&s_focus_busy, &expected, true)) {
+        return false;
+    }
+    atomic_store(&s_focus_x, x);
+    atomic_store(&s_focus_y, y);
+    const cam_event_t ev = CAM_EVT_FOCUS;
+    if (xQueueSend(s_events, &ev, 0) != pdTRUE) {
+        atomic_store(&s_focus_busy, false);
+        return false;
+    }
+    return true;
+}
+
+bool camera_preview_focus_busy(void)
+{
+    return atomic_load(&s_focus_busy);
+}
+
+int camera_preview_take_focus_result(void)
+{
+    return atomic_exchange(&s_focus_result, 0);
 }
 
 uint32_t camera_preview_frame_count(void)
