@@ -6,8 +6,8 @@
  *   P4 GPIO18 -> U4 CLK,  GPIO19 -> CMD,
  *   GPIO14/15/16/17 -> DAT0/1/2/3（P4 侧矩阵路由，slot0 的 SD 卡不受影响）。
  * U4 已烧写 XPD_SDIO_* eFuse 固定 VDD_SDIO=3.3 V，因此 DAT2 上拉可保留，
- * 链路按 4-bit 初始化。U4 始终由 ALDO3 供电，本模块不驱动 CHIP_PU，
- * 避免 P4 每次启动都复位蓝牙协处理器。
+ * 链路按 4-bit 初始化。U4 由 ALDO3 常供电；CHIP_PU 由 u4_power 控制，
+ * 蓝牙关闭时保持复位，打开时才释放并重新初始化 SDIO。
  *
  * 协议：
  * - 主机 -> U4：LINK_MSG_CMD / LINK_MSG_PCM，经 essl_send_packet 写入 U4
@@ -18,8 +18,9 @@
  * - HELLO 在链路打开后发送；U4 的 BT 协议栈尚未就绪时可能返回错误，
  *   worker 每秒重试，直到收到 LINK_EVT_READY。
  *
- * 当前阶段不做 PCM 转发（音频路由后续接入）；本文件已经读取并记录
- * AUDIO_RATE 事件，便于下一阶段按实际 SBC 采样率重采样。
+ * PCM 由 bt_audio_stream 重采样为 U4 当前 SBC 采样率后，按 credit 通过
+ * LINK_MSG_PCM 发送；A2DP 媒体流只在有 PCM 时自动启动，空闲 5 秒后发
+ * MEDIA_STOP 暂停，以便 U4 的 Bluedroid 空闲策略进入 sniff。
  */
 
 #include "bt_link.h"
@@ -70,6 +71,29 @@ static const char *TAG = "bt_link";
 #define BT_LINK_REG_POLL_MS 500
 #define BT_LINK_REG_FAIL_LIMIT 3
 #define BT_LINK_MAX_SEND_FAILS 20
+
+/* A2DP 媒体流空闲停流策略。
+ *
+ * 连接耳机后如果一直保持 AVDTP 流，U4 必须持续编码/发送静音，实测整机
+ * 与播放音乐一样约 100 mA。这里在 PCM 队列连续 5 秒为空时挂起媒体流；
+ * U4 收到 MEDIA_STOP 后只暂停 AVDTP、保留 ACL，Bluedroid 的 A2DP idle
+ * 策略随后可以请求 sniff，从而降低空闲功耗。
+ *
+ * 5 秒比单曲间隙长，避免正常切歌时反复 suspend/resume；播放中 PCM 持续
+ * 到达，计时不断刷新，不会触发停流。 */
+#define BT_LINK_MEDIA_IDLE_STOP_US   (5LL * 1000 * 1000)
+
+/* 启动阈值：约 5 ms 的 48 kHz/16-bit 立体声。音频解码/视频 worker 通常
+ * 一次写入数 KB，积累到该阈值再发 MEDIA_START，避免单个小包或抖动造成
+ * start/stop 反复切换。 */
+#define BT_LINK_MEDIA_START_BYTES    1024U
+
+/* MEDIA_START 重试间隔：前 6 次 700 ms（覆盖 A2DP 刚连接时的
+ * CHECK_SRC_RDY 窗口），之后退到 2 秒。重试只在仍有 PCM 时进行，
+ * 空闲时不会产生持续射频活动。 */
+#define BT_LINK_MEDIA_START_RETRY_US (700LL * 1000)
+#define BT_LINK_MEDIA_SLOW_RETRY_US  (2LL * 1000 * 1000)
+#define BT_LINK_MEDIA_FAST_RETRIES   6U
 
 /* ============================ 命令队列 ============================ */
 
@@ -123,9 +147,12 @@ static bool s_fw_info_requested;
 static unsigned s_send_failures;
 static unsigned s_reg_failures;
 static uint16_t s_audio_rate;
+/* s_media_streaming 表示 P4 已经请求并希望保持 A2DP 媒体流；它不等同于
+ * U4 上报的 s_media_state（U4 可能还在 STARTING/STOPPING）。空闲停流后
+ * 这里清 false，但 s_media_state 可能仍是 STARTED，直到 U4 处理完
+ * MEDIA_STOP；send_pcm() 用 s_media_stop_retry_us 补发丢失的停止命令。 */
 static bool s_media_streaming;
 static int64_t s_last_pcm_us;
-static int64_t s_last_media_start_us;
 static int64_t s_pcm_diag_us;
 /* 用户开关同时控制 U4 CHIP_PU：关闭时在断开 A2DP 后拉低 EN，打开时
  * 释放 EN 并等待 U4 启动，再重新初始化 SDIO 链路。 */
@@ -134,6 +161,7 @@ static int64_t s_link_open_after_us;
 static int64_t s_power_off_at_us;
 static int s_media_state = LINK_MEDIA_IDLE;
 static int64_t s_media_retry_us;
+static int64_t s_media_stop_retry_us;
 static unsigned s_media_retry_count;
 static uint8_t s_volume_127 = 127;
 
@@ -263,26 +291,28 @@ static void handle_event(const uint8_t *payload, size_t len)
         bt_stream_reset();
         if (len >= 7) bt_audio_link_connected(payload + 1);
 
-        /* 连接成功就启动 A2DP 媒体流，即使当前没有音乐。U4 数据回调会
-         * 用静音填充空 ring，保持 AVDTP 流活跃；否则部分耳机在 5 秒左右
-         * 检测到 source 未推流会主动断开。 */
+        /* 连接成功只建立 A2DP/AVRCP 链路，不主动启动媒体流。
+         *
+         * 旧实现会立即发 MEDIA_START，并在没有音乐时由 U4 持续发送静音
+         * 保活，导致空闲功耗与播放音乐一样高。现在等到 send_pcm() 看到
+         * 真实 PCM 后才启动；空闲连接由 Bluedroid 的 A2DP idle 策略进入
+         * sniff。注意：部分耳机可能在 AVDTP 长时间无流后主动断开，需要
+         * 实机确认；若发生，可改用“空闲断开 + 播放时重连”。 */
+        s_media_state = LINK_MEDIA_IDLE;
+        s_media_retry_us = 0;
+        s_media_retry_count = 0;
+        s_media_stop_retry_us = 0;
+        int64_t now = esp_timer_get_time();
+        s_last_pcm_us = now;
         if (atomic_load(&s_enabled)) {
-            int64_t now = esp_timer_get_time();
             /* PCM 响度由 P4 侧数字增益控制；音箱端 AVRCP 固定在最大，
              * 避免同时衰减。命令失败会由 U4 打印。 */
             uint8_t sink_max = 127;
             s_volume_127 = sink_max;
             send_cmd(LINK_CMD_VOLUME, &sink_max, 1);
             ESP_LOGI(TAG, "AVRCP sink volume -> 127 (P4 PCM gain controls loudness)");
-            send_cmd(LINK_CMD_MEDIA_START, NULL, 0);
-            s_media_state = LINK_MEDIA_IDLE;
-            s_media_streaming = true;
-            s_media_retry_count = 0;
-            s_media_retry_us = now + 700000LL;
-            s_last_media_start_us = now;
-            s_last_pcm_us = now;
-            ESP_LOGI(TAG, "A2DP media stream started (idle silence until PCM)");
         }
+        ESP_LOGI(TAG, "A2DP connected; media starts only when PCM arrives");
         break;
     }
     case LINK_EVT_DISCONNECTED:
@@ -293,6 +323,9 @@ static void handle_event(const uint8_t *payload, size_t len)
         s_media_streaming = false;
         s_media_state = LINK_MEDIA_IDLE;
         s_media_retry_us = 0;
+        s_media_stop_retry_us = 0;
+        s_media_retry_count = 0;
+        s_last_pcm_us = 0;
         bt_stream_reset();
         bt_audio_link_disconnected();
         break;
@@ -302,10 +335,33 @@ static void handle_event(const uint8_t *payload, size_t len)
             if (payload[1] == LINK_MEDIA_STARTED) {
                 s_media_streaming = true;
                 s_media_retry_count = 0;
+                s_media_retry_us = 0;
+                s_media_stop_retry_us = 0;
                 ESP_LOGI(TAG, "U4 media STARTED");
-            } else if (payload[1] == LINK_MEDIA_IDLE) {
+            } else if (payload[1] == LINK_MEDIA_IDLE ||
+                       payload[1] == LINK_MEDIA_STOPPING) {
+                /* 停流是预期路径（空闲 5 秒后 P4 主动发 MEDIA_STOP），也
+                 * 可能是 A2DP start 失败后 U4 自己回到 IDLE。
+                 *
+                 * 预期停流时 s_media_streaming 已经在 send_pcm() 里清
+                 * false，此时保留 retry_us=0，下一次真实 PCM 可以立即
+                 * 启动。若 U4 在我们仍希望推流时回到 IDLE，则必须设一个
+                 * 退避，否则 send_pcm() 会在每 20 ms 轮询里立即重发
+                 * MEDIA_START，形成高频 start/IDLE 循环。 */
+                bool was_streaming = s_media_streaming;
                 s_media_streaming = false;
-                ESP_LOGW(TAG, "U4 media IDLE");
+                s_media_stop_retry_us = 0;
+                if (was_streaming) {
+                    ++s_media_retry_count;
+                    s_media_retry_us = esp_timer_get_time() +
+                        (s_media_retry_count < BT_LINK_MEDIA_FAST_RETRIES
+                             ? BT_LINK_MEDIA_START_RETRY_US
+                             : BT_LINK_MEDIA_SLOW_RETRY_US);
+                }
+                if (payload[1] == LINK_MEDIA_IDLE)
+                    ESP_LOGI(TAG, "U4 media IDLE (stream stopped)");
+                else
+                    ESP_LOGI(TAG, "U4 media STOPPING");
             }
         }
         break;
@@ -443,6 +499,10 @@ static void link_close(void)
     s_connect_pending = false;
     s_media_streaming = false;
     s_media_state = LINK_MEDIA_IDLE;
+    s_media_retry_us = 0;
+    s_media_stop_retry_us = 0;
+    s_media_retry_count = 0;
+    s_last_pcm_us = 0;
     bt_stream_reset();
     s_rx_len = 0;
     s_proto_version = 0;
@@ -545,6 +605,10 @@ static esp_err_t link_open(void)
     s_reg_failures = 0;
     s_audio_rate = 0;
     s_media_streaming = false;
+    s_media_state = LINK_MEDIA_IDLE;
+    s_media_retry_us = 0;
+    s_media_stop_retry_us = 0;
+    s_media_retry_count = 0;
     s_last_pcm_us = 0;
     bt_stream_reset();
     s_last_hello_us = 0;
@@ -654,12 +718,22 @@ static void handle_msg(const bt_link_msg_t *msg)
         break;
     case BT_LINK_MSG_MEDIA_START:
         if (!enabled) break;
-        if (s_hello_confirmed)
+        if (s_hello_confirmed) {
             send_cmd(LINK_CMD_MEDIA_START, NULL, 0);
+            s_media_streaming = true;
+            s_media_stop_retry_us = 0;
+            s_media_retry_us = esp_timer_get_time() +
+                               BT_LINK_MEDIA_START_RETRY_US;
+        }
         break;
     case BT_LINK_MSG_MEDIA_STOP:
-        if (s_hello_confirmed)
+        if (s_hello_confirmed) {
+            s_media_streaming = false;
+            s_media_retry_us = 0;
+            s_media_retry_count = 0;
+            s_media_stop_retry_us = esp_timer_get_time() + 1000000LL;
             send_cmd(LINK_CMD_MEDIA_STOP, NULL, 0);
+        }
         break;
     case BT_LINK_MSG_FORGET:
         if (s_hello_confirmed)
@@ -687,6 +761,10 @@ static void apply_disabled(void)
     s_connect_pending = false;
     s_media_streaming = false;
     s_media_state = LINK_MEDIA_IDLE;
+    s_media_retry_us = 0;
+    s_media_stop_retry_us = 0;
+    s_media_retry_count = 0;
+    s_last_pcm_us = 0;
     bt_stream_reset();
     if (!s_hello_confirmed) return;
     send_cmd(LINK_CMD_MEDIA_STOP, NULL, 0);
@@ -698,8 +776,14 @@ static void apply_disabled(void)
  *
  * credit 以 256 字节为单位，表示 U4 16 KiB PCM ring 的空闲空间。每轮
  * 最多读一次寄存器，然后连续发送到本次 credit 用完；下一轮再读。
- * A2DP 媒体流在连接后保持活跃（无 PCM 时由 U4 填静音），本函数在
- * U4 未确认 STARTED 时快速重发 MEDIA_START。
+ *
+ * 媒体流启停也在这里统一管理：
+ * - 连接后不主动推流；bt_stream 中积累到启动阈值才发 MEDIA_START。
+ * - 连续 BT_LINK_MEDIA_IDLE_STOP_US 没有待发 PCM 时发 MEDIA_STOP，
+ *   让 U4 暂停 AVDTP、保留 ACL，随后由 Bluedroid 的 A2DP idle 策略
+ *   请求 sniff。
+ * - U4 未确认 STARTED 时只在仍有 PCM 时重试；队列为空时不会无限重发
+ *   MEDIA_START。
  */
 static void send_pcm(int64_t now)
 {
@@ -707,23 +791,72 @@ static void send_pcm(int64_t now)
         if (s_media_streaming) {
             send_cmd(LINK_CMD_MEDIA_STOP, NULL, 0);
             s_media_streaming = false;
+            s_media_retry_us = 0;
+            s_media_stop_retry_us = 0;
+            s_media_retry_count = 0;
         }
         return;
     }
 
-    /* U4 尚未确认 STARTED 时快速重发 MEDIA_START（700 ms，超过 6 次
-     * 后退到 2 s）。重连后 A2DP 就绪时序可能与首次配对不同，单次发送
-     * 容易落在 CHECK_SRC_RDY 失败窗口，耳机就会把空闲 source 断开。 */
-    if (s_media_state != LINK_MEDIA_STARTED && now >= s_media_retry_us) {
-        send_cmd(LINK_CMD_MEDIA_START, NULL, 0);
-        s_media_streaming = true;
-        ++s_media_retry_count;
-        s_media_retry_us = now + (s_media_retry_count < 6 ? 700000LL : 2000000LL);
-        ESP_LOGI(TAG, "media start retry %u (U4 state %d)",
-                 s_media_retry_count, s_media_state);
+    size_t queued = bt_stream_queued();
+    /* 队列里有数据就认为音频仍活跃。不能用“最近一次真正发送”计时：
+     * U4 credit 短暂为 0 时数据会留在队列里，误停正在播放的流。 */
+    if (queued) s_last_pcm_us = now;
+
+    /* 空闲停流：PCM 队列耗尽并持续超过阈值后挂起 A2DP。U4 收到
+     * LINK_CMD_MEDIA_STOP 会走 ESP_A2D_MEDIA_CTRL_SUSPEND，保留 ACL；
+     * 之后 Bluedroid 的 A2DP idle 策略可以请求 sniff。 */
+    if (s_media_streaming && queued == 0 &&
+        now - s_last_pcm_us >= BT_LINK_MEDIA_IDLE_STOP_US) {
+        send_cmd(LINK_CMD_MEDIA_STOP, NULL, 0);
+        s_media_streaming = false;
+        s_media_retry_us = 0;
+        s_media_retry_count = 0;
+        /* 停止命令可能丢失；1 秒后若 U4 仍报 STARTED 再补发一次。 */
+        s_media_stop_retry_us = now + 1000000LL;
+        ESP_LOGI(TAG, "A2DP media idle %lld ms; suspended (PCM queue empty)",
+                 (long long)((now - s_last_pcm_us) / 1000));
     }
 
-    if (bt_stream_queued() >= 4U) {
+    /* 新音频到达：积累到最小块后再启动，避免单个小包造成 start/stop
+     * 抖动。s_media_retry_us 同时承担“启动失败后至少等 700 ms 再试”的
+     * 退避；空闲停流后它被清零，下一次播放可以立即启动。 */
+    if (!s_media_streaming && queued >= BT_LINK_MEDIA_START_BYTES &&
+        now >= s_media_retry_us) {
+        send_cmd(LINK_CMD_MEDIA_START, NULL, 0);
+        s_media_streaming = true;
+        s_media_stop_retry_us = 0;
+        s_media_retry_us = now + BT_LINK_MEDIA_START_RETRY_US;
+        ESP_LOGI(TAG, "PCM pending (%u bytes); starting A2DP media",
+                 (unsigned)queued);
+    }
+
+    /* U4 尚未确认 STARTED：只在仍有 PCM 时重试。无 PCM 时上面的空闲
+     * 分支会停流，因此不会出现旧实现那种连接空闲时每 2 秒重发
+     * MEDIA_START 的持续射频活动。 */
+    if (s_media_streaming && s_media_state != LINK_MEDIA_STARTED &&
+        queued && now >= s_media_retry_us) {
+        send_cmd(LINK_CMD_MEDIA_START, NULL, 0);
+        ++s_media_retry_count;
+        s_media_retry_us = now +
+            (s_media_retry_count < BT_LINK_MEDIA_FAST_RETRIES
+                 ? BT_LINK_MEDIA_START_RETRY_US
+                 : BT_LINK_MEDIA_SLOW_RETRY_US);
+        ESP_LOGI(TAG, "media start retry %u (U4 state %d, queued=%u)",
+                 s_media_retry_count, s_media_state, (unsigned)queued);
+    }
+
+    /* 停止命令可能因 SDIO 瞬时错误丢失；若 U4 仍报 STARTED 且队列持续
+     * 为空，隔 1~2 秒补发一次，避免它继续编码静音。 */
+    if (!s_media_streaming && queued == 0 &&
+        s_media_state == LINK_MEDIA_STARTED && s_media_stop_retry_us &&
+        now >= s_media_stop_retry_us) {
+        send_cmd(LINK_CMD_MEDIA_STOP, NULL, 0);
+        s_media_stop_retry_us = now + BT_LINK_MEDIA_SLOW_RETRY_US;
+        ESP_LOGW(TAG, "A2DP media still STARTED with empty queue; stop retry");
+    }
+
+    if (queued >= 4U) {
         uint8_t credit = 0;
         if (essl_read_reg(s_essl, LINK_REG_PCM_CREDIT, &credit, 50) == ESP_OK) {
             size_t allow = (size_t)credit * 256U;

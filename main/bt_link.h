@@ -64,7 +64,7 @@ esp_err_t bt_link_connect(const uint8_t bda[6]);
 /** 请求断开当前连接（若 U4 已连接）。 */
 void bt_link_disconnect(void);
 
-/** 媒体流控制（PCM 数据到达时由 worker 自动启停，接口保留给显式控制）。 */
+/** 媒体流控制（PCM 到达时由 worker 自动启动；连续 5 秒无 PCM 自动停止）。 */
 void bt_link_media_start(void);
 void bt_link_media_stop(void);
 
