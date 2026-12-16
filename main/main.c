@@ -36,6 +36,7 @@
 #include "lock_animation.h"
 #include "wallpaper.h"
 #include "pmic_axp2101.h"
+#include "haptic.h"
 #include "music_player_adapter.h"
 #include "video_player.h"
 #include "image_viewer.h"
@@ -406,6 +407,9 @@ void app_main(void)
     ui_boot_set_progress(70,"Creating interface...");
     /* 初始化自定义 UI 系统（替换原有 demo） */
     ui_manager_init();
+    /* 安装按钮点击触觉输入钩子：只观察输入设备事件并投递队列，不改变
+     * LVGL 对象事件/手势/动画；实际 I2C 触发在 haptic worker 中完成。 */
+    ui_haptic_install_input_hook();
     /* 姿态感应两个开关随其他用户设置一起从 NVS 恢复：页面已在
      * ui_manager_init() 中创建，此处仍持同一把 LVGL 锁。只恢复开关意图
      * 并向传感器任务投递 RAM 请求；真正的 I2C 配置由稍后启动的 BMI270
@@ -434,6 +438,11 @@ void app_main(void)
     pmic_axp2101_set_key_edge_callback(system_power_key_edge);
     esp_err_t pmic_ret = pmic_axp2101_init();
     if (pmic_ret != ESP_OK) ESP_LOGE(TAG, "PMIC monitor init failed: %s", esp_err_to_name(pmic_ret));
+    /* DA7280 触觉 worker：只创建队列/任务，由 worker 在 I2C0 上初始化并
+     * 上传波形；DCDC1 3.3 V 已由硬件/eFuse 常供电，不操作 PMIC。
+     * 不阻塞启动或 UI。 */
+    esp_err_t haptic_ret = haptic_init();
+    if (haptic_ret != ESP_OK) ESP_LOGW(TAG, "Haptic init failed: %s", esp_err_to_name(haptic_ret));
 
     /* 摄像头只在开机检测/初始化一次，运行中不再热插拔轮询。sensor
      * 句柄由 camera_module 常驻；只有检测成功才创建预览 worker。 */

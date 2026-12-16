@@ -256,6 +256,8 @@ void ui_settings_create(lv_obj_t *parent)
         lv_obj_add_flag(btn, LV_OBJ_FLAG_EVENT_BUBBLE);
         /* 按下反馈只覆盖 PRESSED 状态；蓝牙ON的白色正常态不受影响。 */
         ui_apply_pressed_style(btn);
+        /* 自定义 lv_obj 按钮：标记为触觉按钮，按下滑动钩子自动给 click-down/up。 */
+        ui_haptic_button_mark(btn);
         lv_obj_add_event_cb(btn, item_click_cb, LV_EVENT_CLICKED,
                             (void *)(uintptr_t)i);
 

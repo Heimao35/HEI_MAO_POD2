@@ -19,6 +19,7 @@
 #include "bt_audio.h"
 #include "ui_fonts.h"
 #include "ui_settings.h"
+#include "haptic.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -639,6 +640,8 @@ static void power_switch_changed_cb(lv_event_t *event)
     lv_obj_t *sw = lv_event_get_target(event);
     bool on = lv_obj_has_state(sw, LV_STATE_CHECKED);
 
+    /* 用户拨动蓝牙电源开关：只投递非阻塞触觉事件，不等待 I2C/蓝牙。 */
+    haptic_play(HAPTIC_EVENT_SWITCH);
     bt_audio_set_enabled(on);
     if (on) bt_audio_scan_start();
     else    bt_audio_scan_stop();

@@ -26,6 +26,7 @@
 #include "ui_lockscreen.h"
 #include "ui_manager.h"
 #include "ui_statusbar.h"
+#include "haptic.h"
 
 #include "esp_log.h"
 #include "src/misc/cache/instance/lv_image_cache.h"
@@ -72,6 +73,9 @@ static const char *TAG = "ui_ebook";
 #define READER_BACK_Y        46
 #define READER_OPEN_TIMEOUT_MS  15000
 #define READER_PAGE_TIMEOUT_MS  2000
+/* 书架横向滚动跨过一本书时的棘轮触觉最短间隔；阅读页每翻一页只触发
+ * 一次同样的事件，与 220 ms 滑页动画同步。 */
+#define LIB_SCROLL_TICK_MIN_MS  30U
 
 /* ============================ 页面对象 ============================ */
 static lv_obj_t *s_page;
@@ -141,6 +145,9 @@ static uint32_t s_reader_open_tick;
 static uint32_t s_reader_page_tick;
 static int s_reader_current;
 static bool s_reader_press_valid;
+/* 书架横向滚动棘轮状态：记录最近一次跨档书本索引和触发时间。 */
+static int32_t s_lib_tick_index = -1;
+static uint32_t s_lib_tick_ms;
 static lv_point_t s_reader_press;
 static bool s_reader_controls_visible;
 static int32_t s_reader_controls_opa;
@@ -249,6 +256,9 @@ static void library_show_done(lv_anim_t *a)
     (void)a;
     s_lib_transition = false;
     s_library_visible = true;
+    /* 以当前书架的最近书本索引作为棘轮基准，避免打开书库/第一次
+     * 滚动时误触发；之后跨过书本中线才投递棘轮触觉。 */
+    s_lib_tick_index = -1;
     /* 书架不透明：滑入完成后隐藏首页，避免滚动时重复绘制被遮住的卡片。 */
     set_hidden(s_home, true);
     update_cover_window();
@@ -324,10 +334,38 @@ static void lib_back_cb(lv_event_t *event)
     close_library();
 }
 
+/* 书架横向滚动：每本封面占 LIB_ITEM_STRIDE；滚动距离四舍五入到最近
+ * 书本索引。索引跨过中线变化时发出与时钟滚轮相同的棘轮“咔哒”。 */
+static int32_t library_scroll_index(void)
+{
+    if (!s_lib_scroll || s_count == 0) return 0;
+    int32_t x = lv_obj_get_scroll_x(s_lib_scroll);
+    if (x < 0) x = 0;
+    int32_t idx = (x + LIB_ITEM_STRIDE / 2) / LIB_ITEM_STRIDE;
+    if (idx >= (int32_t)s_count) idx = (int32_t)s_count - 1;
+    return idx;
+}
+
 static void lib_scroll_cb(lv_event_t *event)
 {
     (void)event;
     update_cover_window();
+    if (!s_library_visible || s_reader_active || s_count == 0) return;
+    int32_t idx = library_scroll_index();
+    uint32_t now = lv_tick_get();
+    if (s_lib_tick_index < 0) {
+        s_lib_tick_index = idx;
+        s_lib_tick_ms = now - LIB_SCROLL_TICK_MIN_MS;
+        return;
+    }
+    if (idx != s_lib_tick_index) {
+        /* 30 ms 最短间隔，让快速滑动时仍是逐本“咔哒”而不是连续嗡鸣。 */
+        if ((uint32_t)(now - s_lib_tick_ms) >= LIB_SCROLL_TICK_MIN_MS) {
+            haptic_play(HAPTIC_EVENT_RATCHET);
+            s_lib_tick_ms = now;
+        }
+        s_lib_tick_index = idx;
+    }
 }
 
 static void item_pressed_cb(lv_event_t *event)
@@ -442,6 +480,7 @@ static void create_item(uint32_t index, const char *title)
 static void rebuild_items(void)
 {
     s_items_dirty = false;
+    s_lib_tick_index = -1;
     for (unsigned i = 0; i < EBOOK_MAX_BOOKS; ++i) {
         if (s_items[i]) {
             lv_obj_delete(s_items[i]);
@@ -625,6 +664,9 @@ static void reader_start_slide(const char *text, int32_t dir)
     int old = s_reader_current;
     int now = 1 - old;
     s_reader_sliding = true;
+    /* 一次翻页对应一档“棘轮”；与 220 ms 滑页动画起点同步触发，
+     * 在页面真正开始滑入时给出短促“咔哒”。 */
+    haptic_play(HAPTIC_EVENT_RATCHET);
     lv_label_set_text(s_rpages[now], text);
     lv_obj_set_x(s_rpages[now], READER_TEXT_X + dir * UI_HOR_RES);
     set_hidden(s_rpages[now], false);

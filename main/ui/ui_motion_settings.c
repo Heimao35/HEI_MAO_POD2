@@ -19,6 +19,7 @@
 #include "ui_fonts.h"
 #include "motion_sensor.h"
 #include "ui_lockscreen.h"
+#include "haptic.h"
 
 /* 两个条目作为一个整体居中：行宽 380、行高 96、间距 36。
  * 120 和 252 两行覆盖 120..348，视觉中心约 234，接近 460 屏幕的中心，
@@ -94,6 +95,9 @@ static void switch_changed_cb(lv_event_t *e)
 {
     lv_obj_t *sw = lv_event_get_target(e);
     bool checked = lv_obj_has_state(sw, LV_STATE_CHECKED);
+    /* 用户拨动开关：投递两段式开关震动（与 LVGL 120 ms 旋钮动画同步）。
+     * 程序化恢复 CHECKED 不产生 VALUE_CHANGED，因此不会误震。 */
+    haptic_play(HAPTIC_EVENT_SWITCH);
     if ((uintptr_t)lv_event_get_user_data(e) == 0) s_motion_steps_enabled = checked;
     else s_motion_wake_enabled = checked;
     /* 温度不依赖这两个开关，后台始终低频读取。关闭计步后立即隐藏旧步数，

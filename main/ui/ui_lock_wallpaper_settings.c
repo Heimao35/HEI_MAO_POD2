@@ -19,6 +19,7 @@
  */
 
 #include "ui_lock_wallpaper_settings.h"
+#include "haptic.h"
 
 #include "ui_fonts.h"
 #include "ui_wallpaper_picker.h"
@@ -94,6 +95,8 @@ static void touch_switch_changed(lv_event_t *event)
 {
     lv_obj_t *sw = lv_event_get_target(event);
     s_anti_touch = lv_obj_has_state(sw, LV_STATE_CHECKED);
+    /* 防误触开关的用户拨动同样只投递非阻塞触觉事件。 */
+    haptic_play(HAPTIC_EVENT_SWITCH);
     screen_power_set_touch_wake(!s_anti_touch);
 }
 

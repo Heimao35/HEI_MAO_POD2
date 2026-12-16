@@ -86,6 +86,24 @@ static inline void ui_apply_pressed_style(lv_obj_t *obj)
 }
 
 /**
+ * @brief 标记“按钮类控件”以接收 DA7280 点击触觉反馈。
+ *
+ * 只给真正的按钮调用：普通 lv_button_create() 创建的按钮由输入钩子按
+ * LVGL 类自动识别，无需调用；自定义 lv_obj_create() 按钮（设置圆形按钮、
+ * 模式按钮、声光面板圆按钮、相机快门）调用本函数打上 USER_1 标记。
+ * 列表卡片/可滚动图片格不标记，避免滚动开始时就震动。
+ *
+ * 输入钩子在 ui_common.c 中只负责向 haptic worker 投递事件，不做 I2C。
+ */
+static inline void ui_haptic_button_mark(lv_obj_t *obj)
+{
+    if (obj) lv_obj_add_flag(obj, LV_OBJ_FLAG_USER_1);
+}
+
+/** 安装 LVGL 输入设备的全局 PRESSED/RELEASED 触觉钩子（幂等）。 */
+void ui_haptic_install_input_hook(void);
+
+/**
  * @brief 用基础图形绘制一个“相机”图标（圆角机身 + 顶部凸起 + 圆形镜头）。
  *
  * 不用字体图标的原因：LVGL 内置 Montserrat/FontAwesome 字符集里没有

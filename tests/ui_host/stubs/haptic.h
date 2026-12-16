@@ -1,0 +1,18 @@
+/* Host UI tests: UI/system-power sources only enqueue haptic events. Provide
+ * no-op definitions so tests do not need the ESP I2C worker. */
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+typedef enum {
+    HAPTIC_EVENT_CLICK_DOWN = 0,
+    HAPTIC_EVENT_CLICK_UP,
+    HAPTIC_EVENT_SWITCH,
+    HAPTIC_EVENT_POWER,
+    HAPTIC_EVENT_RATCHET,
+} haptic_event_t;
+static inline void haptic_play(haptic_event_t event) { (void)event; }
+static inline bool haptic_power_feedback(uint32_t timeout_ms)
+{
+    (void)timeout_ms;
+    return false;
+}

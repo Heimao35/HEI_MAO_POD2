@@ -5,11 +5,20 @@
  * 维护约定：设置主页仍在下层保持原位置，不改其顶部展开/收起手势。
  * 此页不冒泡页面手势，滚轮的上下拖动只改变当前字段。所有 LVGL 访问
  * 由调用方/定时器在 LVGL 锁内执行；RTC 接口只复制 RAM，绝不在这里等 I2C。
+ * 滚轮跨档/吸附只在 LVGL 定时器里非阻塞投递 haptic_play(RATCHET)，
+ * DA7280 的 I2C 触发全部在 haptic worker 中完成。
  */
 #include "ui_clock_settings.h"
 #include "ui_fonts.h"
 #include "rtc_clock.h"
+#include "haptic.h"
 #include <stdio.h>
+
+/* 滚轮棘轮触觉：每跨过一档播一次很短的“咔哒”，最短间隔略大于一次
+ * 棘轮脉冲+停止时间，既保留逐档感，又避免快速甩动时连续叠成嗡嗡声。 */
+#define ROLLER_TICK_TIMER_MS        10U
+#define ROLLER_TICK_MIN_INTERVAL_MS 30U
+#define ROLLER_SNAP_TIMEOUT_MS      350U
 
 /* 三行采用固定且居中的区域；仅新建子页使用这些坐标，不牵动原设置页、
  * 状态栏、锁屏时间等已有位置。每个滚轮显示三项，中项为当前吸附选择。 */
@@ -23,18 +32,32 @@ static lv_timer_t *s_timer;
 static bool s_clock_visible, s_loading, s_dirty, s_saving, s_lock_close;
 static uint32_t s_save_id;
 
+/* 滚轮跨档检测：LVGL roller 在拖动过程中不发送 VALUE_CHANGED，只在松手
+ * 吸附时发一次。因此拖动/吸附期间用暂停的 10 ms 轻量定时器读取 label
+ * 的 y 坐标（与 lv_roller 内部 refr_position 使用同一几何公式），在最近
+ * 行号变化时投递棘轮触觉；松开后继续跟踪 200 ms 吸附动画直到落位。 */
+static lv_timer_t *s_roller_tick_timer;
+static lv_obj_t *s_roller_active;
+static bool s_roller_pressed;
+static int32_t s_roller_last_row;
+static uint32_t s_roller_last_tick_ms;
+static uint32_t s_roller_release_ms;
+static void roller_tick_stop(void);
+
 static void anim_x(void *obj,int32_t x) { lv_obj_set_x(obj,x); }
 static void hidden(lv_anim_t *anim)
 {
     (void)anim;
     lv_obj_add_flag(s_clock_page,LV_OBJ_FLAG_HIDDEN);
     s_clock_visible=false;
+    roller_tick_stop();
     if(!s_saving) lv_timer_pause(s_timer);
 }
 static void slide_out(void)
 {
     /* 从当前位置启动，快速返回/电源锁屏打断滑入时也不会跳到 x=0。
      * 这里只隐藏子页，不改状态栏：设置主页负责其原有的显隐生命周期。 */
+    roller_tick_stop();
     lv_anim_delete(s_clock_page,anim_x);
     lv_anim_t a;
     lv_anim_init(&a);
@@ -48,6 +71,7 @@ static void slide_out(void)
 }
 static void set_enabled(bool enabled)
 {
+    if(!enabled) roller_tick_stop();
     lv_obj_t *objects[]={s_hour,s_minute,s_year,s_month,s_day,s_weekday,s_back};
     for(unsigned i=0;i<sizeof(objects)/sizeof(objects[0]);++i) {
         if(enabled) lv_obj_remove_state(objects[i],LV_STATE_DISABLED);
@@ -76,11 +100,106 @@ static void clamp_day(void)
     lv_roller_set_selected(s_day,selected<days?selected:days-1,LV_ANIM_OFF);
     s_loading=false;
 }
+/* 按 lv_roller 内部 refr_position() 的同一几何关系计算当前最接近中心的
+ * 行号：label_y = mid_y1 - row * line_unit。拖动时 label 被直接移动，
+ * 吸附动画时 label y 在 200 ms 内变化，因此这个值能连续反映跨档。 */
+static int32_t roller_row_at_center(lv_obj_t *roller)
+{
+    if(!roller) return 0;
+    lv_obj_t *label=lv_obj_get_child(roller,0);
+    if(!label) return (int32_t)lv_roller_get_selected(roller);
+    const lv_font_t *font=lv_obj_get_style_text_font(roller,LV_PART_MAIN);
+    int32_t line_space=lv_obj_get_style_text_line_space(roller,LV_PART_MAIN);
+    int32_t font_h=lv_font_get_line_height(font);
+    int32_t line_unit=font_h+line_space;
+    if(line_unit<=0) return (int32_t)lv_roller_get_selected(roller);
+    int32_t h=lv_obj_get_content_height(roller);
+    int32_t mid_y1=h/2-font_h/2;
+    int32_t diff=mid_y1-lv_obj_get_y(label);
+    int32_t row;
+    if(diff>=0) row=(diff+line_unit/2)/line_unit;
+    else row=-((-diff+line_unit/2)/line_unit);
+    int32_t count=(int32_t)lv_roller_get_option_count(roller);
+    if(row<0) row=0;
+    else if(row>=count) row=count-1;
+    return row;
+}
+
+static void roller_tick_stop(void)
+{
+    s_roller_active=NULL;
+    s_roller_pressed=false;
+    if(s_roller_tick_timer) lv_timer_pause(s_roller_tick_timer);
+}
+
+static void roller_tick_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    if(!s_roller_active || !s_clock_visible || s_loading || s_saving) {
+        roller_tick_stop();
+        return;
+    }
+    int32_t row=roller_row_at_center(s_roller_active);
+    uint32_t now=lv_tick_get();
+    if(row!=s_roller_last_row) {
+        /* 最短间隔 30 ms：每个棘轮脉冲约 10.9 ms，留出间隔让“咔哒”
+         * 能分辨成逐档触感，而不是连成持续震动。 */
+        if((uint32_t)(now-s_roller_last_tick_ms)>=ROLLER_TICK_MIN_INTERVAL_MS) {
+            haptic_play(HAPTIC_EVENT_RATCHET);
+            s_roller_last_tick_ms=now;
+        }
+        s_roller_last_row=row;
+    }
+    if(!s_roller_pressed) {
+        int32_t target=(int32_t)lv_roller_get_selected(s_roller_active);
+        if(row==target ||
+           (uint32_t)(now-s_roller_release_ms)>=ROLLER_SNAP_TIMEOUT_MS) {
+            roller_tick_stop();
+        }
+    }
+}
+
+static void roller_pressed_cb(lv_event_t *event)
+{
+    if(s_loading || s_saving) return;
+    lv_obj_t *roller=lv_event_get_target(event);
+    if(lv_obj_has_state(roller,LV_STATE_DISABLED)) return;
+    s_roller_active=roller;
+    s_roller_pressed=true;
+    s_roller_last_row=roller_row_at_center(roller);
+    s_roller_last_tick_ms=lv_tick_get()-ROLLER_TICK_MIN_INTERVAL_MS;
+    s_roller_release_ms=lv_tick_get();
+    if(s_roller_tick_timer) lv_timer_resume(s_roller_tick_timer);
+}
+
+static void roller_released_cb(lv_event_t *event)
+{
+    if(s_loading || s_saving) return;
+    lv_obj_t *roller=lv_event_get_target(event);
+    if(s_roller_active!=roller) return;
+    /* 松手后 lv_roller 会以 200 ms ease-out 吸附到最终档位；定时器继续
+     * 运行，在滑过其他档位时继续给出棘轮“咔哒”，直到落位或超时。 */
+    s_roller_pressed=false;
+    s_roller_release_ms=lv_tick_get();
+}
+
 static void changed(lv_event_t *event)
 {
     if(s_loading || s_saving) return;
     lv_obj_t *target=lv_event_get_target(event);
     if(target==s_year || target==s_month) clamp_day();
+    /* 用户通过点击/拖动完成选择时也要确保吸附跟踪处于活动状态；
+     * 程序化 set_selected 均被 s_loading 拦截，不会触发震动。 */
+    if(s_roller_tick_timer) {
+        if(!s_roller_active) {
+            s_roller_active=target;
+            s_roller_last_row=roller_row_at_center(target);
+            s_roller_last_tick_ms=lv_tick_get()-ROLLER_TICK_MIN_INTERVAL_MS;
+        }
+        s_roller_pressed=false;
+        s_roller_release_ms=lv_tick_get();
+        lv_timer_resume(s_roller_tick_timer);
+    }
     /* 星期是芯片独立计数器，按需求可单独选择，不用日期计算值覆盖它。 */
     s_dirty=true;
     lv_label_set_text(s_hint,"返回时自动保存");
@@ -191,6 +310,11 @@ static lv_obj_t *roller(lv_obj_t *parent,int x,int width,bool chinese)
     lv_obj_remove_flag(obj,LV_OBJ_FLAG_EVENT_BUBBLE|LV_OBJ_FLAG_GESTURE_BUBBLE|
         LV_OBJ_FLAG_SCROLL_CHAIN_VER|LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
     lv_obj_add_event_cb(obj,changed,LV_EVENT_VALUE_CHANGED,NULL);
+    /* 棘轮触觉：PRESSED 启动跨档跟踪；RELEASED/PRESS_LOST 后继续跟踪
+     * LVGL 的 200 ms 吸附动画，直到落位；不改变 roller 原有滑动/吸附。 */
+    lv_obj_add_event_cb(obj,roller_pressed_cb,LV_EVENT_PRESSED,NULL);
+    lv_obj_add_event_cb(obj,roller_released_cb,LV_EVENT_RELEASED,NULL);
+    lv_obj_add_event_cb(obj,roller_released_cb,LV_EVENT_PRESS_LOST,NULL);
     return obj;
 }
 void ui_clock_settings_create(lv_obj_t *parent)
@@ -252,11 +376,14 @@ void ui_clock_settings_create(lv_obj_t *parent)
     lv_label_set_text(s_hint,"返回时自动保存");
     lv_obj_align(s_hint,LV_ALIGN_BOTTOM_MID,0,-8);
     s_timer=lv_timer_create(clock_timer,100,NULL);lv_timer_pause(s_timer);
+    s_roller_tick_timer=lv_timer_create(roller_tick_timer_cb,ROLLER_TICK_TIMER_MS,NULL);
+    if(s_roller_tick_timer) lv_timer_pause(s_roller_tick_timer);
     s_loading=false;
 }
 void ui_clock_settings_show(void)
 {
     if(!s_clock_page || s_clock_visible) return;
+    roller_tick_stop();
     rtc_clock_snapshot_t snapshot;rtc_clock_get_snapshot(&snapshot);
     s_loading=true;s_lock_close=false;
     if(!s_saving && !s_dirty) {
@@ -288,6 +415,7 @@ bool ui_clock_settings_is_visible(void) { return s_clock_visible; }
 void ui_clock_settings_close_for_lock(void)
 {
     if(!s_clock_page || !s_clock_visible) return;
+    roller_tick_stop();
     s_lock_close=true;
     (void)save_edits();
     slide_out();

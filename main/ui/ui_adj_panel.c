@@ -221,6 +221,8 @@ static lv_obj_t *create_round_btn(lv_obj_t *parent, const char *text,
     /* 自动亮度/静音按钮共用按下提亮+白色描边；激活的白色正常态
      * 会在按住时短暂变为中性灰，松手恢复。 */
     ui_apply_pressed_style(btn);
+    /* 自定义圆形按钮纳入点击触觉反馈；滑块/拖动手势不在此列。 */
+    ui_haptic_button_mark(btn);
     lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
 
     lv_obj_t *lbl = lv_label_create(btn);

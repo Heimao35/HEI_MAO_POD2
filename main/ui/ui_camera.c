@@ -364,6 +364,9 @@ void ui_camera_create(lv_obj_t *parent)
     lv_obj_set_style_pad_all(s_shutter, 0, 0);
     lv_obj_remove_flag(s_shutter, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_shutter, LV_OBJ_FLAG_CLICKABLE);
+    /* 相机快门是自定义 lv_obj 按钮：按下/松开通过全局输入钩子触发
+     * click-down/click-up，与内圆透明度按压反馈同步。 */
+    ui_haptic_button_mark(s_shutter);
     lv_obj_align(s_shutter, LV_ALIGN_BOTTOM_MID, 0, -CAMERA_SHUTTER_BOTTOM);
 
     s_shutter_inner = lv_obj_create(s_shutter);

@@ -144,6 +144,8 @@ void ui_mode_panel_create(lv_obj_t *parent)
         lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
         /* 按下时统一提亮并显示白色描边，松开自动恢复。 */
         ui_apply_pressed_style(btn);
+        /* 自定义 lv_obj 模式按钮：纳入按钮点击触觉反馈。 */
+        ui_haptic_button_mark(btn);
 
         /* 图标跟随按钮居中：字体符号用 label，拍照模式用矢量图标。
          * 两种方式占用同一个 80x80 触摸区，按钮尺寸、间距、按下反馈
