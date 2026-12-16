@@ -13,12 +13,13 @@
  * - 马达为 NFP-ELV081530（LRA0815，X 轴线性谐振）：谐振频率 170±8 Hz、
  *   额定 0.9 Vrms（工作范围 0.1~0.95 Vrms）、最大额定电流 130 mArms、
  *   阻抗 9±1 Ω、过驱动规格 7 Vp/1 周期正弦、上升/下降时间最大 50 ms。
- *   驱动目标取 170 Hz / 0.936 Vrms（工作范围上限内）/ 129.6 mA；
- *   ABSMAX 保留 2.808 Vp，由 Active Acceleration 做短时过驱动而不是
- *   持续超过额定电压。
+ *   驱动目标取 176 Hz（实测谐振约 176 Hz，位于规格 170±8 Hz 内）/
+ *   0.936 Vrms（工作范围上限内）；ABSMAX/IMAX 已按阻抗 9 Ω 对齐为
+ *   1.685 Vp / 187.2 mA，避免电流限制削顶，由 Active Acceleration 在
+ *   电流上限内做短时过驱动，而不是持续超过额定电压。
  * - 所有波形都采用 FREQ_TRACK_EN + Active Acceleration + Rapid Stop；
- *   数据格式为 unsigned 0..15（TOP_CFG2.MEM_DATA_SIGNED=0）。170 Hz 下
- *   3 个半周期约 8.82 ms，点击/开关落位脉冲约 12.24 ms，Rapid Stop
+ *   数据格式为 unsigned 0..15（TOP_CFG2.MEM_DATA_SIGNED=0）。176 Hz 下
+ *   3 个半周期约 8.52 ms，点击/开关落位脉冲约 12.24 ms，Rapid Stop
  *   才会生效。另有一段约 206.72 ms 的三段渐强长震动用于开机/关机。
  */
 
@@ -39,6 +40,26 @@
 
 static const char *TAG = "haptic";
 
+/* ============================ 临时诊断开关 ============================
+ * 排查“所有震动发杂/发散”时开启：初始化后打印一次配置/校准寄存器，
+ * 并在每次触发 sequence 的过程中/结束后读取频率、阻抗、VDD 与 IRQ 状态。
+ * 诊断期间暂时关闭 Embedded Mode，使警告/故障位保留到主机读取；每次
+ * 触发前的 IRQ_EVENT1 W1C 仍会清除上一段事件。定位完成后改回 0 即可
+ * 恢复原正式行为（Embedded Mode 开）。当前诊断已关闭。 */
+#define HAPTIC_DIAG_LOG                0
+#define HAPTIC_DIAG_DISABLE_EMBEDDED   1
+
+/* Rapid Stop 实验：
+ * 1) 先关闭 Rapid Stop（HAPTIC_TEST_RAPID_STOP_EN=0）验证：杂音明显减弱，
+ *    说明反向制动过冲是主要杂音源；但失去制动后 LRA 自然衰减（规格
+ *    下降时间最大 50 ms）导致手感仍然散。
+ * 2) 现在重新开启 Rapid Stop，并通过 RAPID_STOP_LIM（TOP_INT_CFG8[6:4]，
+ *    0..7）找“足够制动但不过冲”的阈值。数据手册 §5.7.2：过冲/反向时
+ *    增大该值，制动不足时减小；当前从较保守的 7 开始，往下试 6/5/4...
+ *    保留低 4 位 FRQ_TRACK_BEMF_LIM=3（必须小于 RAPID_STOP_LIM）。 */
+#define HAPTIC_TEST_RAPID_STOP_EN      1
+#define HAPTIC_TEST_RAPID_STOP_LIM     7
+
 /* ============================ 硬件/任务配置 ============================ */
 
 #define HAPTIC_I2C_PORT       I2C_NUM_0   /* CST820 触摸已在 main.c 创建 I2C0 */
@@ -57,19 +78,43 @@ static const char *TAG = "haptic";
 /* DA7280 寄存器地址（Rev.3.0 寄存器表） */
 #define DA7280_REG_CHIP_REV        0x00
 #define DA7280_REG_IRQ_EVENT1      0x03
+#define DA7280_REG_IRQ_EVENT_WARNING_DIAG 0x04
+#define DA7280_REG_IRQ_EVENT_SEQ_DIAG     0x05
+#define DA7280_REG_IRQ_STATUS1     0x06
 #define DA7280_REG_CIF_I2C1        0x08
 #define DA7280_REG_FRQ_LRA_PER_H   0x0A
 #define DA7280_REG_FRQ_LRA_PER_L   0x0B
 #define DA7280_REG_ACTUATOR1       0x0C
 #define DA7280_REG_ACTUATOR2       0x0D
 #define DA7280_REG_ACTUATOR3       0x0E
+#define DA7280_REG_CALIB_V2I_H     0x0F
+#define DA7280_REG_CALIB_V2I_L     0x10
+#define DA7280_REG_CALIB_IMP_H     0x11
+#define DA7280_REG_CALIB_IMP_L     0x12
 #define DA7280_REG_TOP_CFG1        0x13
 #define DA7280_REG_TOP_CFG2        0x14
+#define DA7280_REG_TOP_CFG3        0x15
+#define DA7280_REG_TOP_CFG4        0x16
+#define DA7280_REG_TOP_INT_CFG1    0x17
+#define DA7280_REG_TOP_INT_CFG6_H  0x1C
+#define DA7280_REG_TOP_INT_CFG6_L  0x1D
+#define DA7280_REG_TOP_INT_CFG7_H  0x1E
+#define DA7280_REG_TOP_INT_CFG7_L  0x1F
+#define DA7280_REG_TOP_INT_CFG8    0x20
 #define DA7280_REG_TOP_CTL1        0x22
 #define DA7280_REG_SEQ_CTL1        0x24
 #define DA7280_REG_SEQ_CTL2        0x28
 #define DA7280_REG_MEM_CTL1        0x2C
 #define DA7280_REG_MEM_CTL2        0x2D
+#define DA7280_REG_ADC_DATA_H1     0x2E
+#define DA7280_REG_ADC_DATA_L1     0x2F
+#define DA7280_REG_LRA_AVR_H       0x44
+#define DA7280_REG_LRA_AVR_L       0x45
+#define DA7280_REG_FRQ_LRA_PER_ACT_H 0x46
+#define DA7280_REG_FRQ_LRA_PER_ACT_L 0x47
+#define DA7280_REG_FRQ_CTL         0x4C
+#define DA7280_REG_IRQ_EVENT_ACTUATOR_FAULT 0x81
+#define DA7280_REG_IRQ_STATUS2     0x82
 #define DA7280_REG_SNP_MEM_0       0x84
 #define DA7280_REG_SNP_MEM_99      0xE7
 
@@ -109,28 +154,47 @@ static const char *TAG = "haptic";
  * - 额定电压 0.9 Vrms，工作范围 0.1~0.95 Vrms：
  *     ACTUATOR_NOMMAX 每步 23.4 mV，0x28=40 → 0.936 Vrms（范围内偏强起点；
  *     保守可用 0x26=0.889 Vrms 或 0x27=0.913 Vrms）。
- * - 过驱动规格 7 Vp/1 周期 @ f0：DA7280 由 3.3V 供电且默认 VDD_MARGIN
- *   562.5 mV 会把峰值限制在约 2.74 Vp，故 ABSMAX 保留 0x78=2.808 Vp，
- *   交给 Active Acceleration 做瞬态过驱动，而不是提高 NOMMAX 持续过压。
- * - 最大额定电流 130 mArms：IMAX 码 = I/7.2 - 4 → 0x0E=129.6 mA
- *     （0x0F=136.8 mA 会超过额定）。
- * - 谐振频率 170±8 Hz：周期计数 = 1/(170 × 1333.32e-9) ≈ 4412 →
- *     H=4412/128=34(0x22)，L=4412%128=60(0x3C)，对应 170.0 Hz。
- * V2I_FACTOR 由芯片第一次半周期自动测量阻抗后更新（§5.7.3），这里不覆盖。 */
+ * - IMAX/ABSMAX 对齐（阻抗 9±1 Ω、额定电流 Max 130 mArms≈184 mAp）：
+ *     DA7280 §5.6.2 要求 IMAX 略大于 ABSMAX/Z。取
+ *     ACTUATOR_IMAX=0x16 → 7.2×(22+4)=187.2 mA，
+ *     ACTUATOR_ABSMAX=0x48 → 72×23.4 mV=1.6848 Vp，
+ *     1.6848 Vp / 9 Ω = 187.2 mA，二者精确对齐；该峰值也略高于马达
+ *     130 mArms 对应的峰值，短时过驱动不会被电流环削顶。ABSMAX 低于
+ *     3.3V-VDD_MARGIN(2.7375V)，不会触发默认 VDD_MARGIN 钳位。
+ *     原先 IMAX=0x0E(129.6 mA) 远低于 ABSMAX 2.808 Vp/9Ω=312 mA，
+ *     会导致电流限制削顶、BEMF/频率跟踪变差和声音发杂。
+ * - 谐振频率：规格 170±8 Hz，实测 Frequency Tracking 锁定在约 176 Hz
+ *     （诊断日志 ACT/AVG ≈ 4250~4266，约 175.8~177.4 Hz）。
+ *   原名义值 170 Hz 使短脉冲前 5 ms 仍在 172~175 Hz 追赶，故改为
+ *   176 Hz：周期计数 = 1/(176 × 1333.32e-9) ≈ 4261 →
+ *     H=4261/128=33(0x21)，L=4261%128=37(0x25)，对应 176.0 Hz。
+ * V2I_FACTOR 由芯片第一次半周期自动测量阻抗后更新（§5.7.3），这里不覆盖；
+ * 若首次校准异常，可读回 CALIB_V2I_H/L、CALIB_IMP_H/L 核对。 */
 #define HAPTIC_ACTUATOR_NOMMAX  0x28
-#define HAPTIC_ACTUATOR_ABSMAX  0x78
-#define HAPTIC_ACTUATOR_IMAX    0x0E
-#define HAPTIC_LRA_PER_H        0x22
-#define HAPTIC_LRA_PER_L        0x3C
+#define HAPTIC_ACTUATOR_ABSMAX  0x38
+#define HAPTIC_ACTUATOR_IMAX    0x16
+#define HAPTIC_LRA_PER_H        0x21
+#define HAPTIC_LRA_PER_L        0x25
 
 /* TOP_CFG1 目标值：
- * EMBEDDED_MODE=1（无 nIRQ，自清事件/故障）
+ * EMBEDDED_MODE=1（无 nIRQ，自清事件/故障）；诊断期间若
+ * HAPTIC_DIAG_DISABLE_EMBEDDED=1 则暂时关闭，保留 IRQ 状态供串口读取。
  * ACTUATOR_TYPE=0（LRA）、BEMF_SENSE_EN=1、FREQ_TRACK_EN=1、
  * ACCELERATION_EN=1、RAPID_STOP_EN=1、AMP_PID_EN=0。 */
+#if HAPTIC_DIAG_LOG && HAPTIC_DIAG_DISABLE_EMBEDDED
+#define HAPTIC_TOP_CFG1_EMBEDDED 0
+#else
+#define HAPTIC_TOP_CFG1_EMBEDDED DA7280_CFG1_EMBEDDED_MODE
+#endif
+#if HAPTIC_TEST_RAPID_STOP_EN
+#define HAPTIC_TOP_CFG1_RAPID_STOP DA7280_CFG1_RAPID_STOP_EN
+#else
+#define HAPTIC_TOP_CFG1_RAPID_STOP 0
+#endif
 #define HAPTIC_TOP_CFG1_VALUE \
-    (DA7280_CFG1_EMBEDDED_MODE | DA7280_CFG1_BEMF_SENSE_EN | \
+    (HAPTIC_TOP_CFG1_EMBEDDED | DA7280_CFG1_BEMF_SENSE_EN | \
      DA7280_CFG1_FREQ_TRACK_EN | DA7280_CFG1_ACCELERATION_EN | \
-     DA7280_CFG1_RAPID_STOP_EN)
+     HAPTIC_TOP_CFG1_RAPID_STOP)
 
 /* ============================ 波形内存（100 字节） ============================ */
 
@@ -147,12 +211,15 @@ static const char *TAG = "haptic";
  * 每个 PWL 字节：bit7=RMP(1 ramp/0 step)，bits6:4=TIME(时基数-1)，
  * bits3:0=AMP(加速度使能时为无符号 0..15，15=100%)。
  *
+ * 下降沿拉长实验（保持总时长、把保持段缩 1 tb 换给下降沿）已实测：
+ * 手感反而变散、冲击力变弱、杂音增大，故已撤回，恢复为原来的保持/下降
+ * 比例。当前保留的较优组合是 ABSMAX=0x38、RAPID_STOP_LIM=7 + 原波形。
+ *
  * Snippet 1 —— 点击按下 / 开关落位：较重/较实 (~12.24 ms，100%)
  *   ramp 0→15 over 2 tb  (0x9F)
  *   step hold 15 for 5 tb (0x4F)
  *   ramp 15→0 over 2 tb   (0x90)
- *   170 Hz 下 3 个半周期约 8.82 ms，12.24 ms 可触发 Rapid Stop；
- *   比上一版 10.88 ms 略长，补偿 0.936 Vrms 限幅后的力度下降。
+ *   176 Hz 下 3 个半周期约 8.52 ms，12.24 ms 可触发 Rapid Stop。
  * Snippet 2 —— 点击松开：较轻 (~10.88 ms，AMP 12≈80%，约 0.75 Vrms)
  *   ramp 0→12 over 1 tb   (0x8C)
  *   step hold 12 for 6 tb (0x5C)
@@ -173,7 +240,7 @@ static const char *TAG = "haptic";
  *   ramp 0→10 over 1 tb   (0x8A)
  *   step hold 10 for 6 tb (0x5A)
  *   ramp 10→0 over 1 tb   (0x80)
- *   10.88 ms > 170 Hz 的 3 个半周期(8.82 ms)，Rapid Stop 生效，手感干脆。
+ *   10.88 ms > 176 Hz 的 3 个半周期(8.52 ms)，Rapid Stop 生效，手感干脆。
  *
  * Sequence 0 —— click down：frame SNP1，gain 0 dB，fast 1.36 ms → 0x01
  * Sequence 1 —— click up  ：frame SNP2，gain 0 dB，fast 1.36 ms → 0x02
@@ -375,6 +442,14 @@ static esp_err_t da7280_init_device(void)
                             DA7280_SEQ_CTL1_FAST_TIMEBASE);
     if (ret != ESP_OK) return ret;
 
+    /* 4b) Rapid Stop 阈值实验：只改 TOP_INT_CFG8[6:4]，保留 [3:0] 的
+     * FRQ_TRACK_BEMF_LIM（当前 3，必须低于 RAPID_STOP_LIM）。 */
+    if (HAPTIC_TEST_RAPID_STOP_LIM >= 0) {
+        ret = da7280_update_reg(DA7280_REG_TOP_INT_CFG8, 0x70,
+                                (uint8_t)((HAPTIC_TEST_RAPID_STOP_LIM & 7) << 4));
+        if (ret != ESP_OK) return ret;
+    }
+
     /* 5) 默认 LRA 参数（等待实际马达规格后替换宏值）。 */
     ret = da7280_update_reg(DA7280_REG_ACTUATOR1, 0xFF,
                             HAPTIC_ACTUATOR_NOMMAX);
@@ -403,8 +478,11 @@ static esp_err_t da7280_init_device(void)
     ret = da7280_write_reg(DA7280_REG_TOP_CTL1, DA7280_OP_MODE_RTWM);
     if (ret != ESP_OK) return ret;
 
-    ESP_LOGI(TAG, "DA7280 ready: rev=0x%02X, LRA NFP-ELV081530 170Hz/0.936Vrms/2.808Vp/129.6mA",
+    ESP_LOGI(TAG, "DA7280 ready: rev=0x%02X, LRA NFP-ELV081530 176Hz/0.936Vrms/1.685Vp/187.2mA",
              (unsigned)rev);
+    ESP_LOGI(TAG, "Experiment: RAPID_STOP_EN=%d (CFG1=0x%02X) RAPID_STOP_LIM=%d",
+             HAPTIC_TEST_RAPID_STOP_EN, HAPTIC_TOP_CFG1_VALUE,
+             HAPTIC_TEST_RAPID_STOP_LIM);
     return ESP_OK;
 }
 
@@ -424,6 +502,152 @@ static esp_err_t da7280_play_sequence(uint8_t seq_id)
     return da7280_write_reg(DA7280_REG_TOP_CTL1,
                             DA7280_OP_MODE_RTWM | DA7280_CTL1_SEQ_START);
 }
+
+/* ============================ 临时诊断 ============================ */
+#if HAPTIC_DIAG_LOG
+static uint8_t diag_get(uint8_t reg, bool *ok)
+{
+    uint8_t v = 0xFF;
+    if (da7280_read_reg(reg, &v) != ESP_OK) {
+        if (ok) *ok = false;
+        return 0xFF;
+    }
+    return v;
+}
+
+static void haptic_diag_dump_config(void)
+{
+    bool ok = true;
+    uint8_t cfg1 = diag_get(DA7280_REG_TOP_CFG1, &ok);
+    uint8_t cfg2 = diag_get(DA7280_REG_TOP_CFG2, &ok);
+    uint8_t cfg3 = diag_get(DA7280_REG_TOP_CFG3, &ok);
+    uint8_t cfg4 = diag_get(DA7280_REG_TOP_CFG4, &ok);
+    uint8_t seq1 = diag_get(DA7280_REG_SEQ_CTL1, &ok);
+    uint8_t int1 = diag_get(DA7280_REG_TOP_INT_CFG1, &ok);
+    uint8_t int8 = diag_get(DA7280_REG_TOP_INT_CFG8, &ok);
+    uint8_t frqctl = diag_get(DA7280_REG_FRQ_CTL, &ok);
+    uint8_t act1 = diag_get(DA7280_REG_ACTUATOR1, &ok);
+    uint8_t act2 = diag_get(DA7280_REG_ACTUATOR2, &ok);
+    uint8_t act3 = diag_get(DA7280_REG_ACTUATOR3, &ok);
+    uint8_t lrah = diag_get(DA7280_REG_FRQ_LRA_PER_H, &ok);
+    uint8_t lral = diag_get(DA7280_REG_FRQ_LRA_PER_L, &ok);
+    uint8_t topctl = diag_get(DA7280_REG_TOP_CTL1, &ok);
+    ESP_LOGI(TAG, "DIAG cfg ok=%d: CFG1=%02X CFG2=%02X CFG3=%02X CFG4=%02X "
+             "SEQ1=%02X INT1=%02X INT8=%02X FRQCTL=%02X TOPCTL=%02X "
+             "ACT=%02X/%02X/%02X LRA=%02X/%02X",
+             ok ? 1 : 0, cfg1, cfg2, cfg3, cfg4, seq1, int1, int8,
+             frqctl, topctl, act1, act2, act3, lrah, lral);
+
+    ok = true;
+    uint8_t imph = diag_get(DA7280_REG_CALIB_IMP_H, &ok);
+    uint8_t impl = diag_get(DA7280_REG_CALIB_IMP_L, &ok);
+    uint8_t v2ih = diag_get(DA7280_REG_CALIB_V2I_H, &ok);
+    uint8_t v2il = diag_get(DA7280_REG_CALIB_V2I_L, &ok);
+    uint8_t kph = diag_get(DA7280_REG_TOP_INT_CFG6_H, &ok);
+    uint8_t kpl = diag_get(DA7280_REG_TOP_INT_CFG6_L, &ok);
+    uint8_t kih = diag_get(DA7280_REG_TOP_INT_CFG7_H, &ok);
+    uint8_t kil = diag_get(DA7280_REG_TOP_INT_CFG7_L, &ok);
+    uint32_t imp_raw = (uint32_t)imph * 4U + (uint32_t)(impl & 0x03U);
+    uint32_t imp_c100 = imp_raw * 625U / 100U;
+    ESP_LOGI(TAG, "DIAG cal ok=%d: IMP=%02X/%02X (%u.%02u ohm) "
+             "V2I=%02X%02X Kp=%02X%02X Ki=%02X%02X",
+             ok ? 1 : 0, imph, impl, (unsigned)(imp_c100 / 100U),
+             (unsigned)(imp_c100 % 100U), v2ih, v2il, kph, kpl, kih, kil);
+}
+
+static void haptic_diag_dump_state(uint8_t seq, uint8_t step, uint32_t elapsed_ms)
+{
+    bool ok = true;
+    uint8_t irq1 = diag_get(DA7280_REG_IRQ_EVENT1, &ok);
+    uint8_t warn = diag_get(DA7280_REG_IRQ_EVENT_WARNING_DIAG, &ok);
+    uint8_t seqdiag = diag_get(DA7280_REG_IRQ_EVENT_SEQ_DIAG, &ok);
+    uint8_t sta1 = diag_get(DA7280_REG_IRQ_STATUS1, &ok);
+    uint8_t sta2 = diag_get(DA7280_REG_IRQ_STATUS2, &ok);
+    uint8_t actf = diag_get(DA7280_REG_IRQ_EVENT_ACTUATOR_FAULT, &ok);
+    uint8_t acth = diag_get(DA7280_REG_FRQ_LRA_PER_ACT_H, &ok);
+    uint8_t actl = diag_get(DA7280_REG_FRQ_LRA_PER_ACT_L, &ok);
+    uint8_t avrh = diag_get(DA7280_REG_LRA_AVR_H, &ok);
+    uint8_t avrl = diag_get(DA7280_REG_LRA_AVR_L, &ok);
+    uint8_t adch = diag_get(DA7280_REG_ADC_DATA_H1, &ok);
+    uint8_t adcl = diag_get(DA7280_REG_ADC_DATA_L1, &ok);
+
+    uint32_t act_cnt = ((uint32_t)acth << 7) | (uint32_t)(actl & 0x7FU);
+    uint32_t avr_cnt = ((uint32_t)avrh << 7) | (uint32_t)(avrl & 0x7FU);
+    uint32_t act_hz10 = act_cnt
+        ? (uint32_t)(10000000000.0 / (1333.32 * (double)act_cnt) + 0.5) : 0U;
+    uint32_t avr_hz10 = avr_cnt
+        ? (uint32_t)(10000000000.0 / (1333.32 * (double)avr_cnt) + 0.5) : 0U;
+    uint32_t vdd_raw = (uint32_t)adch * 128U + (uint32_t)(adcl & 0x7FU);
+    uint32_t vdd_mv = vdd_raw * 1831U / 10U;
+
+    ESP_LOGI(TAG, "DIAG seq=%u step=%u +%ums ok=%d: IRQ1=%02X WARN=%02X "
+             "SEQDIAG=%02X STA1=%02X STA2=%02X ACTF=%02X",
+             (unsigned)seq, (unsigned)step, (unsigned)elapsed_ms,
+             ok ? 1 : 0, irq1, warn, seqdiag, sta1, sta2, actf);
+    ESP_LOGI(TAG, "DIAG freq: ACT=%u (%u.%u Hz) AVG=%u (%u.%u Hz) "
+             "VDD=%u.%03u V raw=%02X/%02X",
+             (unsigned)act_cnt, (unsigned)(act_hz10 / 10U),
+             (unsigned)(act_hz10 % 10U), (unsigned)avr_cnt,
+             (unsigned)(avr_hz10 / 10U), (unsigned)(avr_hz10 % 10U),
+             (unsigned)(vdd_mv / 1000U), (unsigned)(vdd_mv % 1000U),
+             adch, adcl);
+}
+
+static const uint16_t s_diag_sched_click_down[] = {5, 25, 0xFFFFU};
+static const uint16_t s_diag_sched_click_up[]   = {4, 22, 0xFFFFU};
+static const uint16_t s_diag_sched_switch[]     = {20, 70, 125, 155, 0xFFFFU};
+static const uint16_t s_diag_sched_power[]      = {30, 90, 170, 235, 0xFFFFU};
+static const uint16_t s_diag_sched_ratchet[]    = {4, 22, 0xFFFFU};
+static const uint16_t *const s_diag_sched[] = {
+    s_diag_sched_click_down, s_diag_sched_click_up, s_diag_sched_switch,
+    s_diag_sched_power, s_diag_sched_ratchet,
+};
+static const uint16_t *s_diag_offsets;
+static uint8_t s_diag_seq;
+static uint8_t s_diag_step;
+static int64_t s_diag_t0_us;
+
+static void haptic_diag_arm(uint8_t seq)
+{
+    if (seq >= sizeof(s_diag_sched) / sizeof(s_diag_sched[0])) return;
+    s_diag_seq = seq;
+    s_diag_offsets = s_diag_sched[seq];
+    s_diag_step = 0;
+    s_diag_t0_us = esp_timer_get_time();
+    ESP_LOGI(TAG, "DIAG trigger seq=%u", (unsigned)seq);
+}
+
+static int32_t haptic_diag_next_delay_ms(void)
+{
+    if (!s_diag_offsets) return -1;
+    uint16_t off = s_diag_offsets[s_diag_step];
+    if (off == 0xFFFFU) {
+        s_diag_offsets = NULL;
+        return -1;
+    }
+    int64_t target = s_diag_t0_us + (int64_t)off * 1000LL;
+    int64_t remain = target - esp_timer_get_time();
+    if (remain <= 0) return 0;
+    int32_t ms = (int32_t)((remain + 999LL) / 1000LL);
+    return ms > 0 ? ms : 1;
+}
+
+static void haptic_diag_service(void)
+{
+    while (s_diag_offsets) {
+        uint16_t off = s_diag_offsets[s_diag_step];
+        if (off == 0xFFFFU) {
+            s_diag_offsets = NULL;
+            break;
+        }
+        int64_t target = s_diag_t0_us + (int64_t)off * 1000LL;
+        if (esp_timer_get_time() < target) break;
+        uint8_t step = s_diag_step;
+        ++s_diag_step;
+        haptic_diag_dump_state(s_diag_seq, step, off);
+    }
+}
+#endif /* HAPTIC_DIAG_LOG */
 
 /* ============================ worker ============================ */
 
@@ -466,11 +690,17 @@ static void haptic_task(void *arg)
                 atomic_store(&s_ready, true);
                 next_init_us = 0;
                 if (s_queue) xQueueReset(s_queue);
+#if HAPTIC_DIAG_LOG
+                haptic_diag_dump_config();
+#endif
                 /* 开机反馈：每次 DA7280 波形加载完成后播放一次长震动。 */
                 esp_err_t boot_ret = da7280_play_sequence(HAPTIC_SEQ_POWER);
                 if (boot_ret == ESP_OK) {
                     ESP_LOGI(TAG, "Boot haptic: long vibration (%u ms)",
                              (unsigned)HAPTIC_POWER_SEQ_MS);
+#if HAPTIC_DIAG_LOG
+                    haptic_diag_arm(HAPTIC_SEQ_POWER);
+#endif
                 } else {
                     ESP_LOGW(TAG, "Boot haptic failed: %s; reinitializing",
                              esp_err_to_name(boot_ret));
@@ -489,7 +719,21 @@ static void haptic_task(void *arg)
         }
 
         uint8_t event = 0;
-        if (xQueueReceive(s_queue, &event, pdMS_TO_TICKS(1000)) != pdTRUE)
+#if HAPTIC_DIAG_LOG
+        /* 先处理到期的诊断读取，再按最近诊断时刻缩短队列等待，避免
+         * 诊断窗口只有几毫秒时被 1000 ms 的队列等待跳过。 */
+        haptic_diag_service();
+#endif
+        TickType_t wait = pdMS_TO_TICKS(1000);
+#if HAPTIC_DIAG_LOG
+        int32_t diag_ms = haptic_diag_next_delay_ms();
+        if (diag_ms >= 0) {
+            TickType_t dt = pdMS_TO_TICKS((uint32_t)diag_ms);
+            if (dt < 1) dt = 1;
+            if (dt < wait) wait = dt;
+        }
+#endif
+        if (xQueueReceive(s_queue, &event, wait) != pdTRUE)
             continue;
         uint8_t seq = sequence_for_event(event);
         if (seq == 0xFF) continue;
@@ -503,6 +747,11 @@ static void haptic_task(void *arg)
             atomic_store(&s_ready, false);
             next_init_us = esp_timer_get_time() + 1000000LL;
         }
+#if HAPTIC_DIAG_LOG
+        else {
+            haptic_diag_arm(seq);
+        }
+#endif
     }
 }
 

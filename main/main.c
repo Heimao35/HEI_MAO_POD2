@@ -339,6 +339,12 @@ void app_main(void)
 
     /* Touch initialization */
     ESP_ERROR_CHECK(app_touch_init());
+    /* DA7280 触觉 worker 尽早启动：I2C0 已由 app_touch_init() 建立，
+     * DCDC1 3.3 V 为系统常供电，不依赖 PMIC/字体/UI 初始化。只创建
+     * 队列/任务，由 worker 立刻初始化 DA7280 并播放开机长震动，
+     * 避免等到字体加载和 UI 创建完成（约 10 秒后）才震动。 */
+    esp_err_t haptic_ret = haptic_init();
+    if (haptic_ret != ESP_OK) ESP_LOGW(TAG, "Haptic init failed: %s", esp_err_to_name(haptic_ret));
 
     /* LVGL initialization */
     ESP_ERROR_CHECK(app_lvgl_init());
@@ -438,11 +444,6 @@ void app_main(void)
     pmic_axp2101_set_key_edge_callback(system_power_key_edge);
     esp_err_t pmic_ret = pmic_axp2101_init();
     if (pmic_ret != ESP_OK) ESP_LOGE(TAG, "PMIC monitor init failed: %s", esp_err_to_name(pmic_ret));
-    /* DA7280 触觉 worker：只创建队列/任务，由 worker 在 I2C0 上初始化并
-     * 上传波形；DCDC1 3.3 V 已由硬件/eFuse 常供电，不操作 PMIC。
-     * 不阻塞启动或 UI。 */
-    esp_err_t haptic_ret = haptic_init();
-    if (haptic_ret != ESP_OK) ESP_LOGW(TAG, "Haptic init failed: %s", esp_err_to_name(haptic_ret));
 
     /* 摄像头只在开机检测/初始化一次，运行中不再热插拔轮询。sensor
      * 句柄由 camera_module 常驻；只有检测成功才创建预览 worker。 */
