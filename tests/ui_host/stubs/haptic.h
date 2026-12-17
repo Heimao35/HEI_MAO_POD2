@@ -9,6 +9,7 @@ typedef enum {
     HAPTIC_EVENT_SWITCH,
     HAPTIC_EVENT_POWER,
     HAPTIC_EVENT_RATCHET,
+    HAPTIC_EVENT_NOTIFY,
 } haptic_event_t;
 #ifdef UI_HOST_HAPTIC_RECORD
 /* Optional hook for tests that assert which haptic events UI code enqueues. */
@@ -20,5 +21,16 @@ static inline void haptic_play(haptic_event_t event) { (void)event; }
 static inline bool haptic_power_feedback(uint32_t timeout_ms)
 {
     (void)timeout_ms;
+    return false;
+}
+static inline bool haptic_start_timer_alarm(void)
+{
+    return false;
+}
+static inline void haptic_stop_timer_alarm(void)
+{
+}
+static inline bool haptic_timer_alarm_active(void)
+{
     return false;
 }

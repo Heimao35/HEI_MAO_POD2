@@ -203,6 +203,7 @@ typedef enum {
      * 与顺序完全不受影响。 */
     UI_MODE_USB_AUDIO,    /**< USB 声卡模式（UAC2 扬声器） */
     UI_MODE_CAMERA,       /**< 拍照模式（OV5647 实时预览/单张拍照） */
+    UI_MODE_CLOCK,        /**< 时钟模式（默认番茄钟，左滑占位闹钟页） */
     UI_MODE_MAX           /**< 模式总数，用于数组大小 */
 } ui_mode_t;
 

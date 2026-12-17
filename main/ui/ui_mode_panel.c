@@ -7,12 +7,15 @@
  *   s_panel    左侧面板容器，宽 UI_MODE_PANEL_WIDTH
  *     └─ 纵向排列的圆角矩形按钮，每个代表一个模式
  *
- * 模式顺序：音乐、视频、图片、电子书、USB 声卡、拍照。按钮仍是 80x80、
- * 间距 12px；六个按钮的总高度超过可用高度，面板沿用已有的“纵向可滚动”
- * 设置（LV_DIR_VER），上下拖动即可看到后面的模式，滚动条保持隐藏。
+ * 模式顺序：音乐、视频、图片、电子书、USB 声卡、时钟、拍照。按钮仍是
+ * 80x80、间距 12px；七个按钮的总高度超过可用高度，面板沿用已有的“纵向
+ * 可滚动”设置（LV_DIR_VER），上下拖动即可看到后面的模式，滚动条保持隐藏。
+ * 拍照由可插拔扩展模块提供，其按钮固定在表尾（永远显示在最后一个）；
+ * 新增内置模式必须追加在拍照之前，不能插到拍照后面。
  * 拍照按钮默认隐藏，只有摄像头模块检测成功后才参与布局（LVGL flex
  * 会跳过 HIDDEN 对象，不会留下空位）。
- * 新增模式只追加在表尾，不改变原有四项的顺序和按钮尺寸。
+ * 时钟模式的图标用基础图形绘制白色表盘 + 两根指针（与设置页“时钟”
+ * 入口一致），同样不依赖内置符号字库是否收录时钟字符。
  *
  * 动画：面板从屏幕左侧外滑入/滑出，渐慢曲线。
  * 遮罩（包括静态调暗）已全部移除：原来的整屏遮罩既做 opacity 动画，
@@ -38,12 +41,14 @@ static bool s_available[UI_MODE_MAX] = {
     [UI_MODE_EBOOK] = true,
     [UI_MODE_USB_AUDIO] = true,
     [UI_MODE_CAMERA] = false,
+    [UI_MODE_CLOCK] = true,
 };
 
 /** 模式按钮图标的来源。内置符号字体没有相机字符，需要单独绘制。 */
 typedef enum {
     MODE_ICON_SYMBOL,  /**< LVGL 内置 FontAwesome 符号（LV_SYMBOL_*） */
     MODE_ICON_CAMERA,  /**< 用 ui_camera_icon_create() 画出的矢量图标 */
+    MODE_ICON_CLOCK,   /**< 用 ui_clock_icon_create() 画出的矢量表盘 */
 } mode_icon_t;
 
 /** 模式信息表：符号 + 模式枚举 + 图标来源 */
@@ -59,11 +64,48 @@ static const struct {
     /* USB 声卡：内置符号表已包含 USB 字符（0xF287，montserrat_24/48
      * 都有），直接复用，不需要额外字库或图形绘制。 */
     { LV_SYMBOL_USB,    UI_MODE_USB_AUDIO, MODE_ICON_SYMBOL },  /* USB 声卡 */
-    /* 拍照：内置字体没有相机字符，改用白色描边的矢量图标；symbol 字段
-     * 不使用，保持 NULL 以免被误当成字体符号。 */
-    { NULL,             UI_MODE_CAMERA,    MODE_ICON_CAMERA },  /* 拍照 */
+    /* 时钟：不依赖符号字体，绘制 40px 白色描边圆形表盘 + 指针，
+     * 与设置页“时钟”入口的矢量表盘保持一致的视觉语言。 */
+    { NULL,             UI_MODE_CLOCK,     MODE_ICON_CLOCK },   /* 时钟 */
+    /* 拍照：由可插拔扩展模块提供，固定排在模式表最后一项。内置字体没有
+     * 相机字符，改用白色描边的矢量图标；symbol 字段不使用，保持 NULL
+     * 以免被误当成字体符号。新增内置模式必须插在本项之前。 */
+    { NULL,             UI_MODE_CAMERA,    MODE_ICON_CAMERA },  /* 拍照（固定表尾） */
 };
 #define MODE_COUNT (sizeof(s_modes) / sizeof(s_modes[0]))
+
+/**
+ * @brief 绘制“时钟”模式按钮图标：白色描边圆形表盘 + 两根指针。
+ *
+ * 与设置页“时钟”入口（ui_settings.c）使用相同的几何：40x40 圆盘、
+ * 3px 白色边框、内部 34x34 线条坐标 (17,6)->(17,17)->(26,22)。
+ * 整个图标（包括 line 子对象）均不可触碰，点击交给父模式按钮。
+ *
+ * @param parent 父对象（模式按钮）
+ * @return 40x40 图标对象
+ */
+static lv_obj_t *ui_clock_icon_create(lv_obj_t *parent)
+{
+    lv_obj_t *dial = lv_obj_create(parent);
+    lv_obj_set_size(dial, 40, 40);
+    lv_obj_set_style_radius(dial, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_opa(dial, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_color(dial, UI_COLOR_TEXT, 0);
+    lv_obj_set_style_border_width(dial, 3, 0);
+    lv_obj_set_style_pad_all(dial, 0, 0);
+    lv_obj_remove_flag(dial, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+
+    static const lv_point_precise_t hands[] = {{17, 6}, {17, 17}, {26, 22}};
+    lv_obj_t *line = lv_line_create(dial);
+    lv_line_set_points(line, hands, 3);
+    lv_obj_set_style_line_color(line, UI_COLOR_TEXT, 0);
+    lv_obj_set_style_line_width(line, 3, 0);
+    lv_obj_set_style_line_rounded(line, true, 0);
+    lv_obj_set_size(line, 34, 34);
+    lv_obj_set_pos(line, 0, 0);
+    lv_obj_remove_flag(line, LV_OBJ_FLAG_CLICKABLE);
+    return dial;
+}
 
 /**
  * @brief 命中层点击回调 —— 点击面板外区域收起面板
@@ -147,11 +189,13 @@ void ui_mode_panel_create(lv_obj_t *parent)
         /* 自定义 lv_obj 模式按钮：纳入按钮点击触觉反馈。 */
         ui_haptic_button_mark(btn);
 
-        /* 图标跟随按钮居中：字体符号用 label，拍照模式用矢量图标。
-         * 两种方式占用同一个 80x80 触摸区，按钮尺寸、间距、按下反馈
+        /* 图标跟随按钮居中：字体符号用 label，拍照/时钟模式用矢量图标。
+         * 各种方式占用同一个 80x80 触摸区，按钮尺寸、间距、按下反馈
          * 和点击回调完全一致。 */
         if (s_modes[i].icon == MODE_ICON_CAMERA) {
             lv_obj_center(ui_camera_icon_create(btn, 40));
+        } else if (s_modes[i].icon == MODE_ICON_CLOCK) {
+            lv_obj_center(ui_clock_icon_create(btn));
         } else {
             lv_obj_t *lbl = lv_label_create(btn);
             lv_label_set_text(lbl, s_modes[i].symbol);

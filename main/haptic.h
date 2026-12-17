@@ -24,6 +24,11 @@ typedef enum {
     HAPTIC_EVENT_SWITCH,         /**< 开关：与 120 ms 旋钮滑动同步的两段式 */
     HAPTIC_EVENT_POWER,          /**< 开机/关机：约 207 ms 的三段渐强长震动 */
     HAPTIC_EVENT_RATCHET,        /**< 滚轮每跨过一档的短促棘轮“咔哒” */
+    /**
+     * 通知栏展开：一长一短两段震动（长 174 ms → 约 22 ms 间隔 →
+     * 短 20 ms）。只由通知栏首次展开时非阻塞投递。
+     */
+    HAPTIC_EVENT_NOTIFY,
 } haptic_event_t;
 
 /** 创建队列和常驻 worker；不等待 DA7280/DCDC1 就绪，不阻塞启动。 */
@@ -31,6 +36,35 @@ esp_err_t haptic_init(void);
 
 /** 非阻塞投递震动事件；队列满或尚未初始化时直接丢弃。 */
 void haptic_play(haptic_event_t event);
+
+/**
+ * @brief 开始“计时结束”震动提醒：两短一长为一轮，共播放十轮。
+ *
+ * 非阻塞：只向 haptic worker 队列投递控制命令；真正的 RTWM 序列触发与
+ * 轮次节拍全部由 worker 用 esp_timer_get_time() 驱动，绝不在 LVGL
+ * 回调/ISR 中等待。返回 false 表示 DA7280 尚未就绪或队列已满，此时
+ * 不会进入提醒状态。提醒进行期间普通点击类事件会被 worker 丢弃，
+ * 直到自然播完或调用 haptic_stop_timer_alarm()。
+ */
+bool haptic_start_timer_alarm(void);
+
+/**
+ * @brief 立即停止正在播放的计时结束提醒（非阻塞）。
+ *
+ * 立即清除逻辑 active 状态并向 worker 投递停止命令；worker 在 I2C
+ * 允许的最短时间内停止 DA7280 RTWM 序列并丢弃队列中残留的点击事件。
+ * 可在 LVGL 回调中安全调用。
+ */
+void haptic_stop_timer_alarm(void);
+
+/**
+ * @brief 查询计时结束提醒是否仍在播放/等待播放。
+ *
+ * 从成功调用 haptic_start_timer_alarm() 起为 true；自然完成十轮（含
+ * 最后一段长震动的实际时长）或调用 haptic_stop_timer_alarm() 后为
+ * false。用于通知栏在震动结束前禁止自动收起。
+ */
+bool haptic_timer_alarm_active(void);
 
 /**
  * @brief 关机/重启前的同步长震动反馈。

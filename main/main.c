@@ -37,6 +37,7 @@
 #include "wallpaper.h"
 #include "pmic_axp2101.h"
 #include "haptic.h"
+#include "pomodoro.h"
 #include "music_player_adapter.h"
 #include "video_player.h"
 #include "image_viewer.h"
@@ -436,6 +437,13 @@ void app_main(void)
 
     ui_boot_set_progress(74,"Starting power monitor...");
     lvgl_port_unlock();
+
+    /* 番茄钟后台计时与结束震动提醒：仅创建队列和低优先级 PSRAM 栈常驻
+     * 任务（不访问 Flash/NVS、不阻塞开机）；计时从用户操作后开始，默认
+     * 空闲。放在 LVGL 解锁后创建，避免持有 UI 锁时创建任务。 */
+    esp_err_t pomodoro_ret = pomodoro_init();
+    if (pomodoro_ret != ESP_OK)
+        ESP_LOGW(TAG, "Pomodoro init failed: %s", esp_err_to_name(pomodoro_ret));
 
     /* PMIC readings run on I2C1 in a separate worker. Start after UI objects
      * exist, outside the LVGL lock; an unavailable PMIC leaves an unknown

@@ -90,6 +90,15 @@ bool ui_ebook_is_reader_active(void) { return false; }
 lv_obj_t *ui_video_player_get_page(void) { return NULL; }
 lv_obj_t *ui_image_viewer_get_page(void) { return NULL; }
 lv_obj_t *ui_ebook_get_page(void) { return NULL; }
+/* 时钟模式页面与通知栏由各自模块/实机覆盖；ui_manager.c 只需要创建、
+ * 取页、进出模式和水平切页符号，返回 NULL 表示本测试不创建额外页面。 */
+void ui_clock_mode_create(lv_obj_t *p) { (void)p; }
+lv_obj_t *ui_clock_mode_get_page(void) { return NULL; }
+void ui_clock_mode_on_mode_enter(void) {}
+void ui_clock_mode_on_mode_leave(void) {}
+void ui_clock_mode_show_page(ui_clock_page_t page) { (void)page; }
+ui_clock_page_t ui_clock_mode_current_page(void) { return UI_CLOCK_PAGE_POMODORO; }
+void ui_notify_bar_create(void) {}
 void ui_lockscreen_create(lv_obj_t *p) { (void)p; }
 void ui_lockscreen_show(void) {}
 void ui_lockscreen_set_visibility_cb(ui_lockscreen_visibility_cb_t cb) { (void)cb; }

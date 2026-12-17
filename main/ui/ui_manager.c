@@ -3,12 +3,13 @@
  * @brief UI 管理器实现 —— 页面切换、边缘手势检测、定时刷新
  *
  * 层级关系（从底到顶）：
- *   1. 模式页面（音乐/视频/图片/电子书/USB 声卡/拍照）—— 同级互斥，
+ *   1. 模式页面（音乐/视频/图片/电子书/USB 声卡/拍照/时钟）—— 同级互斥，
  *      同一时间只显示一个；拍照入口仅在 OV5647 模块检测成功时出现
  *   2. 锁屏页面 —— 覆盖模式页面
  *   3. 模式切换栏（左侧面板）/ 声光调节栏（右侧面板）
  *   4. 设置页面 —— 全屏覆盖
  *   5. 状态栏 —— 始终最顶层（设置页面展开时隐藏）
+ *   6. 通知栏 —— 位于 lv_layer_top()，覆盖状态栏并可在所有页面置顶显示
  *
  * 手势检测通过在主屏幕上注册 LVGL 输入事件回调实现。
  */
@@ -23,6 +24,8 @@
 #include "ui_ebook.h"
 #include "ui_usb_audio.h"
 #include "ui_camera.h"
+#include "ui_clock_mode.h"
+#include "ui_notify_bar.h"
 #include "ui_mode_panel.h"
 #include "ui_adj_panel.h"
 #include "ui_settings.h"
@@ -242,6 +245,19 @@ static void gesture_released_cb(lv_event_t *e)
         return;
     }
 
+    /* ---- 时钟模式：非边缘左右滑动切换番茄钟（默认）/闹钟子页 ----
+     * 位于边缘面板手势之后，因此左右边缘滑动仍优先打开模式栏/声光栏；
+     * 圆环拖动对象已关闭 EVENT_BUBBLE，不会把拖动圆盘误判成切页。
+     * 竖向滑动在此页不触发任何操作，直接返回避免落入音乐页手势。 */
+    if (s_current_mode == UI_MODE_CLOCK) {
+        if (is_horizontal && dx < -GESTURE_MIN_DIST) {
+            ui_clock_mode_show_page(UI_CLOCK_PAGE_ALARM);
+        } else if (is_horizontal && dx > GESTURE_MIN_DIST) {
+            ui_clock_mode_show_page(UI_CLOCK_PAGE_POMODORO);
+        }
+        return;
+    }
+
     /* ---- 音乐播放器下的手势 ---- */
     /*
      * 歌词区域内的竖向拖动由 LVGL 原生滚动接管，不展开歌曲列表。
@@ -364,6 +380,12 @@ void ui_manager_init(void)
     ui_camera_create(scr);
     s_mode_pages[UI_MODE_CAMERA] = ui_camera_get_page();
 
+    /* 时钟模式：默认番茄钟 + 右侧闹钟占位，页面本身不透明、默认隐藏；
+     * 子页切换与倒计时/通知栏同步由 ui_clock_mode 内部负责，进入该模式
+     * 时由 ui_manager_switch_mode 调用 on_mode_enter 强制回到番茄钟。 */
+    ui_clock_mode_create(scr);
+    s_mode_pages[UI_MODE_CLOCK] = ui_clock_mode_get_page();
+
     /* 默认只显示音乐页面，其余隐藏 */
     for (int i = 0; i < UI_MODE_MAX; i++) {
         if (i != (int)s_current_mode && s_mode_pages[i]) {
@@ -401,10 +423,16 @@ void ui_manager_init(void)
     ui_lock_wallpaper_settings_create(scr);
     ui_wallpaper_picker_create(scr);
 
-    /* ---- 5. 状态栏（最顶层） ---- */
+    /* ---- 5. 状态栏（主屏幕最顶层） ---- */
     ui_statusbar_create(scr);
     /* 锁屏默认不显示时间 */
     ui_statusbar_show_time(false);
+
+    /* ---- 5.1 通知栏（lv_layer_top 最顶层浮层） ----
+     * 独立于主屏幕创建，始终高于状态栏/模式页/锁屏/设置页；展开时覆盖
+     * 状态栏区域，收起时只有条自身区域参与命中，不影响页面手势。后续
+     * 弹出的电源/OTA 模态弹窗创建在同层更上方，仍可覆盖通知栏。 */
+    ui_notify_bar_create();
 
     /* ---- 6. 手势检测 —— 在主屏幕上捕获按下和释放事件 ---- */
     lv_obj_add_event_cb(scr, gesture_pressed_cb, LV_EVENT_PRESSED, NULL);
@@ -444,6 +472,8 @@ void ui_manager_switch_mode(ui_mode_t mode)
     if (s_current_mode == UI_MODE_USB_AUDIO) ui_usb_audio_on_mode_leave();
     /* 离开拍照：恢复音量键语义、投递停止预览并隐藏 canvas。 */
     if (s_current_mode == UI_MODE_CAMERA) ui_camera_on_mode_leave();
+    /* 离开时钟：停止子页切换动画并复位拖动状态；后台番茄钟/提醒继续运行。 */
+    if (s_current_mode == UI_MODE_CLOCK) ui_clock_mode_on_mode_leave();
 
     lv_obj_t *old_page = s_mode_pages[s_current_mode];
     lv_obj_t *new_page = s_mode_pages[mode];
@@ -489,6 +519,8 @@ void ui_manager_switch_mode(ui_mode_t mode)
     if (mode == UI_MODE_USB_AUDIO) ui_usb_audio_on_mode_enter();
     /* 拍照：开始异步暂停音乐/初始化摄像头；页面先显示准备提示。 */
     if (mode == UI_MODE_CAMERA) ui_camera_on_mode_enter();
+    /* 时钟：每次进入都无动画复位到番茄钟页并刷新当前计时/通知状态。 */
+    if (mode == UI_MODE_CLOCK) ui_clock_mode_on_mode_enter();
     ESP_LOGI(TAG, "Switched to mode %d", (int)mode);
 }
 

@@ -1,10 +1,10 @@
 /* 模式切换栏回归：真实 LVGL + 生产 ui_mode_panel.c / ui_common.c。
  *
- * 覆盖本轮新增的两个入口：
- *   - 六个按钮的顺序、80x80 尺寸与可点击性不变；
- *   - USB 声卡使用内置 USB 符号，拍照使用矢量相机图标；
+ * 覆盖新增入口：
+ *   - 七个按钮的顺序、80x80 尺寸与可点击性不变，可插拔拍照入口固定最后；
+ *   - USB 声卡使用内置 USB 符号，时钟/拍照使用矢量图标；
  *   - 点击按钮把正确的 ui_mode_t 交给上层回调；
- *   - 面板仍可纵向滚动（六个按钮超出一屏），且不影响透明命中层。
+ *   - 面板仍可纵向滚动（七个按钮超出一屏），且不影响透明命中层。
  * 不访问 SD、USB、摄像头或物理显示。 */
 #include <assert.h>
 #include <stdio.h>
@@ -43,23 +43,38 @@ int main(void)
     ui_mode_panel_show();
     lv_obj_update_layout(lv_screen_active());
 
-    /* 六个模式，原有四项顺序不变，新增两项追加在末尾。拍照入口默认
-     * 隐藏，只有摄像头模块识别成功后才由 ui_manager 打开。 */
-    assert(MODE_COUNT == 6);
+    /* 七个模式，原有四项顺序不变；时钟追加在 USB 声卡之后，拍照由可插拔
+     * 扩展模块提供，固定位于模式表最后一项。拍照入口默认隐藏，只有摄像头
+     * 模块识别成功后才由 ui_manager 打开。 */
+    assert(MODE_COUNT == 7);
     assert(s_modes[0].mode == UI_MODE_MUSIC && s_modes[1].mode == UI_MODE_VIDEO);
     assert(s_modes[2].mode == UI_MODE_IMAGE && s_modes[3].mode == UI_MODE_EBOOK);
-    assert(s_modes[4].mode == UI_MODE_USB_AUDIO && s_modes[5].mode == UI_MODE_CAMERA);
-    assert(lv_obj_get_child_count(s_panel) == 6);
+    assert(s_modes[4].mode == UI_MODE_USB_AUDIO && s_modes[5].mode == UI_MODE_CLOCK);
+    assert(s_modes[6].mode == UI_MODE_CAMERA);
+    assert(lv_obj_get_child_count(s_panel) == 7);
     assert(!ui_mode_panel_is_available(UI_MODE_CAMERA));
-    assert(lv_obj_has_flag(lv_obj_get_child(s_panel, 5), LV_OBJ_FLAG_HIDDEN));
+    assert(lv_obj_has_flag(lv_obj_get_child(s_panel, 6), LV_OBJ_FLAG_HIDDEN));
+    assert(ui_mode_panel_is_available(UI_MODE_CLOCK));
+    assert(!lv_obj_has_flag(lv_obj_get_child(s_panel, 5), LV_OBJ_FLAG_HIDDEN));
 
     /* 每个按钮仍是 80x80、可点击，且只有一个图标子对象。 */
-    for (unsigned i = 0; i < 6; ++i) {
+    for (unsigned i = 0; i < 7; ++i) {
         lv_obj_t *btn = lv_obj_get_child(s_panel, (int32_t)i);
         assert(lv_obj_get_width(btn) == 80 && lv_obj_get_height(btn) == 80);
         assert(lv_obj_has_flag(btn, LV_OBJ_FLAG_CLICKABLE));
         assert(lv_obj_get_child_count(btn) == 1);
     }
+
+    /* 时钟：基础图形表盘 + 指针，不依赖符号字库，子对象不拦截点击。 */
+    lv_obj_t *clock_btn = lv_obj_get_child(s_panel, 5);
+    lv_obj_t *clock_icon = lv_obj_get_child(clock_btn, 0);
+    assert(clock_icon && lv_obj_check_type(clock_icon, &lv_obj_class));
+    assert(lv_obj_get_width(clock_icon) == 40 && lv_obj_get_height(clock_icon) == 40);
+    assert(!lv_obj_has_flag(clock_icon, LV_OBJ_FLAG_CLICKABLE));
+    assert(lv_obj_get_style_radius(clock_icon, 0) == LV_RADIUS_CIRCLE);
+    assert(lv_obj_get_style_border_width(clock_icon, 0) == 3);
+    assert(lv_obj_get_child_count(clock_icon) == 1);
+    assert(!lv_obj_has_flag(lv_obj_get_child(clock_icon, 0), LV_OBJ_FLAG_CLICKABLE));
 
     /* USB 声卡：内置符号表中的 USB 字符，使用 24px 符号字体。 */
     lv_obj_t *usb_btn = lv_obj_get_child(s_panel, 4);
@@ -70,8 +85,8 @@ int main(void)
 
     /* 拍照：内置字体没有相机字符，按钮里是用基础图形画的图标：
      * 容器 + 顶部凸起 + 机身 + 镜头，全部白色描边、透明填充、不接触摸，
-     * 点击必须继续由父按钮处理。 */
-    lv_obj_t *camera_btn = lv_obj_get_child(s_panel, 5);
+     * 点击必须继续由父按钮处理。拍照固定为模式表最后一个按钮。 */
+    lv_obj_t *camera_btn = lv_obj_get_child(s_panel, 6);
     /* 图标对象在隐藏状态下也已经创建；先验证图标结构，再显式打开入口。 */
     lv_obj_t *camera_icon = lv_obj_get_child(camera_btn, 0);
     assert(camera_icon && lv_obj_get_child_count(camera_icon) == 3);
@@ -95,17 +110,18 @@ int main(void)
     assert(!lv_obj_has_flag(camera_btn, LV_OBJ_FLAG_HIDDEN));
 
     /* 点击每个按钮都只回调一次，并带上表中对应的模式。 */
-    for (unsigned i = 0; i < 6; ++i) {
+    for (unsigned i = 0; i < 7; ++i) {
         lv_obj_t *btn = lv_obj_get_child(s_panel, (int32_t)i);
         unsigned before = switch_count;
         lv_obj_send_event(btn, LV_EVENT_CLICKED, NULL);
         assert(switch_count == before + 1);
         assert(switched_modes[before] == s_modes[i].mode);
     }
-    assert(switched_modes[4] == UI_MODE_USB_AUDIO && switched_modes[5] == UI_MODE_CAMERA);
-    puts("PASS six mode buttons in order, USB symbol and vector camera icon, click callbacks");
+    assert(switched_modes[4] == UI_MODE_USB_AUDIO && switched_modes[5] == UI_MODE_CLOCK &&
+           switched_modes[6] == UI_MODE_CAMERA);
+    puts("PASS seven mode buttons in order with camera last, USB symbol, vector camera/clock icons, click callbacks");
 
-    /* 六个 80px 按钮超出一屏，仍沿用原来的纵向滚动设置；滚动条保持
+    /* 七个 80px 按钮超出一屏，仍沿用原来的纵向滚动设置；滚动条保持
      * 隐藏，透明命中层仍然可点击且不绘制任何像素。 */
     assert(lv_obj_has_flag(s_panel, LV_OBJ_FLAG_SCROLLABLE));
     assert(lv_obj_get_scroll_dir(s_panel) == LV_DIR_VER);

@@ -241,6 +241,30 @@ static const char *TAG = "haptic";
  *   step hold 10 for 6 tb (0x5A)
  *   ramp 10→0 over 1 tb   (0x80)
  *   10.88 ms > 176 Hz 的 3 个半周期(8.52 ms)，Rapid Stop 生效，手感干脆。
+ * Snippet 7 —— 计时结束/通知展开“短”脉冲（20.4 ms，AMP 15，fast 1.36 ms 时基）
+ *   ramp 0→15 over 2 tb   (0x9F)
+ *   step hold 15 for 8 tb (0x7F)
+ *   step hold 15 for 3 tb (0x2F)
+ *   ramp 15→0 over 2 tb   (0x90)
+ *   2+8+3+2 = 15 tb × 1.36 ms = 20.4 ms；比点击脉冲长一半以上，
+ *   作为独立的“短”提示音，力度满幅且尾部干净。
+ * Snippet 8 —— 计时结束/通知展开“长”脉冲（174.08 ms，AMP 15，5.44 ms 时基）
+ *   ramp 0→15 over 4 tb   (0xBF)
+ *   step hold 15 for 8 tb (0x7F)
+ *   step hold 15 for 8 tb (0x7F)
+ *   step hold 15 for 8 tb (0x7F)
+ *   ramp 15→0 over 4 tb   (0xB0)
+ *   4+8+8+8+4 = 32 tb × 5.44 ms = 174.08 ms；比开机/关机 206.72 ms
+ *   的三段渐强柔和一些，作为明确的持续“长”震感。
+ *
+ * 帧编码（手册 §5.8.3，FREQ_WAVEFORM_TIMEBASE=1）：
+ *   Byte1 = COMMAND_TYPE(0) | GAIN[1:0] | TIMEBASE[1:0] | SNP_ID_L[2:0]
+ *           TIMEBASE 00=1.36 ms，01=5.44 ms
+ *   Byte2（可选，COMMAND_TYPE=1）：
+ *           bit7=1 | SNP_ID_LOOP[3:0]<<3 | FREQ_CMD<<2 | FREQ[8]<<1 | SNP_ID_H
+ *   现有 SNP1..SNP7 的 ID 可直接放入 SNP_ID_L（<=7）；新增的 SNP8 需要
+ *   Byte2 的 SNP_ID_H=1（0x81 = 命令字节 | SNP_ID_H），循环次数为 0
+ *   （即播放 1 次）。
  *
  * Sequence 0 —— click down：frame SNP1，gain 0 dB，fast 1.36 ms → 0x01
  * Sequence 1 —— click up  ：frame SNP2，gain 0 dB，fast 1.36 ms → 0x02
@@ -262,38 +286,64 @@ static const char *TAG = "haptic";
  *   总时长 206.72 ms；与 HAPTIC_POWER_SEQ_MS 对应。
  * Sequence 4 —— 滚轮棘轮：frame SNP6，gain 0 dB，fast 1.36 ms → 0x06
  *   （10.88 ms 单个轻短“咔哒”，时钟滚轮跨档时触发）
+ * Sequence 5 —— 计时结束“短”脉冲：frame SNP7，fast 1.36 ms → 0x07
+ *   （20.4 ms；由 worker 在两短一长节拍和十轮循环中反复触发）
+ * Sequence 6 —— 计时结束“长”脉冲：frame SNP8，5.44 ms 时基 → 0x08,0x81
+ *   （174.08 ms；SNP8 的 ID 高位由 Byte2 的 SNP_ID_H=1 提供）
+ * Sequence 7 —— 通知栏展开“一长一短”：一次触发即可由硬件顺序播放
+ *   frame 0: SNP8，5.44 ms → 0x08,0x81（174.08 ms 长震动）
+ *   frame 1: 内置 SNP0 静音，5.44 ms → 0x08（10.88 ms 间隔）
+ *   frame 2: 内置 SNP0 静音，5.44 ms → 0x08（10.88 ms 间隔）
+ *   frame 3: SNP7，fast 1.36 ms → 0x07（20.4 ms 短震动）
+ *   总时长约 216.24 ms，长、短之间留约 21.76 ms 静音，分段清晰。
  *
- * 总占用 45 字节（0..44），剩余字节填 0。
+ * 内存布局（8 snippets / 8 sequences）：
+ *   0x00..0x01 header：0x08, 0x08
+ *   0x02..0x09 snippet end pointers: 0x14,0x17,0x1A,0x1D,0x20,0x23,0x27,0x2C
+ *   0x0A..0x11 sequence end pointers: 0x2D,0x2E,0x32,0x39,0x3A,0x3B,0x3D,0x42
+ *   0x12..0x2C snippet data（SNP1..SNP8，共 27 字节）
+ *   0x2D..0x42 sequence data（SEQ0..SEQ7，共 22 字节）
+ * 总占用 67 字节（0..66 / 0x00..0x42），剩余字节填 0。
  */
 static const uint8_t s_waveform_mem[100] = {
-    /* header: 6 snippets, 5 sequences */
-    0x06, 0x05,
-    /* snippet end pointers: SNP1..SNP6 */
-    0x0F, 0x12, 0x15, 0x18, 0x1B, 0x1E,
-    /* sequence end pointers: SEQ0..SEQ4 */
-    0x1F, 0x20, 0x24, 0x2B, 0x2C,
-    /* index 0x0D..0x0F: SNP1 click-down / switch-end (12.24 ms) */
+    /* header: 8 snippets, 8 sequences */
+    0x08, 0x08,
+    /* snippet end pointers: SNP1..SNP8 */
+    0x14, 0x17, 0x1A, 0x1D, 0x20, 0x23, 0x27, 0x2C,
+    /* sequence end pointers: SEQ0..SEQ7 */
+    0x2D, 0x2E, 0x32, 0x39, 0x3A, 0x3B, 0x3D, 0x42,
+    /* index 0x12..0x14: SNP1 click-down / switch-end (12.24 ms) */
     0xAF, 0x4F, 0x90,
-    /* index 0x10..0x12: SNP2 click-up (AMP 12) */
+    /* index 0x15..0x17: SNP2 click-up (AMP 12) */
     0x87, 0x57, 0x80,
-    /* index 0x13..0x15: SNP3 switch-start (AMP 13) */
+    /* index 0x18..0x1A: SNP3 switch-start (AMP 13) */
     0x8D, 0x1D, 0x80,
-    /* index 0x16..0x18: SNP4 long swell A (AMP 12 @5.44 ms) */
+    /* index 0x1B..0x1D: SNP4 long swell A (AMP 12 @5.44 ms) */
     0xAC, 0x2C, 0xA0,
-    /* index 0x19..0x1B: SNP5 long swell B (AMP 15 @5.44 ms) */
+    /* index 0x1E..0x20: SNP5 long swell B (AMP 15 @5.44 ms) */
     0xBF, 0x3F, 0xB0,
-    /* index 0x1C..0x1E: SNP6 roller ratchet tick (AMP 10, 10.88 ms) */
+    /* index 0x21..0x23: SNP6 roller ratchet tick (AMP 10, 10.88 ms) */
     0x8A, 0x5A, 0x80,
-    /* index 0x1F: SEQ0 click-down */
+    /* index 0x24..0x27: SNP7 timer short pulse (AMP 15, 20.4 ms) */
+    0x9F, 0x7F, 0x2F, 0x90,
+    /* index 0x28..0x2C: SNP8 timer long pulse (AMP 15, 174.08 ms @5.44 ms) */
+    0xBF, 0x7F, 0x7F, 0x7F, 0xB0,
+    /* index 0x2D: SEQ0 click-down */
     0x01,
-    /* index 0x20: SEQ1 click-up */
+    /* index 0x2E: SEQ1 click-up */
     0x02,
-    /* index 0x21..0x24: SEQ2 switch (start + 108.8 ms silence + SNP1 end) */
+    /* index 0x2F..0x32: SEQ2 switch (start + 108.8 ms silence + SNP1 end) */
     0x03, 0x08, 0xC8, 0x01,
-    /* index 0x25..0x2B: SEQ3 boot/shutdown long pattern (206.72 ms) */
+    /* index 0x33..0x39: SEQ3 boot/shutdown long pattern (206.72 ms) */
     0x0C, 0x08, 0x88, 0x0D, 0x08, 0x88, 0x0C,
-    /* index 0x2C: SEQ4 roller ratchet tick */
+    /* index 0x3A: SEQ4 roller ratchet tick */
     0x06,
+    /* index 0x3B: SEQ5 timer short pulse (SNP7 @1.36 ms) */
+    0x07,
+    /* index 0x3C..0x3D: SEQ6 timer long pulse (SNP8 @5.44 ms, SNP_ID_H=1) */
+    0x08, 0x81,
+    /* index 0x3E..0x42: SEQ7 notify expand long + 21.76 ms silence + short */
+    0x08, 0x81, 0x08, 0x08, 0x07,
 };
 
 _Static_assert(sizeof(s_waveform_mem) == 100, "DA7280 waveform memory is 100 bytes");
@@ -306,12 +356,40 @@ enum {
     HAPTIC_SEQ_SWITCH = 2,
     HAPTIC_SEQ_POWER = 3, /* 开机/关机：约 207 ms 三段渐强长震动 */
     HAPTIC_SEQ_RATCHET = 4, /* 滚轮棘轮：单个轻短“咔哒” */
+    HAPTIC_SEQ_TIMER_SHORT = 5, /* 计时结束提醒：短脉冲（20.4 ms） */
+    HAPTIC_SEQ_TIMER_LONG = 6, /* 计时结束提醒：长脉冲（174.08 ms） */
+    HAPTIC_SEQ_NOTIFY = 7, /* 通知栏展开：一长一短 */
 };
+
+/* 计时结束提醒节拍（由 haptic worker 用单调时钟驱动）：
+ *   0 ms 短、100 ms 短、200 ms 长（实际 174.08 ms），下一轮在 800 ms
+ *   开始；一轮周期约 800 ms，十轮最后一段长震动约在 7604 ms 结束。
+ * 逻辑 active 覆盖最后一段长震动的实际时长，通知栏在 active 为 false
+ * 之前（即震动真正结束前）不得自动收起。 */
+#define HAPTIC_ALARM_ROUNDS          10U
+#define HAPTIC_ALARM_STEP_MS         100U
+#define HAPTIC_ALARM_ROUND_MS        800U
+#define HAPTIC_ALARM_LONG_MS         174U
+#define HAPTIC_ALARM_END_MARGIN_MS   30U
+
+/* 队列内部使用的控制消息：高于公开 haptic_event_t 的取值范围。 */
+#define HAPTIC_MSG_ALARM_START       0x80U
+#define HAPTIC_MSG_ALARM_STOP        0x81U
 
 static i2c_master_dev_handle_t s_dev;
 static QueueHandle_t s_queue;
 static TaskHandle_t s_task;
 static atomic_bool s_ready;
+/* active 由 API 在入队成功时立即置 true，worker 在自然播完/停止/故障时
+ * 清 false；stop_requested 是队列满时的兜底停止请求。 */
+static atomic_bool s_alarm_active;
+static atomic_bool s_alarm_stop_requested;
+/* 以下计时提醒状态只由 haptic worker 读写。 */
+static bool s_alarm_running;
+static uint8_t s_alarm_round;
+static uint8_t s_alarm_step;
+static int64_t s_alarm_next_us;
+static int64_t s_alarm_end_us;
 
 /* ============================ I2C 辅助 ============================ */
 
@@ -598,9 +676,13 @@ static const uint16_t s_diag_sched_click_up[]   = {4, 22, 0xFFFFU};
 static const uint16_t s_diag_sched_switch[]     = {20, 70, 125, 155, 0xFFFFU};
 static const uint16_t s_diag_sched_power[]      = {30, 90, 170, 235, 0xFFFFU};
 static const uint16_t s_diag_sched_ratchet[]    = {4, 22, 0xFFFFU};
+static const uint16_t s_diag_sched_notify[]     = {20, 180, 230, 0xFFFFU};
+static const uint16_t s_diag_sched_short[]      = {4, 26, 0xFFFFU};
+static const uint16_t s_diag_sched_long[]       = {30, 100, 180, 0xFFFFU};
 static const uint16_t *const s_diag_sched[] = {
     s_diag_sched_click_down, s_diag_sched_click_up, s_diag_sched_switch,
-    s_diag_sched_power, s_diag_sched_ratchet,
+    s_diag_sched_power, s_diag_sched_ratchet, s_diag_sched_short,
+    s_diag_sched_long, s_diag_sched_notify,
 };
 static const uint16_t *s_diag_offsets;
 static uint8_t s_diag_seq;
@@ -659,8 +741,101 @@ static uint8_t sequence_for_event(uint8_t event)
     case HAPTIC_EVENT_SWITCH:     return HAPTIC_SEQ_SWITCH;
     case HAPTIC_EVENT_POWER:      return HAPTIC_SEQ_POWER;
     case HAPTIC_EVENT_RATCHET:    return HAPTIC_SEQ_RATCHET;
+    case HAPTIC_EVENT_NOTIFY:     return HAPTIC_SEQ_NOTIFY;
     default: return 0xFF;
     }
+}
+
+/* 停止 DA7280 当前 RTWM 输出但保持 RTWM 待机模式（清 SEQ_START）。 */
+static esp_err_t da7280_stop_sequence(void)
+{
+    if (!s_dev) return ESP_OK;
+    return da7280_write_reg(DA7280_REG_TOP_CTL1, DA7280_OP_MODE_RTWM);
+}
+
+/* 清空计时提醒状态（不访问 I2C；用于自然结束/初始化失败）。 */
+static void alarm_clear_state(void)
+{
+    s_alarm_running = false;
+    s_alarm_round = 0;
+    s_alarm_step = 0;
+    s_alarm_next_us = 0;
+    s_alarm_end_us = 0;
+    atomic_store(&s_alarm_active, false);
+    atomic_store(&s_alarm_stop_requested, false);
+}
+
+/* 立即停止计时提醒：需要时写 I2C 停止当前序列，然后清状态。 */
+static void alarm_stop(void)
+{
+    if (s_alarm_running) {
+        esp_err_t ret = da7280_stop_sequence();
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "Timer alarm stop write failed: %s",
+                     esp_err_to_name(ret));
+        }
+        ESP_LOGI(TAG, "Timer alarm stopped by request");
+    }
+    alarm_clear_state();
+}
+
+/* 计时结束提醒节拍推进：到期触发短/长序列并更新下一次动作时间。
+ * 返回序列触发错误时由调用方按既有“重新初始化 DA7280”流程处理。 */
+static esp_err_t alarm_service_tick(void)
+{
+    if (!s_alarm_running) return ESP_OK;
+    const int64_t now = esp_timer_get_time();
+
+    /* 最后一轮长震动触发了但真正的震动还未结束：保持 active 直到
+     * 长序列标称时长 + 余量走完，通知栏 hold 才释放。 */
+    if (s_alarm_end_us && now >= s_alarm_end_us) {
+        s_alarm_running = false;
+        s_alarm_end_us = 0;
+        atomic_store(&s_alarm_active, false);
+        ESP_LOGI(TAG, "Timer alarm finished: %u rounds", (unsigned)HAPTIC_ALARM_ROUNDS);
+        return ESP_OK;
+    }
+    if (now < s_alarm_next_us) return ESP_OK;
+
+    const uint8_t seq = (s_alarm_step < 2U) ? HAPTIC_SEQ_TIMER_SHORT
+                                            : HAPTIC_SEQ_TIMER_LONG;
+    esp_err_t ret = da7280_play_sequence(seq);
+    if (ret != ESP_OK) return ret;
+
+    if (s_alarm_step < 2U) {
+        /* 第一短 → 第二短 → 长：每段起点间隔 100 ms。 */
+        s_alarm_step++;
+        s_alarm_next_us += (int64_t)HAPTIC_ALARM_STEP_MS * 1000LL;
+    } else if (s_alarm_round + 1U < HAPTIC_ALARM_ROUNDS) {
+        /* 长段在 200 ms 处触发，下一轮在 800 ms 处开始：
+         * 再加 600 ms（800 - 2×100）形成完整一轮节奏。 */
+        s_alarm_round++;
+        s_alarm_step = 0;
+        s_alarm_next_us += (int64_t)(HAPTIC_ALARM_ROUND_MS -
+                                     2U * HAPTIC_ALARM_STEP_MS) * 1000LL;
+    } else {
+        /* 第十轮的长段已触发，等待它实际播放完再释放 active。 */
+        s_alarm_end_us = now + (int64_t)(HAPTIC_ALARM_LONG_MS +
+                                         HAPTIC_ALARM_END_MARGIN_MS) * 1000LL;
+        s_alarm_next_us = INT64_MAX;
+    }
+    return ESP_OK;
+}
+
+/* 计算下一次等待 length：计时提醒运行中按最近节拍/结束时刻唤醒，
+ * 空闲时沿用原来的 1000 ms 队列等待。 */
+static TickType_t alarm_wait_ticks(int64_t now_us)
+{
+    if (!s_alarm_running) return pdMS_TO_TICKS(1000);
+    int64_t target = INT64_MAX;
+    if (s_alarm_next_us < target) target = s_alarm_next_us;
+    if (s_alarm_end_us && s_alarm_end_us < target) target = s_alarm_end_us;
+    if (target == INT64_MAX) return pdMS_TO_TICKS(1000);
+    int64_t remain_ms = (target - now_us + 999LL) / 1000LL;
+    if (remain_ms < 1) remain_ms = 1;
+    if (remain_ms > 1000) remain_ms = 1000;
+    TickType_t ticks = pdMS_TO_TICKS((uint32_t)remain_ms);
+    return ticks ? ticks : 1;
 }
 
 static void haptic_task(void *arg)
@@ -687,6 +862,9 @@ static void haptic_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(2));
             esp_err_t ret = da7280_init_device();
             if (ret == ESP_OK) {
+                /* 重新上传波形会清掉芯片内的播放状态；任何进行中的计时
+                 * 提醒都不能跨初始化继续，先清逻辑状态再开放 ready。 */
+                alarm_clear_state();
                 atomic_store(&s_ready, true);
                 next_init_us = 0;
                 if (s_queue) xQueueReset(s_queue);
@@ -709,6 +887,7 @@ static void haptic_task(void *arg)
                 }
                 continue;
             }
+            alarm_clear_state();
             if (now - last_log_us >= 5000000LL) {
                 last_log_us = now;
                 ESP_LOGW(TAG, "DA7280 init failed: %s; retrying", esp_err_to_name(ret));
@@ -718,13 +897,31 @@ static void haptic_task(void *arg)
             continue;
         }
 
+        /* 停止请求先于状态检查生效：即使 worker 刚在一次长等待中醒来，
+         * 也先停下芯片输出再处理其他消息。 */
+        if (atomic_load(&s_alarm_stop_requested) && s_alarm_running) {
+            alarm_stop();
+        }
+        if (s_alarm_running) {
+            esp_err_t alarm_ret = alarm_service_tick();
+            if (alarm_ret != ESP_OK) {
+                ESP_LOGW(TAG, "Timer alarm trigger failed: %s; reinitializing",
+                         esp_err_to_name(alarm_ret));
+                (void)da7280_stop_sequence();
+                alarm_clear_state();
+                atomic_store(&s_ready, false);
+                next_init_us = esp_timer_get_time() + 1000000LL;
+                continue;
+            }
+        }
+
         uint8_t event = 0;
 #if HAPTIC_DIAG_LOG
         /* 先处理到期的诊断读取，再按最近诊断时刻缩短队列等待，避免
          * 诊断窗口只有几毫秒时被 1000 ms 的队列等待跳过。 */
         haptic_diag_service();
 #endif
-        TickType_t wait = pdMS_TO_TICKS(1000);
+        TickType_t wait = alarm_wait_ticks(esp_timer_get_time());
 #if HAPTIC_DIAG_LOG
         int32_t diag_ms = haptic_diag_next_delay_ms();
         if (diag_ms >= 0) {
@@ -735,6 +932,31 @@ static void haptic_task(void *arg)
 #endif
         if (xQueueReceive(s_queue, &event, wait) != pdTRUE)
             continue;
+
+        if (event == HAPTIC_MSG_ALARM_START) {
+            /* API 已经同步置 active=true；这里只启动 worker 节拍状态。
+             * 若同时存在尚未处理的停止请求（极快 start→stop），让停止
+             * 消息/标志优先，避免多播出一段短脉冲。 */
+            if (atomic_load(&s_alarm_stop_requested)) continue;
+            s_alarm_running = true;
+            s_alarm_round = 0;
+            s_alarm_step = 0;
+            s_alarm_next_us = esp_timer_get_time();
+            s_alarm_end_us = 0;
+            ESP_LOGI(TAG, "Timer alarm started: two short + one long x %u",
+                     (unsigned)HAPTIC_ALARM_ROUNDS);
+            continue;
+        }
+        if (event == HAPTIC_MSG_ALARM_STOP) {
+            alarm_stop();
+            continue;
+        }
+        /* 提醒期间忽略普通点击震动，避免打断计时结束的两短一长节拍；
+         * 只有关机同步反馈优先停止提醒并照常播放 POWER。 */
+        if (s_alarm_running) {
+            if (event != (uint8_t)HAPTIC_EVENT_POWER) continue;
+            alarm_stop();
+        }
         uint8_t seq = sequence_for_event(event);
         if (seq == 0xFF) continue;
 
@@ -744,6 +966,7 @@ static void haptic_task(void *arg)
              * 后续事件在重新上传波形前会被丢弃。 */
             ESP_LOGW(TAG, "DA7280 trigger seq %u failed: %s",
                      (unsigned)seq, esp_err_to_name(ret));
+            alarm_clear_state();
             atomic_store(&s_ready, false);
             next_init_us = esp_timer_get_time() + 1000000LL;
         }
@@ -780,6 +1003,35 @@ void haptic_play(haptic_event_t event)
     const uint8_t value = (uint8_t)event;
     /* 超时 0：绝不在 LVGL 回调中等待；队列满时丢弃本次震动。 */
     (void)xQueueSend(s_queue, &value, 0);
+}
+
+bool haptic_start_timer_alarm(void)
+{
+    if (!s_queue || !atomic_load(&s_ready)) return false;
+    /* 先清旧停止请求，再入队；失败时恢复 active=false，不让上层误以为
+     * 提醒已经开始。active 在 API 返回前即为 true，通知栏借此立即进入
+     * hold 状态，不依赖 worker 何时被调度。 */
+    atomic_store(&s_alarm_stop_requested, false);
+    const uint8_t cmd = HAPTIC_MSG_ALARM_START;
+    if (xQueueSend(s_queue, &cmd, 0) != pdTRUE) return false;
+    atomic_store(&s_alarm_active, true);
+    return true;
+}
+
+void haptic_stop_timer_alarm(void)
+{
+    if (!s_queue) return;
+    /* active 立即清 false，便于 UI/上层查询；stop_requested 与停止消息
+     * 双保险，即使队列已满也会在 worker 下一轮循环被检查。 */
+    atomic_store(&s_alarm_active, false);
+    atomic_store(&s_alarm_stop_requested, true);
+    const uint8_t cmd = HAPTIC_MSG_ALARM_STOP;
+    (void)xQueueSend(s_queue, &cmd, 0);
+}
+
+bool haptic_timer_alarm_active(void)
+{
+    return atomic_load(&s_alarm_active);
 }
 
 bool haptic_power_feedback(uint32_t timeout_ms)

@@ -24,7 +24,7 @@ endif()
 enable_testing()
 add_test(NAME player_ui COMMAND player_ui_tests)
 
-# 模式切换栏：六个按钮的顺序/尺寸、USB 声卡与拍照入口、矢量相机图标结构。
+# 模式切换栏：七个按钮的顺序/尺寸（可插拔拍照入口固定最后）、USB 声卡/时钟/拍照入口、矢量图标结构。
 add_executable(mode_panel_tests test_mode_panel.c)
 target_include_directories(mode_panel_tests PRIVATE stubs ../media_host/stubs "${REPO}/main" "${REPO}/main/ui")
 target_link_libraries(mode_panel_tests PRIVATE lvgl_host)
