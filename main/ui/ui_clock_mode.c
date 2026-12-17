@@ -146,12 +146,12 @@ static bool s_alarm_notice_suppressed;
 static bool s_alarm_notice_owned;
 
 /* 低电量通知状态：
- * - s_batt_low_latch 记录本次“低于 20%”是否已经触发过，避免通知栏
+ * - s_batt_low_latch 记录本次“低于 20%”是否已经触发过，避免通知条
  *   自动收起后仍在低电量状态下每隔 3 秒反复弹出；电量恢复到 >=20%
  *   后清除锁存，下次再跌破 20% 才会重新触发；
- * - s_batt_notice_pending 用于在番茄钟/闹钟通知正在占用通知栏（含需要
- *   点击“停止”的按键）时暂缓，待通知栏空闲后再显示，避免覆盖紧急事件；
- * - s_batt_notice_owned 仅用于识别当前通知栏是否仍是低电量事件。 */
+ * - s_batt_notice_pending 表示本次低电量事件尚未成功调用 show（一帧内
+ *   的过渡状态）；
+ * - s_batt_notice_owned 仅用于识别低电量通知条当前是否仍在显示。 */
 static bool s_batt_low_latch;
 static bool s_batt_notice_pending;
 static bool s_batt_notice_owned;
@@ -511,8 +511,7 @@ static void pomodoro_notify_stop_cb(void *user_data)
      * worker 处理期间仍显示“时间到！”。 */
     pomodoro_cancel();
     if (s_notice_owned) {
-        if (ui_notify_bar_current_id() == POMODORO_NOTIFY_ID &&
-            ui_notify_bar_is_visible()) {
+        if (ui_notify_bar_is_showing(POMODORO_NOTIFY_ID)) {
             ui_notify_bar_hide(POMODORO_NOTIFY_ID);
         }
         s_notice_owned = false;
@@ -523,13 +522,12 @@ static void pomodoro_notify_stop_cb(void *user_data)
 /**
  * 页面上的取消/重新计时动作主动收起当前番茄钟通知。
  * 若提醒周期进行中，标记为 suppressed，防止旧快照尚未切到 IDLE/FOCUS
- * 时下一轮轮询又把通知栏重新弹出。
+ * 时下一轮轮询又把通知条重新弹出。
  */
 static void pomodoro_notice_hide_owned(void)
 {
     if (s_notice_owned) {
-        if (ui_notify_bar_current_id() == POMODORO_NOTIFY_ID &&
-            ui_notify_bar_is_visible()) {
+        if (ui_notify_bar_is_showing(POMODORO_NOTIFY_ID)) {
             ui_notify_bar_hide(POMODORO_NOTIFY_ID);
         }
         s_notice_owned = false;
@@ -547,17 +545,15 @@ static void pomodoro_notice_hide_owned(void)
  *                  3 秒后自动收起；已点击“停止”时 owned 已清除。
  *   FOCUS 且旧通知仍在自动收起窗口：新计时开始，立即收起旧通知。
  */
-static void pomodoro_notice_sync(const pomodoro_snapshot_t *snap,
-                                 bool alarm_ringing)
+static void pomodoro_notice_sync(const pomodoro_snapshot_t *snap)
 {
     const pomodoro_phase_t phase = snap->phase;
     const bool active = (phase == POMODORO_PHASE_WARNING ||
                          phase == POMODORO_PHASE_ALARM);
 
-    /* 通知栏已自行收起（用户上滑/自动超时/被其他事件替换）时更新归属。 */
+    /* 通知条已自行收起（用户上滑/自动超时/被其他事件替换）时更新归属。 */
     if (s_notice_owned) {
-        if (!ui_notify_bar_is_visible() ||
-            ui_notify_bar_current_id() != POMODORO_NOTIFY_ID) {
+        if (!ui_notify_bar_is_showing(POMODORO_NOTIFY_ID)) {
             s_notice_owned = false;
             if (active) s_notice_suppressed = true;
         }
@@ -565,12 +561,6 @@ static void pomodoro_notice_sync(const pomodoro_snapshot_t *snap,
 
     if (active) {
         if (!s_notice_cycle) {
-            /* 闹钟正在响铃时优先显示闹钟事件；等闹钟结束后若番茄钟仍在
-             * WARNING/ALARM，再在下一轮轮询展开，避免两个事件互相覆盖。 */
-            if (alarm_ringing) {
-                s_notice_last_phase = phase;
-                return;
-            }
             s_notice_cycle = true;
             s_notice_suppressed = false;
             ui_notify_bar_show(POMODORO_NOTIFY_ID, LV_SYMBOL_BELL, "时间到！",
@@ -583,7 +573,7 @@ static void pomodoro_notice_sync(const pomodoro_snapshot_t *snap,
     } else if (s_notice_cycle) {
         if (s_notice_last_phase == POMODORO_PHASE_ALARM &&
             phase == POMODORO_PHASE_IDLE) {
-            /* 十轮震动自然结束：释放 hold，通知栏从此刻起 3 秒后自动收起；
+            /* 十轮震动自然结束：释放 hold，通知条从此刻起 3 秒后自动收起；
              * owned 保留，便于之后新计时开始时立即收起残留通知。 */
             if (s_notice_owned) {
                 ui_notify_bar_set_hold(POMODORO_NOTIFY_ID, false);
@@ -591,8 +581,7 @@ static void pomodoro_notice_sync(const pomodoro_snapshot_t *snap,
         } else {
             /* 从 WARNING 直接取消/重新计时，或 ALARM 被页面取消。 */
             if (s_notice_owned) {
-                if (ui_notify_bar_current_id() == POMODORO_NOTIFY_ID &&
-                    ui_notify_bar_is_visible()) {
+                if (ui_notify_bar_is_showing(POMODORO_NOTIFY_ID)) {
                     ui_notify_bar_hide(POMODORO_NOTIFY_ID);
                 }
                 s_notice_owned = false;
@@ -602,8 +591,7 @@ static void pomodoro_notice_sync(const pomodoro_snapshot_t *snap,
         s_notice_suppressed = false;
     } else if (s_notice_owned && phase == POMODORO_PHASE_FOCUS) {
         /* 自然结束后的 3 秒自动收起窗口内用户又开始了新计时。 */
-        if (ui_notify_bar_current_id() == POMODORO_NOTIFY_ID &&
-            ui_notify_bar_is_visible()) {
+        if (ui_notify_bar_is_showing(POMODORO_NOTIFY_ID)) {
             ui_notify_bar_hide(POMODORO_NOTIFY_ID);
         }
         s_notice_owned = false;
@@ -620,8 +608,7 @@ static void alarm_notify_stop_cb(void *user_data)
      * 只操作 RAM 与否决队列（非阻塞），I2C 停止由 haptic worker 完成。 */
     alarm_stop_ringing();
     if (s_alarm_notice_owned) {
-        if (ui_notify_bar_current_id() == ALARM_NOTIFY_ID &&
-            ui_notify_bar_is_visible()) {
+        if (ui_notify_bar_is_showing(ALARM_NOTIFY_ID)) {
             ui_notify_bar_hide(ALARM_NOTIFY_ID);
         }
         s_alarm_notice_owned = false;
@@ -639,8 +626,7 @@ static void alarm_notice_sync(const alarm_status_t *st)
 {
     const bool active = st->ringing;
     if (s_alarm_notice_owned) {
-        if (!ui_notify_bar_is_visible() ||
-            ui_notify_bar_current_id() != ALARM_NOTIFY_ID) {
+        if (!ui_notify_bar_is_showing(ALARM_NOTIFY_ID)) {
             s_alarm_notice_owned = false;
             if (active) s_alarm_notice_suppressed = true;
         }
@@ -685,8 +671,9 @@ static bool battery_is_low(void)
 /**
  * 低电量通知：低于 20% 时仅触发一次“电量较低”展开（3 秒自动收起，
  * 无按键）。手动上滑/自动收起后本次低电量周期不重复弹出；电量恢复
- * >=20% 时若通知仍在显示则立即收起并解除锁存。若此时番茄钟/闹钟
- * 通知正在显示，则暂缓到通知栏空闲后再显示，绝不覆盖它们的“停止”键。
+ * >=20% 时若通知仍在显示则立即收起并解除锁存。多通知堆叠机制下，
+ * 它会直接插入通知栈顶部，已有的番茄钟/闹钟通知自动下移让位，不会
+ * 覆盖或干扰它们各自的“停止”按键。
  */
 static void battery_notice_sync(void)
 {
@@ -696,8 +683,7 @@ static void battery_notice_sync(void)
         s_batt_low_latch = false;
         s_batt_notice_pending = false;
         if (s_batt_notice_owned) {
-            if (ui_notify_bar_current_id() == BATTERY_NOTIFY_ID &&
-                ui_notify_bar_is_visible()) {
+            if (ui_notify_bar_is_showing(BATTERY_NOTIFY_ID)) {
                 ui_notify_bar_hide(BATTERY_NOTIFY_ID);
             }
             s_batt_notice_owned = false;
@@ -710,20 +696,18 @@ static void battery_notice_sync(void)
         s_batt_notice_pending = true;
     }
     if (s_batt_notice_owned) {
-        if (!ui_notify_bar_is_visible() ||
-            ui_notify_bar_current_id() != BATTERY_NOTIFY_ID) {
+        if (!ui_notify_bar_is_showing(BATTERY_NOTIFY_ID)) {
             s_batt_notice_owned = false;
             s_batt_notice_pending = false;
         }
     }
     if (s_batt_notice_pending && !s_batt_notice_owned) {
-        /* 通知栏被番茄钟/闹钟事件占用时保持 pending，等其收起。 */
-        if (!ui_notify_bar_is_visible()) {
-            ui_notify_bar_show(BATTERY_NOTIFY_ID, LV_SYMBOL_BATTERY_EMPTY,
-                               "电量较低", NULL, NULL, NULL, false);
-            s_batt_notice_owned = true;
-            s_batt_notice_pending = false;
-        }
+        /* 多通知堆叠机制下无需等待其它通知收起：低电量通知直接插入
+         * 堆叠最上方，原有番茄钟/闹钟通知条自动下移让位。 */
+        ui_notify_bar_show(BATTERY_NOTIFY_ID, LV_SYMBOL_BATTERY_EMPTY,
+                           "电量较低", NULL, NULL, NULL, false);
+        s_batt_notice_owned = true;
+        s_batt_notice_pending = false;
     }
 }
 
@@ -1078,7 +1062,7 @@ static void clock_mode_poll_cb(lv_timer_t *timer)
     pomodoro_get_snapshot(&snap);
     alarm_status_t ast;
     alarm_get_status(&ast);
-    pomodoro_notice_sync(&snap, ast.ringing);
+    pomodoro_notice_sync(&snap);
     alarm_notice_sync(&ast);
     battery_notice_sync();
 
@@ -1174,7 +1158,7 @@ void ui_clock_mode_on_mode_enter(void)
     pomo_page_apply_snapshot(&snap, true);
     ui_alarm_page_sync_rows();
     /* 若进入时正处于提醒/响铃阶段，立即同步通知栏，不等下一 tick。 */
-    pomodoro_notice_sync(&snap, ast.ringing);
+    pomodoro_notice_sync(&snap);
     alarm_notice_sync(&ast);
     battery_notice_sync();
 }
