@@ -2,7 +2,7 @@
 
 Hei Mao Pod 是一台基于 **ESP32-P4** 的 460×460 便携多媒体播放器，带本地音乐、视频、图片、电子书、拍照、锁屏动画、自定义壁纸、触觉反馈、USB 声卡和蓝牙音频输出。
 
-本仓库包含 P4 主固件、ESP32-U4WDH 蓝牙协处理器固件、媒体索引工具和主机回归测试。**不包含 PCB、原理图、外壳或物料清单**；硬件复刻请根据下面引脚表自行设计和核对。
+本仓库包含 P4 主固件、ESP32-U4WDH 蓝牙协处理器固件、PC 媒体转换工具（`HEI_MAO_POD_TOOL`）、媒体索引工具和主机回归测试。**不包含 PCB、原理图、外壳或物料清单**；硬件复刻请根据下面引脚表自行设计和核对。
 
 > **当前硬件版本说明**
 >
@@ -538,8 +538,60 @@ Flash voltage (VDD_SDIO) set to 3.3V by efuse
 - U4 版本未知或蓝牙未运行；开启蓝牙/完成 U4 握手后会更新；
 - U4 固件太旧不支持 SDIO 查询时，只能先 UART 烧录。
 
-## 11. 第三方组件与许可
+## 11. PC 媒体转换工具（HEI_MAO_POD_TOOL）
 
-本项目使用/整合了 ESP-IDF、LVGL、`esp_audio_codec`、minimp3、`usb_device_uac`、`esp_serial_slave_link`、Bosch BMI270 SensorAPI、Source Han Sans/Montserrat 字体等第三方组件。各组件和字体保留其原始许可证与版权声明；复制、分发或商业使用前请逐一核对对应目录中的 LICENSE/版权文件。
+`HEI_MAO_POD_TOOL/` 是一个运行在 Windows 上的媒体转换小工具，用于把 PC 上的视频、封面、图片和锁屏动画转换成项目要求的格式。详细说明、输出规则和开发/打包方式见 `HEI_MAO_POD_TOOL/README.md`。
+
+### 11.1 依赖与环境
+
+- **运行环境**：Windows 10/11 64 位；
+- **必须由用户自行安装 FFmpeg**：本工具**不包含 `ffmpeg.exe` / `ffprobe.exe`**，使用前需要确保两个命令均可在命令行运行：
+
+  ```text
+  ffmpeg -version
+  ffprobe -version
+  ```
+
+  可通过 `winget install Gyan.FFmpeg` 或从 FFmpeg 官网下载 Windows 构建并加入系统 `PATH`。安装或修改 `PATH` 后需要关闭并重新启动本工具。
+- 工具按以下顺序查找 FFmpeg：环境变量 `HEIMAO_POD_FFMPEG_DIR` → 工具目录下的 `bin\` → 工具所在目录 → 系统 `PATH`。也可以直接把 `ffmpeg.exe`、`ffprobe.exe` 放到 `HEI_MAO_POD_TOOL\bin\`（该目录已被 `.gitignore` 忽略）。
+- **使用已打包 exe 时无需安装 Python**：PyInstaller 单文件 exe 内已包含 Python 运行时和 Tkinter，只要求目标电脑安装 FFmpeg。
+- 从源码运行需要 Python 3.10+（已在 3.11.15 验证）并带 Tkinter，无其他运行时 Python 第三方依赖；打包需要 PyInstaller（仅开发机需要）。
+
+### 11.2 运行方式与打包
+
+- 在仓库中进入工具目录并生成单文件 exe：
+
+  ```powershell
+  cd HEI_MAO_POD_TOOL
+  .\build_exe.bat
+  ```
+
+  输出 `HEI_MAO_POD_TOOL\dist\HeiMaoPodVideoTool.exe`（约 10 MB）和 `dist\README.md`。该 exe 不包含 FFmpeg；分发时把这两个文件一起提供，并提醒用户自行安装 FFmpeg。`dist/`、`build/`、`.venv/` 等打包产物不在 Git 中提交。
+- 从源码启动：
+
+  ```powershell
+  cd HEI_MAO_POD_TOOL
+  .\.venv\Scripts\python.exe app.py
+  ```
+
+  首次使用源码运行前可按 `HEI_MAO_POD_TOOL/README.md` 创建 `.venv` 并安装 `requirements-build.txt` 中的 PyInstaller（仅在打包时需要；源码运行使用标准库 Tkinter）。
+
+### 11.3 转换类型
+
+界面顶部选择转换类型，五种模式均支持任意 FFmpeg 可解码的输入视频/图片：
+
+| 类型 | 输入 | 输出/规则 |
+|---|---|---|
+| 视频转换 | 单个视频 | 可选标题和 24/30/60fps，选择输出目录，生成 `<标题>_<fps>fps/`：460×460 baseline MJPEG、源有音轨时的 48 kHz/16-bit/立体声 WAV、以及 `.vix` 索引 |
+| 音乐封面 | 单张图片或文件夹（递归全部子文件夹） | 240×240 baseline JPEG，≤256 KiB；直接替换原图片：`.jpg` 原地覆盖，其他格式转为同名 `.jpg` 后删除原文件，同名 `.jpg` 已存在则跳过 |
+| 电子书封面 | 单张图片或文件夹（递归全部子文件夹） | 280×400 baseline JPEG，≤512 KiB；直接替换原图片，替换规则同音乐封面 |
+| 普通图片 | 单张图片或文件夹（递归全部子文件夹） | 460×460 baseline JPEG，≤2 MiB；默认居中裁剪填满，可选完整显示补黑边；“直接替换原图片”开关关闭时平铺输出到所选目录并保留原图（同名自动追加 `_1`、`_2`），开启时直接替换原图 |
+| 锁屏动画 | 单个视频（仅单文件，时长 ≤4 秒） | 仅居中裁剪填满；460×460 baseline MJPEG、固定 60fps、最多 240 帧、≤4 MiB；初始质量 `-q:v 1`，超过 4 MiB 自动降低质量重试并弹窗提示，输出 `<输出目录>\000.mjpeg`；无音轨、无 `.vix`；复制到 `HEI_MAO_POD_SYS/MEDIA/lock_scr/000.mjpeg` 后重启设备生效 |
+
+更多注意事项（临时文件、覆盖确认、锁屏动画 60fps 与电脑播放器显示时长的差异等）见 `HEI_MAO_POD_TOOL/README.md`。
+
+## 12. 第三方组件与许可
+
+本项目使用/整合了 ESP-IDF、LVGL、`esp_audio_codec`、minimp3、`usb_device_uac`、`esp_serial_slave_link`、Bosch BMI270 SensorAPI、Source Han Sans/Montserrat 字体、Python/Tkinter 以及可选的 PyInstaller（仅打包）等第三方组件。各组件和字体保留其原始许可证与版权声明；复制、分发或商业使用前请逐一核对对应目录中的 LICENSE/版权文件。PC 媒体转换工具不打包 FFmpeg，用户需自行安装并遵守所用 FFmpeg 构建的许可证。
 
 本仓库当前未附带统一的 P4/U4 项目许可证文件；对外发布前请由项目维护者补充明确的开源许可证。
