@@ -37,6 +37,8 @@ void system_power_update_battery(bool valid,bool present,bool pct_valid,uint8_t 
 
 const lv_font_t *ui_font_14(void) { return &lv_font_montserrat_14; }
 const lv_font_t *ui_font_16(void) { return &lv_font_montserrat_16; }
+/* 状态栏测试只验证电池/充电显示；闹钟图标查询用固定 false 替身。 */
+bool alarm_any_enabled(void) { return false; }
 
 bool lvgl_port_lock(uint32_t timeout)
 { (void)timeout; assert(!ui_locked && !in_isr); if(ui_lock_busy) return false; ui_locked = true; return true; }

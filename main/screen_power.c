@@ -10,6 +10,7 @@
 #include "music_player_adapter.h"
 #include "usb_audio.h"
 #include "camera_preview.h"
+#include "alarm.h"
 #include "pomodoro.h"
 #include "ui/ui_manager.h"
 #include "ui/ui_lockscreen.h"
@@ -291,10 +292,10 @@ static void dark_idle(void)
      * 电脑端的播放会中断或需要重新枚举。屏幕仍可保持熄灭，只是CPU不睡。 */
     if (s_touch_probe_pending || system_power_is_active() || music_player_adapter_is_playing() ||
         usb_audio_host_ready() || camera_preview_is_active() ||
-       /* 番茄钟提前提醒窗口(<=3s)与十轮两短一长震动期间保持 CPU 运行：
-         * 节拍由 haptic worker 的 100 ms 级定时驱动，1 秒一次的
-         * Light-sleep 定时唤醒会把两短一长节奏完全拉散。 */
-        pomodoro_keep_awake() ||
+       /* 番茄钟提前提醒窗口(<=3s)与两短一长震动、闹钟 60 轮响铃期间
+         * 保持 CPU 运行：节拍由 haptic worker 的 100 ms 级定时驱动，
+         * 1 秒一次的 Light-sleep 定时唤醒会把两短一长节奏完全拉散。 */
+        pomodoro_keep_awake() || alarm_keep_awake() ||
         !ui_lockscreen_anim_is_idle()) { audio_output_sleep(false); return; }
     /* 实际音频已接入：播放/准备期间保持CPU运行；空闲睡眠还需让
      * DAC耳机监测任务确认停稳，避免I2C事务跨越显式Light-sleep。 */

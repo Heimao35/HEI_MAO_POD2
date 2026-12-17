@@ -36,8 +36,10 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "alarm.h"
 #include "haptic.h"
 #include "pomodoro.h"
+#include "ui_alarm_page.h"
 #include "ui_fonts.h"
 #include "ui_notify_bar.h"
 
@@ -74,6 +76,12 @@
 
 /** 番茄钟通知事件 id；后续闹钟或其他系统消息使用不同 id。 */
 #define POMODORO_NOTIFY_ID         ((uint32_t)0x504F4D4FUL) /* 'POMO' */
+/** 闹钟通知事件 id（与番茄钟区分，便于通知栏归属判断）。 */
+#define ALARM_NOTIFY_ID            ((uint32_t)0x414C524DUL) /* 'ALRM' */
+/** 低电量通知事件 id；图标使用 LV_SYMBOL_BATTERY_EMPTY，无右侧按键。 */
+#define BATTERY_NOTIFY_ID          ((uint32_t)0x42415454UL) /* 'BATT' */
+/** 电池电量严格低于 20% 触发“电量较低”通知。 */
+#define BATTERY_LOW_NOTIFY_PCT     20U
 
 /* ======================== 档位定义（同示例） ======================== */
 static const uint32_t slot_seconds[6] = {30, 60, 5 * 60, 30 * 60, 45 * 60, 60 * 60};
@@ -131,6 +139,22 @@ static bool s_notice_cycle;      /* 当前番茄钟提醒周期（WARNING/ALARM�
 static bool s_notice_suppressed; /* 用户手动上滑收起，本轮不再自动弹出 */
 static bool s_notice_owned;      /* 通知栏当前展示的是番茄钟事件 */
 static pomodoro_phase_t s_notice_last_phase = POMODORO_PHASE_IDLE;
+
+/* 闹钟通知栏同步状态（与番茄钟同样的归属/上滑收起语义）。 */
+static bool s_alarm_notice_cycle;
+static bool s_alarm_notice_suppressed;
+static bool s_alarm_notice_owned;
+
+/* 低电量通知状态：
+ * - s_batt_low_latch 记录本次“低于 20%”是否已经触发过，避免通知栏
+ *   自动收起后仍在低电量状态下每隔 3 秒反复弹出；电量恢复到 >=20%
+ *   后清除锁存，下次再跌破 20% 才会重新触发；
+ * - s_batt_notice_pending 用于在番茄钟/闹钟通知正在占用通知栏（含需要
+ *   点击“停止”的按键）时暂缓，待通知栏空闲后再显示，避免覆盖紧急事件；
+ * - s_batt_notice_owned 仅用于识别当前通知栏是否仍是低电量事件。 */
+static bool s_batt_low_latch;
+static bool s_batt_notice_pending;
+static bool s_batt_notice_owned;
 
 /* ======================== 小工具 ======================== */
 static int32_t scale_pml_round(int32_t pml, int32_t radius)
@@ -523,7 +547,8 @@ static void pomodoro_notice_hide_owned(void)
  *                  3 秒后自动收起；已点击“停止”时 owned 已清除。
  *   FOCUS 且旧通知仍在自动收起窗口：新计时开始，立即收起旧通知。
  */
-static void pomodoro_notice_sync(const pomodoro_snapshot_t *snap)
+static void pomodoro_notice_sync(const pomodoro_snapshot_t *snap,
+                                 bool alarm_ringing)
 {
     const pomodoro_phase_t phase = snap->phase;
     const bool active = (phase == POMODORO_PHASE_WARNING ||
@@ -540,6 +565,12 @@ static void pomodoro_notice_sync(const pomodoro_snapshot_t *snap)
 
     if (active) {
         if (!s_notice_cycle) {
+            /* 闹钟正在响铃时优先显示闹钟事件；等闹钟结束后若番茄钟仍在
+             * WARNING/ALARM，再在下一轮轮询展开，避免两个事件互相覆盖。 */
+            if (alarm_ringing) {
+                s_notice_last_phase = phase;
+                return;
+            }
             s_notice_cycle = true;
             s_notice_suppressed = false;
             ui_notify_bar_show(POMODORO_NOTIFY_ID, LV_SYMBOL_BELL, "时间到！",
@@ -578,6 +609,122 @@ static void pomodoro_notice_sync(const pomodoro_snapshot_t *snap)
         s_notice_owned = false;
     }
     s_notice_last_phase = phase;
+}
+
+/* ======================== 闹钟通知栏同步 ======================== */
+
+static void alarm_notify_stop_cb(void *user_data)
+{
+    (void)user_data;
+    /* 右侧“停止”按键：立即停止 60 轮震动并收起通知栏。alarm_stop_ringing
+     * 只操作 RAM 与否决队列（非阻塞），I2C 停止由 haptic worker 完成。 */
+    alarm_stop_ringing();
+    if (s_alarm_notice_owned) {
+        if (ui_notify_bar_current_id() == ALARM_NOTIFY_ID &&
+            ui_notify_bar_is_visible()) {
+            ui_notify_bar_hide(ALARM_NOTIFY_ID);
+        }
+        s_alarm_notice_owned = false;
+        if (s_alarm_notice_cycle) s_alarm_notice_suppressed = true;
+    }
+}
+
+/**
+ * 根据 alarm 状态同步通知栏：
+ *   ringing=true：展开“闹钟：时:分”+“停止”按键，hold=true 直到震动结束；
+ *   用户上滑收起后本轮 suppressed，不再自动弹出（震动不受影响）；
+ *   自然结束（60 轮播完）后释放 hold，3 秒后自动收起；点击“停止”立即收起。
+ */
+static void alarm_notice_sync(const alarm_status_t *st)
+{
+    const bool active = st->ringing;
+    if (s_alarm_notice_owned) {
+        if (!ui_notify_bar_is_visible() ||
+            ui_notify_bar_current_id() != ALARM_NOTIFY_ID) {
+            s_alarm_notice_owned = false;
+            if (active) s_alarm_notice_suppressed = true;
+        }
+    }
+    if (active) {
+        if (!s_alarm_notice_cycle) {
+            char text[32];
+            (void)snprintf(text, sizeof(text), "闹钟：%u:%02u",
+                           (unsigned)st->hour, (unsigned)st->minute);
+            s_alarm_notice_cycle = true;
+            s_alarm_notice_suppressed = false;
+            ui_notify_bar_show(ALARM_NOTIFY_ID, LV_SYMBOL_BELL, text, "停止",
+                               alarm_notify_stop_cb, NULL, true);
+            s_alarm_notice_owned = true;
+        } else if (!s_alarm_notice_suppressed && s_alarm_notice_owned) {
+            ui_notify_bar_set_hold(ALARM_NOTIFY_ID, true);
+        }
+    } else if (s_alarm_notice_cycle) {
+        if (s_alarm_notice_owned) {
+            ui_notify_bar_set_hold(ALARM_NOTIFY_ID, false);
+        }
+        s_alarm_notice_cycle = false;
+        s_alarm_notice_suppressed = false;
+    }
+}
+
+/* ======================== 低电量通知栏同步 ======================== */
+
+/**
+ * 电池读数必须来自 PMIC 的有效采样：power_valid + battery_present +
+ * battery_pct_valid；未知电量不会触发通知（也不拿演示百分比判断）。
+ * 阈值严格小于 20%，即 19% 及以下触发，20% 不触发。
+ */
+static bool battery_is_low(void)
+{
+    const ui_device_state_t *st = ui_get_device_state();
+    return st->power_valid && st->battery_present &&
+           st->battery_pct_valid &&
+           st->battery_pct < BATTERY_LOW_NOTIFY_PCT;
+}
+
+/**
+ * 低电量通知：低于 20% 时仅触发一次“电量较低”展开（3 秒自动收起，
+ * 无按键）。手动上滑/自动收起后本次低电量周期不重复弹出；电量恢复
+ * >=20% 时若通知仍在显示则立即收起并解除锁存。若此时番茄钟/闹钟
+ * 通知正在显示，则暂缓到通知栏空闲后再显示，绝不覆盖它们的“停止”键。
+ */
+static void battery_notice_sync(void)
+{
+    const bool low = battery_is_low();
+
+    if (!low) {
+        s_batt_low_latch = false;
+        s_batt_notice_pending = false;
+        if (s_batt_notice_owned) {
+            if (ui_notify_bar_current_id() == BATTERY_NOTIFY_ID &&
+                ui_notify_bar_is_visible()) {
+                ui_notify_bar_hide(BATTERY_NOTIFY_ID);
+            }
+            s_batt_notice_owned = false;
+        }
+        return;
+    }
+
+    if (!s_batt_low_latch) {
+        s_batt_low_latch = true;
+        s_batt_notice_pending = true;
+    }
+    if (s_batt_notice_owned) {
+        if (!ui_notify_bar_is_visible() ||
+            ui_notify_bar_current_id() != BATTERY_NOTIFY_ID) {
+            s_batt_notice_owned = false;
+            s_batt_notice_pending = false;
+        }
+    }
+    if (s_batt_notice_pending && !s_batt_notice_owned) {
+        /* 通知栏被番茄钟/闹钟事件占用时保持 pending，等其收起。 */
+        if (!ui_notify_bar_is_visible()) {
+            ui_notify_bar_show(BATTERY_NOTIFY_ID, LV_SYMBOL_BATTERY_EMPTY,
+                               "电量较低", NULL, NULL, NULL, false);
+            s_batt_notice_owned = true;
+            s_batt_notice_pending = false;
+        }
+    }
 }
 
 /* ======================== 番茄钟页面刷新 ======================== */
@@ -867,39 +1014,6 @@ static void pomodoro_page_build(lv_obj_t *panel)
     lv_obj_remove_flag(hint, LV_OBJ_FLAG_CLICKABLE);
 }
 
-static void alarm_page_build(lv_obj_t *page)
-{
-    /* 闹钟子页本轮仅占位：图标 + 标题 + “功能开发中”。
-     * 保持与其他占位页一致的居中纵向排列，不接触摸、允许事件冒泡。 */
-    lv_obj_t *col = lv_obj_create(page);
-    lv_obj_set_size(col, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_center(col);
-    lv_obj_set_style_bg_opa(col, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(col, 0, 0);
-    lv_obj_set_style_pad_all(col, 0, 0);
-    lv_obj_set_style_pad_row(col, 14, 0);
-    lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(col, LV_OBJ_FLAG_EVENT_BUBBLE);
-    lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(col, LV_FLEX_ALIGN_CENTER,
-                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-
-    lv_obj_t *icon = lv_label_create(col);
-    lv_label_set_text(icon, LV_SYMBOL_BELL);
-    lv_obj_set_style_text_color(icon, UI_COLOR_TEXT, 0);
-    lv_obj_set_style_text_font(icon, &lv_font_montserrat_48, 0);
-
-    lv_obj_t *title = lv_label_create(col);
-    lv_label_set_text(title, "闹钟");
-    lv_obj_set_style_text_color(title, UI_COLOR_TEXT, 0);
-    lv_obj_set_style_text_font(title, ui_font_18(), 0);
-
-    lv_obj_t *hint = lv_label_create(col);
-    lv_label_set_text(hint, "功能开发中");
-    lv_obj_set_style_text_color(hint, UI_COLOR_TEXT_MUTED, 0);
-    lv_obj_set_style_text_font(hint, ui_font_18(), 0);
-}
-
 /* ======================== 子页水平切换 ======================== */
 
 static void page_anim_x_cb(void *obj, int32_t x)
@@ -935,12 +1049,17 @@ static void page_animate_x(lv_obj_t *obj, int32_t target)
 void ui_clock_mode_show_page(ui_clock_page_t page)
 {
     if (!s_page) return;
+    if (ui_alarm_page_edit_visible()) return;
     const int32_t idx = (page == UI_CLOCK_PAGE_ALARM) ? 1 : 0;
     if (idx == s_page_index) return;
     s_page_index = idx;
     page_anim_stop();
     page_animate_x(s_pomo_page, idx == 1 ? -(int32_t)UI_HOR_RES : 0);
     page_animate_x(s_alarm_page, idx == 1 ? 0 : (int32_t)UI_HOR_RES);
+    if (idx == 1) {
+        /* 首次/切回闹钟页时立即对齐实时时钟并同步列表行。 */
+        ui_alarm_page_sync_rows();
+    }
 }
 
 ui_clock_page_t ui_clock_mode_current_page(void)
@@ -953,16 +1072,25 @@ ui_clock_page_t ui_clock_mode_current_page(void)
 static void clock_mode_poll_cb(lv_timer_t *timer)
 {
     (void)timer;
-    /* 通知栏同步必须始终运行：即使离开时钟模式/在锁屏，也要处理
-     * 提前 3 秒展开、结束释放 hold 与自动收起。 */
+    /* 通知栏同步必须始终运行：即使离开时钟模式/在锁屏，也要处理番茄钟
+     * 提前 3 秒展开、闹钟响铃事件、结束释放 hold 与自动收起。 */
     pomodoro_snapshot_t snap;
     pomodoro_get_snapshot(&snap);
-    pomodoro_notice_sync(&snap);
+    alarm_status_t ast;
+    alarm_get_status(&ast);
+    pomodoro_notice_sync(&snap, ast.ringing);
+    alarm_notice_sync(&ast);
+    battery_notice_sync();
 
-    /* 番茄钟页面只在时钟模式激活且未被锁屏遮挡时更新，避免隐藏页面
-     * 频繁跑滚动数字动画（锁屏遮挡时 ui_manager 会给 s_page 加 HIDDEN）。 */
+    /* 页面刷新只在时钟模式激活且未被锁屏遮挡时进行：番茄钟页只在显示
+     * 时更新滚动数字；闹钟页在未打开编辑子页时更新实时时钟/日期，避免
+     * 隐藏页面频繁跑动画（锁屏遮挡时 ui_manager 给 s_page 加 HIDDEN）。 */
     if (s_active && s_page && !lv_obj_has_flag(s_page, LV_OBJ_FLAG_HIDDEN)) {
-        pomo_page_apply_snapshot(&snap, false);
+        if (s_page_index == UI_CLOCK_PAGE_POMODORO) {
+            pomo_page_apply_snapshot(&snap, false);
+        } else if (!ui_alarm_page_edit_visible()) {
+            ui_alarm_page_refresh();
+        }
     }
 }
 
@@ -1007,12 +1135,13 @@ void ui_clock_mode_create(lv_obj_t *parent)
     lv_obj_set_style_pad_all(s_alarm_page, 0, 0);
     lv_obj_remove_flag(s_alarm_page, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_alarm_page, LV_OBJ_FLAG_EVENT_BUBBLE);
-    alarm_page_build(s_alarm_page);
+    ui_alarm_page_create(s_alarm_page);
 
     s_page_index = 0;
     s_active = false;
 
-    /* 100ms 轮询：只读 pomodoro RAM 快照；无 I2C/SD/Flash 访问。 */
+    /* 100ms 轮询：只读 pomodoro/alarm RAM 快照与 RTC RAM 快照；
+     * 无 I2C/SD/Flash 访问。 */
     s_poll_timer = lv_timer_create(clock_mode_poll_cb, POMO_UI_POLL_MS, NULL);
 }
 
@@ -1025,7 +1154,9 @@ void ui_clock_mode_on_mode_enter(void)
 {
     if (!s_page) return;
     s_active = true;
-    /* 每次进入都强制回到番茄钟，不保存上次停留的子页。 */
+    /* 每次进入都强制回到番茄钟，不保存上次停留的子页；编辑子页若残留
+     * （例如从锁屏/其他模式返回）立即无动画关闭。 */
+    ui_alarm_page_close_edit_immediately();
     page_anim_stop();
     s_page_index = 0;
     pages_place_now(0);
@@ -1038,16 +1169,34 @@ void ui_clock_mode_on_mode_enter(void)
 
     pomodoro_snapshot_t snap;
     pomodoro_get_snapshot(&snap);
+    alarm_status_t ast;
+    alarm_get_status(&ast);
     pomo_page_apply_snapshot(&snap, true);
-    /* 若进入时正处于提前提醒/震动阶段，立即同步通知栏，不等下一 tick。 */
-    pomodoro_notice_sync(&snap);
+    ui_alarm_page_sync_rows();
+    /* 若进入时正处于提醒/响铃阶段，立即同步通知栏，不等下一 tick。 */
+    pomodoro_notice_sync(&snap, ast.ringing);
+    alarm_notice_sync(&ast);
+    battery_notice_sync();
 }
 
 void ui_clock_mode_on_mode_leave(void)
 {
     s_active = false;
+    ui_alarm_page_close_edit_immediately();
     page_anim_stop();
     pages_place_now(s_page_index);
     s_ctx.arc_dragging = false;
     s_ctx.drag_preview_idx = -1;
+}
+
+bool ui_clock_mode_alarm_edit_visible(void)
+{
+    return ui_alarm_page_edit_visible();
+}
+
+void ui_clock_mode_close_for_lock(void)
+{
+    /* 锁屏时立即无动画关闭闹钟编辑页并停止滚轮棘轮定时器；番茄钟/闹钟
+     * 后台计时和震动提醒不受影响。 */
+    ui_alarm_page_close_edit_immediately();
 }

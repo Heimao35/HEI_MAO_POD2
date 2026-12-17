@@ -361,12 +361,13 @@ enum {
     HAPTIC_SEQ_NOTIFY = 7, /* 通知栏展开：一长一短 */
 };
 
-/* 计时结束提醒节拍（由 haptic worker 用单调时钟驱动）：
+/* 计时结束/闹钟“两短一长”提醒节拍（由 haptic worker 用单调时钟驱动）：
  *   0 ms 短、100 ms 短、200 ms 长（实际 174.08 ms），下一轮在 800 ms
- *   开始；一轮周期约 800 ms，十轮最后一段长震动约在 7604 ms 结束。
+ *   开始；一轮周期约 800 ms。番茄钟请求 10 轮（最后一段约 7604 ms 结束），
+ * 闹钟请求 60 轮（最后一段约 47604 ms 结束），轮数由启动命令传入。
  * 逻辑 active 覆盖最后一段长震动的实际时长，通知栏在 active 为 false
  * 之前（即震动真正结束前）不得自动收起。 */
-#define HAPTIC_ALARM_ROUNDS          10U
+#define HAPTIC_TIMER_ALARM_ROUNDS    10U
 #define HAPTIC_ALARM_STEP_MS         100U
 #define HAPTIC_ALARM_ROUND_MS        800U
 #define HAPTIC_ALARM_LONG_MS         174U
@@ -375,6 +376,12 @@ enum {
 /* 队列内部使用的控制消息：高于公开 haptic_event_t 的取值范围。 */
 #define HAPTIC_MSG_ALARM_START       0x80U
 #define HAPTIC_MSG_ALARM_STOP        0x81U
+
+/* 队列元素：普通事件 rounds=0；闹钟启动携带总轮数（1..255）。 */
+typedef struct {
+    uint8_t code;
+    uint8_t rounds;
+} haptic_queue_msg_t;
 
 static i2c_master_dev_handle_t s_dev;
 static QueueHandle_t s_queue;
@@ -387,6 +394,7 @@ static atomic_bool s_alarm_stop_requested;
 /* 以下计时提醒状态只由 haptic worker 读写。 */
 static bool s_alarm_running;
 static uint8_t s_alarm_round;
+static uint8_t s_alarm_rounds_total;
 static uint8_t s_alarm_step;
 static int64_t s_alarm_next_us;
 static int64_t s_alarm_end_us;
@@ -792,7 +800,8 @@ static esp_err_t alarm_service_tick(void)
         s_alarm_running = false;
         s_alarm_end_us = 0;
         atomic_store(&s_alarm_active, false);
-        ESP_LOGI(TAG, "Timer alarm finished: %u rounds", (unsigned)HAPTIC_ALARM_ROUNDS);
+        ESP_LOGI(TAG, "Alarm vibration finished: %u rounds",
+                 (unsigned)s_alarm_rounds_total);
         return ESP_OK;
     }
     if (now < s_alarm_next_us) return ESP_OK;
@@ -806,7 +815,7 @@ static esp_err_t alarm_service_tick(void)
         /* 第一短 → 第二短 → 长：每段起点间隔 100 ms。 */
         s_alarm_step++;
         s_alarm_next_us += (int64_t)HAPTIC_ALARM_STEP_MS * 1000LL;
-    } else if (s_alarm_round + 1U < HAPTIC_ALARM_ROUNDS) {
+    } else if (s_alarm_round + 1U < s_alarm_rounds_total) {
         /* 长段在 200 ms 处触发，下一轮在 800 ms 处开始：
          * 再加 600 ms（800 - 2×100）形成完整一轮节奏。 */
         s_alarm_round++;
@@ -915,7 +924,7 @@ static void haptic_task(void *arg)
             }
         }
 
-        uint8_t event = 0;
+        haptic_queue_msg_t msg = {0};
 #if HAPTIC_DIAG_LOG
         /* 先处理到期的诊断读取，再按最近诊断时刻缩短队列等待，避免
          * 诊断窗口只有几毫秒时被 1000 ms 的队列等待跳过。 */
@@ -930,34 +939,36 @@ static void haptic_task(void *arg)
             if (dt < wait) wait = dt;
         }
 #endif
-        if (xQueueReceive(s_queue, &event, wait) != pdTRUE)
+        if (xQueueReceive(s_queue, &msg, wait) != pdTRUE)
             continue;
 
-        if (event == HAPTIC_MSG_ALARM_START) {
+        if (msg.code == HAPTIC_MSG_ALARM_START) {
             /* API 已经同步置 active=true；这里只启动 worker 节拍状态。
              * 若同时存在尚未处理的停止请求（极快 start→stop），让停止
              * 消息/标志优先，避免多播出一段短脉冲。 */
             if (atomic_load(&s_alarm_stop_requested)) continue;
+            if (msg.rounds == 0) continue;
             s_alarm_running = true;
             s_alarm_round = 0;
+            s_alarm_rounds_total = msg.rounds;
             s_alarm_step = 0;
             s_alarm_next_us = esp_timer_get_time();
             s_alarm_end_us = 0;
-            ESP_LOGI(TAG, "Timer alarm started: two short + one long x %u",
-                     (unsigned)HAPTIC_ALARM_ROUNDS);
+            ESP_LOGI(TAG, "Alarm vibration started: two short + one long x %u",
+                     (unsigned)s_alarm_rounds_total);
             continue;
         }
-        if (event == HAPTIC_MSG_ALARM_STOP) {
+        if (msg.code == HAPTIC_MSG_ALARM_STOP) {
             alarm_stop();
             continue;
         }
-        /* 提醒期间忽略普通点击震动，避免打断计时结束的两短一长节拍；
-         * 只有关机同步反馈优先停止提醒并照常播放 POWER。 */
+        /* 提醒期间忽略普通点击震动，避免打断两短一长节拍；只有关机同步
+         * 反馈优先停止提醒并照常播放 POWER。 */
         if (s_alarm_running) {
-            if (event != (uint8_t)HAPTIC_EVENT_POWER) continue;
+            if (msg.code != (uint8_t)HAPTIC_EVENT_POWER) continue;
             alarm_stop();
         }
-        uint8_t seq = sequence_for_event(event);
+        uint8_t seq = sequence_for_event(msg.code);
         if (seq == 0xFF) continue;
 
         esp_err_t ret = da7280_play_sequence(seq);
@@ -983,7 +994,7 @@ static void haptic_task(void *arg)
 esp_err_t haptic_init(void)
 {
     if (s_task) return ESP_OK;
-    s_queue = xQueueCreate(HAPTIC_QUEUE_LEN, sizeof(uint8_t));
+    s_queue = xQueueCreate(HAPTIC_QUEUE_LEN, sizeof(haptic_queue_msg_t));
     if (!s_queue) return ESP_ERR_NO_MEM;
 
     if (worker_task_create(haptic_task, "haptic", HAPTIC_TASK_STACK, NULL,
@@ -1000,22 +1011,33 @@ esp_err_t haptic_init(void)
 void haptic_play(haptic_event_t event)
 {
     if (!s_queue) return;
-    const uint8_t value = (uint8_t)event;
+    haptic_queue_msg_t msg = {
+        .code = (uint8_t)event,
+        .rounds = 0,
+    };
     /* 超时 0：绝不在 LVGL 回调中等待；队列满时丢弃本次震动。 */
-    (void)xQueueSend(s_queue, &value, 0);
+    (void)xQueueSend(s_queue, &msg, 0);
 }
 
-bool haptic_start_timer_alarm(void)
+bool haptic_start_alarm_rounds(uint8_t rounds)
 {
-    if (!s_queue || !atomic_load(&s_ready)) return false;
+    if (!s_queue || !atomic_load(&s_ready) || rounds == 0U) return false;
     /* 先清旧停止请求，再入队；失败时恢复 active=false，不让上层误以为
      * 提醒已经开始。active 在 API 返回前即为 true，通知栏借此立即进入
      * hold 状态，不依赖 worker 何时被调度。 */
     atomic_store(&s_alarm_stop_requested, false);
-    const uint8_t cmd = HAPTIC_MSG_ALARM_START;
-    if (xQueueSend(s_queue, &cmd, 0) != pdTRUE) return false;
+    haptic_queue_msg_t msg = {
+        .code = HAPTIC_MSG_ALARM_START,
+        .rounds = rounds,
+    };
+    if (xQueueSend(s_queue, &msg, 0) != pdTRUE) return false;
     atomic_store(&s_alarm_active, true);
     return true;
+}
+
+bool haptic_start_timer_alarm(void)
+{
+    return haptic_start_alarm_rounds(HAPTIC_TIMER_ALARM_ROUNDS);
 }
 
 void haptic_stop_timer_alarm(void)
@@ -1025,8 +1047,11 @@ void haptic_stop_timer_alarm(void)
      * 双保险，即使队列已满也会在 worker 下一轮循环被检查。 */
     atomic_store(&s_alarm_active, false);
     atomic_store(&s_alarm_stop_requested, true);
-    const uint8_t cmd = HAPTIC_MSG_ALARM_STOP;
-    (void)xQueueSend(s_queue, &cmd, 0);
+    haptic_queue_msg_t msg = {
+        .code = HAPTIC_MSG_ALARM_STOP,
+        .rounds = 0,
+    };
+    (void)xQueueSend(s_queue, &msg, 0);
 }
 
 bool haptic_timer_alarm_active(void)
@@ -1037,8 +1062,11 @@ bool haptic_timer_alarm_active(void)
 bool haptic_power_feedback(uint32_t timeout_ms)
 {
     if (!s_queue || !atomic_load(&s_ready)) return false;
-    const uint8_t value = (uint8_t)HAPTIC_EVENT_POWER;
-    if (xQueueSend(s_queue, &value, 0) != pdTRUE) return false;
+    haptic_queue_msg_t msg = {
+        .code = (uint8_t)HAPTIC_EVENT_POWER,
+        .rounds = 0,
+    };
+    if (xQueueSend(s_queue, &msg, 0) != pdTRUE) return false;
 
     uint32_t wait_ms = HAPTIC_POWER_SEQ_MS + HAPTIC_POWER_WAIT_MARGIN_MS;
     if (timeout_ms < wait_ms) wait_ms = timeout_ms;

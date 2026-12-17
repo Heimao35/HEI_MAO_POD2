@@ -1,6 +1,7 @@
 #pragma once
 #include <stddef.h>
 #include "esp_err.h"
+#include "alarm.h"
 #include "music_library.h"
 #include "ui/ui_common.h"
 
@@ -49,6 +50,10 @@ typedef struct {
      * 真正写 Flash 仍由电源 worker 的 3 秒合并快照完成。 */
     uint8_t ebook_count;
     player_settings_ebook_t ebook[PLAYER_SETTINGS_EBOOK_MAX];
+    /* 闹钟槽位（5 个）：由 alarm 模块维护 RAM，在电源 worker 的 LVGL 锁
+     * 快照中读取并随同一份 TLV 设置 blob 保存；开机由 alarm_init() 从
+     * RAM 快照恢复。 */
+    alarm_slot_t alarm[ALARM_COUNT];
 } player_settings_t;
 
 /* 开机 UI 创建前调用，NVS 失败不擦除分区。 */
@@ -74,6 +79,9 @@ void player_settings_get_u4_version(char *version, size_t version_size);
  * 正常链路 FW_INFO 仍由 player_settings 快照持久化。 */
 esp_err_t player_settings_save_u4_version(const char *version);
 void player_settings_capture(player_settings_t *out);
+/* 闹钟槽位：开机由 alarm_init() 在 player_settings_init() 后调用，只读
+ * RAM 快照；不访问 Flash。 */
+void player_settings_get_alarms(alarm_slot_t out[ALARM_COUNT]);
 void player_settings_get_song(char *folder, char *audio);
 void player_settings_set_song(const music_item_t *item);
 

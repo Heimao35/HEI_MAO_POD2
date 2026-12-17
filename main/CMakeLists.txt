@@ -1,4 +1,4 @@
-idf_component_register(SRCS "haptic.c" "pomodoro.c" "camera_preview.c" "camera_module.c" "usb_audio.c" "wallpaper.c" "sd_bulk_read.c" "ebook.c" "bt_audio.c" "jpeg_codec.c" "firmware_update.c" "u4_ota_host.c" "main.c"
+idf_component_register(SRCS "haptic.c" "alarm.c" "pomodoro.c" "camera_preview.c" "camera_module.c" "usb_audio.c" "wallpaper.c" "sd_bulk_read.c" "ebook.c" "bt_audio.c" "jpeg_codec.c" "firmware_update.c" "u4_ota_host.c" "main.c"
                               "sd_card.c"
                               "lock_animation.c"
                               "video_mjpeg.c"
@@ -43,6 +43,7 @@ idf_component_register(SRCS "haptic.c" "pomodoro.c" "camera_preview.c" "camera_m
                               "ui/ui_usb_audio.c"
                               "ui/ui_camera.c"
                               "ui/ui_clock_mode.c"
+                              "ui/ui_alarm_page.c"
                               "ui/ui_notify_bar.c"
                               "ui/ui_mode_panel.c"
                               "ui/ui_adj_panel.c"

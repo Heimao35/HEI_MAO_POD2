@@ -17,6 +17,12 @@ bool ui_motion_settings_wake_enabled(void) { return motion_wake; }
 /* “锁屏和壁纸”页由 UI 拥有防误触意图；本测试用可变替身验证快照读写。 */
 static bool anti_touch_double;
 bool ui_lock_wallpaper_settings_anti_touch_enabled(void) { return anti_touch_double; }
+/* 闹钟槽位由 alarm 模块维护；本测试用 RAM 替身验证 TLV 快照。 */
+static alarm_slot_t alarm_double[ALARM_COUNT];
+void alarm_get_all(alarm_slot_t out[ALARM_COUNT])
+{
+    memcpy(out, alarm_double, sizeof(alarm_double));
+}
 /* 配对记录由蓝牙 worker 维护；本测试用可变替身验证快照会读取/保存它。 */
 static bool bt_paired_double;
 static uint8_t bt_bda_double[6];
@@ -216,5 +222,32 @@ int main(void)
     put32(encoded+8,crc32(encoded+12,len-12));
     assert(decode(encoded,len,&after)==ESP_ERR_INVALID_ARG);
     puts("PASS invalid/zero-page ebook progress is rejected by the codec");
+
+    /* 闹钟槽位 TLV（id 13）随同一份设置 blob 保存/恢复；越界字段必须拒绝。 */
+    memset(alarm_double,0,sizeof(alarm_double));
+    alarm_double[0].enabled=true; alarm_double[0].hour=9; alarm_double[0].minute=30;
+    alarm_double[0].wday_mask=0x7F;
+    alarm_double[4].enabled=true; alarm_double[4].hour=23; alarm_double[4].minute=59;
+    alarm_double[4].wday_mask=0x15;
+    player_settings_capture(&after);
+    assert(after.alarm[0].enabled && after.alarm[0].hour==9 &&
+           after.alarm[0].minute==30 && after.alarm[0].wday_mask==0x7F);
+    assert(player_settings_save(&after)==ESP_OK);
+    reboot_ram(); assert(player_settings_init()==ESP_OK);
+    alarm_slot_t restored[ALARM_COUNT];
+    player_settings_get_alarms(restored);
+    assert(restored[0].enabled && restored[0].hour==9 && restored[0].minute==30 &&
+           restored[0].wday_mask==0x7F);
+    assert(restored[4].enabled && restored[4].hour==23 && restored[4].minute==59 &&
+           restored[4].wday_mask==0x15);
+    assert(!restored[1].enabled && restored[1].hour==0 && restored[1].minute==0);
+    len=encode(&after,encoded);
+    size_t f13=SETTINGS_HEADER;
+    while (f13+3<=len && encoded[f13]!=13) f13+=3U+get16(encoded+f13+1);
+    assert(f13+3<len && encoded[f13]==13 && get16(encoded+f13+1)==ALARM_COUNT*4);
+    encoded[f13+3+1]=24; /* hour=24 invalid */
+    put32(encoded+8,crc32(encoded+12,len-12));
+    assert(decode(encoded,len,&after)==ESP_ERR_INVALID_ARG);
+    puts("PASS alarm slots round-trip through settings TLV and reject invalid fields");
     return 0;
 }

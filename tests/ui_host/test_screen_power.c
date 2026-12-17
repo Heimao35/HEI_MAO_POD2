@@ -103,8 +103,9 @@ bool ui_lockscreen_anim_is_idle(void) { return anim_idle; }
 void ui_manager_lock(void)
 { assert(ui_locked); locked = true; ++locks; lv_display_trigger_activity(s_display); }
 bool music_player_adapter_is_playing(void) { return playing; }
-/* Pomodoro keep-awake hook is inactive in screen-power double tests. */
+/* Pomodoro/alarm keep-awake hooks are inactive in screen-power double tests. */
 bool pomodoro_keep_awake(void) { return false; }
+bool alarm_keep_awake(void) { return false; }
 /* USB声卡未在测试中启用：主机枚举状态固定为 false，Light-sleep照常进行。 */
 bool usb_audio_host_ready(void) { return false; }
 bool audio_output_sleep(bool pause) {(void)pause;return true;}

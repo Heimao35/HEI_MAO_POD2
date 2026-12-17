@@ -37,6 +37,7 @@
 #include "wallpaper.h"
 #include "pmic_axp2101.h"
 #include "haptic.h"
+#include "alarm.h"
 #include "pomodoro.h"
 #include "music_player_adapter.h"
 #include "video_player.h"
@@ -367,6 +368,13 @@ void app_main(void)
     /* 设置在 UI 创建前从 Flash 读取；失败保留 NVS 原数据并沿用默认设置。 */
     esp_err_t settings_ret=player_settings_init();
     if (settings_ret!=ESP_OK) ESP_LOGW(TAG,"Settings unavailable: %s",esp_err_to_name(settings_ret));
+
+    /* 闹钟：player_settings_init() 已把 NVS 设置解码到 RAM，这里只从
+     * RAM 恢复 5 个槽位并启动低优先级 PSRAM 栈后台任务；UI 创建后直接
+     * 读取 RAM 槽位，NVS 保存继续走电源 worker 的既有 3 秒合并快照。 */
+    esp_err_t alarm_ret = alarm_init();
+    if (alarm_ret != ESP_OK)
+        ESP_LOGW(TAG, "Alarm init failed: %s", esp_err_to_name(alarm_ret));
 
     /* “锁屏和壁纸 → 防误触”：先写屏幕电源的触摸唤醒允许标志，再创建
      * UI。screen_power_init() 晚于本处，但它的初始 EXT1 掩码会读取这个

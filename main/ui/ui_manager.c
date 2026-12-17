@@ -146,7 +146,8 @@ static void gesture_released_cb(lv_event_t *e)
     if (ui_clock_settings_is_visible() || ui_motion_settings_is_visible() ||
         ui_bluetooth_settings_is_visible() ||
         ui_lock_wallpaper_settings_is_visible() ||
-        ui_wallpaper_picker_is_visible()) return;
+        ui_wallpaper_picker_is_visible() ||
+        ui_clock_mode_alarm_edit_visible()) return;
     lv_indev_t *indev = lv_indev_active();
     if (!indev) return;
 
@@ -427,6 +428,9 @@ void ui_manager_init(void)
     ui_statusbar_create(scr);
     /* 锁屏默认不显示时间 */
     ui_statusbar_show_time(false);
+    /* 立即按已恢复的闹钟等 RAM 状态刷新一次图标，避免解锁后等待 1 秒
+     * 周期才看到状态栏闹钟图标。 */
+    ui_statusbar_update();
 
     /* ---- 5.1 通知栏（lv_layer_top 最顶层浮层） ----
      * 独立于主屏幕创建，始终高于状态栏/模式页/锁屏/设置页；展开时覆盖
@@ -558,6 +562,7 @@ void ui_manager_lock(void)
     /* 电源键锁屏时收起原有浮层，防止设置页/面板继续盖住锁屏。
      * 仅复用原收起动画，不改变这些页面自身的手势、布局及动画曲线。 */
     ui_clock_settings_close_for_lock();
+    ui_clock_mode_close_for_lock();
     ui_motion_settings_close_for_lock();
     /* 蓝牙子页同样收起并停止扫描；蓝牙连接和音频输出不在锁屏时断开。 */
     ui_bluetooth_settings_close_for_lock();

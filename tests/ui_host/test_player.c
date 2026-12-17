@@ -98,6 +98,8 @@ void ui_clock_mode_on_mode_enter(void) {}
 void ui_clock_mode_on_mode_leave(void) {}
 void ui_clock_mode_show_page(ui_clock_page_t page) { (void)page; }
 ui_clock_page_t ui_clock_mode_current_page(void) { return UI_CLOCK_PAGE_POMODORO; }
+bool ui_clock_mode_alarm_edit_visible(void) { return false; }
+void ui_clock_mode_close_for_lock(void) {}
 void ui_notify_bar_create(void) {}
 void ui_lockscreen_create(lv_obj_t *p) { (void)p; }
 void ui_lockscreen_show(void) {}

@@ -23,6 +23,11 @@ static inline bool haptic_power_feedback(uint32_t timeout_ms)
     (void)timeout_ms;
     return false;
 }
+static inline bool haptic_start_alarm_rounds(uint8_t rounds)
+{
+    (void)rounds;
+    return false;
+}
 static inline bool haptic_start_timer_alarm(void)
 {
     return false;

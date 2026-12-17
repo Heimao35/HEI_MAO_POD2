@@ -3,20 +3,24 @@
  * @brief 状态栏实现 —— 透明背景，显示连接状态、时间、电量
  *
  * 布局：高度 UI_STATUSBAR_HEIGHT(38px)，宽度铺满屏幕，背景为低不透明度黑色。
- * 左侧 flex 容器放 WiFi/BT/耳机/SD 图标(20px字体)，中间放时间，
+ * 左侧 flex 容器放 WiFi/BT/耳机/SD/闹钟图标(20px字体)，中间放时间，
  * 右侧放电量百分比 + 电池图标(26px字体) + 充电闪电。
  * 右侧容器使用固定宽度避免百分比文字被裁切。
+ * 闹钟图标与通知栏事件图标同为 LV_SYMBOL_BELL，仅当任意一个闹钟槽位
+ * 处于启用状态时显示（表示已设闹钟待触发），全部关闭后立即隐藏。
  */
 
 #include "ui_statusbar.h"
 #include <stdio.h>
+#include "alarm.h"
 #include "ui_fonts.h"
 
-static lv_obj_t *s_bar       = NULL;
-static lv_obj_t *s_icon_wifi = NULL;
-static lv_obj_t *s_icon_bt   = NULL;
-static lv_obj_t *s_icon_hp   = NULL;
-static lv_obj_t *s_icon_sd   = NULL;
+static lv_obj_t *s_bar        = NULL;
+static lv_obj_t *s_icon_wifi  = NULL;
+static lv_obj_t *s_icon_bt    = NULL;
+static lv_obj_t *s_icon_hp    = NULL;
+static lv_obj_t *s_icon_sd    = NULL;
+static lv_obj_t *s_icon_alarm = NULL;
 static lv_obj_t *s_time_lbl  = NULL;
 static lv_obj_t *s_batt_pct  = NULL;
 static lv_obj_t *s_batt_icon = NULL;
@@ -95,6 +99,15 @@ void ui_statusbar_create(lv_obj_t *parent)
     lv_obj_set_style_text_font(s_icon_sd, SB_ICON_FONT, 0);
     lv_obj_add_flag(s_icon_sd, LV_OBJ_FLAG_HIDDEN);
 
+    /* 闹钟图标：与通知栏闹钟事件使用同一个 LV_SYMBOL_BELL 符号，追加在
+     * 左侧图标组末尾，不改变原有 WiFi/蓝牙/耳机/SD 的顺序与间距。
+     * 只要任意一个闹钟槽位被启用就显示；默认隐藏。 */
+    s_icon_alarm = lv_label_create(left);
+    lv_label_set_text(s_icon_alarm, LV_SYMBOL_BELL);
+    lv_obj_set_style_text_color(s_icon_alarm, UI_COLOR_STATUS_TEXT, 0);
+    lv_obj_set_style_text_font(s_icon_alarm, SB_ICON_FONT, 0);
+    lv_obj_add_flag(s_icon_alarm, LV_OBJ_FLAG_HIDDEN);
+
     /* ========== 中间时间 ========== */
     s_time_lbl = lv_label_create(s_bar);
     lv_label_set_text(s_time_lbl, "--:--");
@@ -152,6 +165,10 @@ void ui_statusbar_update(void)
     else                        lv_obj_add_flag(s_icon_hp, LV_OBJ_FLAG_HIDDEN);
     if (st->sd_card_inserted)   lv_obj_remove_flag(s_icon_sd, LV_OBJ_FLAG_HIDDEN);
     else                        lv_obj_add_flag(s_icon_sd, LV_OBJ_FLAG_HIDDEN);
+    /* 任意闹钟槽位启用即显示状态栏闹钟图标；只读 alarm RAM（临界区短），
+     * 不访问 Flash/I2C。 */
+    if (alarm_any_enabled())    lv_obj_remove_flag(s_icon_alarm, LV_OBJ_FLAG_HIDDEN);
+    else                        lv_obj_add_flag(s_icon_alarm, LV_OBJ_FLAG_HIDDEN);
 
     /* 未校准/失联时不用旧演示时间冒充 RTC，保持原时间位置与字号。 */
     if(st->time_valid) snprintf(buf, sizeof(buf), "%02d:%02d", st->hour, st->minute);

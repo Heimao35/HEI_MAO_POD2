@@ -38,18 +38,26 @@ esp_err_t haptic_init(void);
 void haptic_play(haptic_event_t event);
 
 /**
- * @brief 开始“计时结束”震动提醒：两短一长为一轮，共播放十轮。
+ * @brief 开始“两短一长”震动提醒：每轮两短一长，重复 rounds 轮。
  *
+ * 番茄钟使用 10 轮；闹钟使用 60 轮，共用同一套节拍与 DA7280 波形。
  * 非阻塞：只向 haptic worker 队列投递控制命令；真正的 RTWM 序列触发与
  * 轮次节拍全部由 worker 用 esp_timer_get_time() 驱动，绝不在 LVGL
- * 回调/ISR 中等待。返回 false 表示 DA7280 尚未就绪或队列已满，此时
- * 不会进入提醒状态。提醒进行期间普通点击类事件会被 worker 丢弃，
- * 直到自然播完或调用 haptic_stop_timer_alarm()。
+ * 回调/ISR 中等待。返回 false 表示 rounds 为 0、DA7280 尚未就绪或队列
+ * 已满，此时不会进入提醒状态。提醒进行期间普通点击类事件会被 worker
+ * 丢弃，直到自然播完或调用 haptic_stop_timer_alarm()。
+ */
+bool haptic_start_alarm_rounds(uint8_t rounds);
+
+/**
+ * @brief 开始“计时结束”震动提醒：两短一长为一轮，共播放十轮。
+ *
+ * 等价于 haptic_start_alarm_rounds(10)，保留给番茄钟使用。
  */
 bool haptic_start_timer_alarm(void);
 
 /**
- * @brief 立即停止正在播放的计时结束提醒（非阻塞）。
+ * @brief 立即停止正在播放的计时结束/闹钟震动提醒（非阻塞）。
  *
  * 立即清除逻辑 active 状态并向 worker 投递停止命令；worker 在 I2C
  * 允许的最短时间内停止 DA7280 RTWM 序列并丢弃队列中残留的点击事件。
@@ -58,11 +66,12 @@ bool haptic_start_timer_alarm(void);
 void haptic_stop_timer_alarm(void);
 
 /**
- * @brief 查询计时结束提醒是否仍在播放/等待播放。
+ * @brief 查询计时结束/闹钟提醒是否仍在播放/等待播放。
  *
- * 从成功调用 haptic_start_timer_alarm() 起为 true；自然完成十轮（含
- * 最后一段长震动的实际时长）或调用 haptic_stop_timer_alarm() 后为
- * false。用于通知栏在震动结束前禁止自动收起。
+ * 从成功调用 haptic_start_alarm_rounds()/haptic_start_timer_alarm()
+ * 起为 true；自然完成全部轮次（含最后一段长震动的实际时长）或调用
+ * haptic_stop_timer_alarm() 后为 false。用于通知栏在震动结束前禁止
+ * 自动收起。
  */
 bool haptic_timer_alarm_active(void);
 

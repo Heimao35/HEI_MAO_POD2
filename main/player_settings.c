@@ -63,6 +63,27 @@ static size_t encode(const player_settings_t *v, uint8_t *b)
      * 未知 ID 跳过；旧数据缺少该字段时默认关闭（熄屏触摸仍可唤醒），
      * 与升级前的行为一致，不需要升级版本号。 */
     n=add_field(b,n,11,&anti_touch,1);
+    /* 13 为可选闹钟表：[en][hour][minute][wday_mask] × ALARM_COUNT。
+     * 全部默认（未启用且时间为 0、掩码 0）时不写字段，旧数据/旧固件
+     * 按未知 ID 跳过，版本号不变；任何槽有数据时写入，开机解码恢复。 */
+    bool alarm_any = false;
+    for (int i = 0; i < ALARM_COUNT; ++i) {
+        if (v->alarm[i].enabled || v->alarm[i].hour || v->alarm[i].minute ||
+            v->alarm[i].wday_mask) {
+            alarm_any = true;
+            break;
+        }
+    }
+    if (alarm_any) {
+        uint8_t alarm_raw[ALARM_COUNT * 4];
+        for (int i = 0; i < ALARM_COUNT; ++i) {
+            alarm_raw[i * 4 + 0] = v->alarm[i].enabled ? 1 : 0;
+            alarm_raw[i * 4 + 1] = v->alarm[i].hour;
+            alarm_raw[i * 4 + 2] = v->alarm[i].minute;
+            alarm_raw[i * 4 + 3] = v->alarm[i].wday_mask;
+        }
+        n=add_field(b,n,13,alarm_raw,(uint16_t)sizeof(alarm_raw));
+    }
     /* 9 为可选配对记录：[valid][bda 6][name<=32]。未配对时不写该字段，
      * 旧固件按未知 ID 跳过，因此同样不需要升级版本。 */
     if (v->bt_paired) {
@@ -109,7 +130,7 @@ static esp_err_t decode(const uint8_t *b, size_t n, player_settings_t *v)
         if (n-off<3) return ESP_ERR_INVALID_SIZE;
         uint8_t id=b[off++]; uint16_t len=get16(b+off); off+=2;
         if (len>n-off) return ESP_ERR_INVALID_SIZE;
-        if (id>=1 && id<=12) {
+        if (id>=1 && id<=13) {
             if (seen & (1U<<id)) return ESP_ERR_INVALID_RESPONSE;
             seen |= 1U<<id;
         }
@@ -142,6 +163,19 @@ static esp_err_t decode(const uint8_t *b, size_t n, player_settings_t *v)
                 return ESP_ERR_INVALID_SIZE;
             memcpy(tmp.u4_version,b+off,len);
             tmp.u4_version[len]=0;
+        } else if (id==13) {
+            /* 闹钟表：固定 ALARM_COUNT×4 字节；enabled 只接受 0/1，
+             * hour<24、minute<60、mask<=0x7F，越界数据拒绝。 */
+            if (len != ALARM_COUNT * 4) return ESP_ERR_INVALID_SIZE;
+            for (int i = 0; i < ALARM_COUNT; ++i) {
+                const uint8_t *p = b + off + i * 4;
+                if (p[0] > 1 || p[1] >= 24 || p[2] >= 60 || p[3] > 0x7F)
+                    return ESP_ERR_INVALID_ARG;
+                tmp.alarm[i].enabled = p[0] != 0;
+                tmp.alarm[i].hour = p[1];
+                tmp.alarm[i].minute = p[2];
+                tmp.alarm[i].wday_mask = p[3];
+            }
         } else if (id==9) {
             /* 配对记录：valid + 6 字节 BDA + 至多 32 字节名称。名称必须
              * 以 TLV 长度结束，不接受内嵌 NUL；全 0 BDA 视为损坏。 */
@@ -304,7 +338,15 @@ void player_settings_capture(player_settings_t *out)
     /* U4 运行版本由链路 worker 在 FW_INFO 事件中更新；这里只取 RAM 快照。 */
     if (!bt_audio_get_u4_version(s_ram.u4_version, sizeof(s_ram.u4_version)))
         s_ram.u4_version[0]=0;
+    /* 闹钟槽位由 alarm 模块维护；在电源 worker 的 LVGL 锁内复制快照，
+     * 变化后随同一份设置 blob 3 秒合并保存，不由 UI 写 Flash。 */
+    alarm_get_all(s_ram.alarm);
     *out=s_ram;
+}
+void player_settings_get_alarms(alarm_slot_t out[ALARM_COUNT])
+{
+    if (!out) return;
+    memcpy(out, s_ram.alarm, sizeof(s_ram.alarm));
 }
 void player_settings_get_song(char *folder, char *audio)
 { memcpy(folder,s_ram.song_folder,MUSIC_NAME_MAX); memcpy(audio,s_ram.song_audio,MUSIC_NAME_MAX); }
@@ -377,6 +419,13 @@ bool player_settings_equal(const player_settings_t *a, const player_settings_t *
           !strcmp(a->song_audio,b->song_audio) &&
           a->ebook_count==b->ebook_count))
         return false;
+    for (int i=0;i<ALARM_COUNT;++i) {
+        if (a->alarm[i].enabled!=b->alarm[i].enabled ||
+            a->alarm[i].hour!=b->alarm[i].hour ||
+            a->alarm[i].minute!=b->alarm[i].minute ||
+            a->alarm[i].wday_mask!=b->alarm[i].wday_mask)
+            return false;
+    }
     unsigned count=a->ebook_count;
     if (count > PLAYER_SETTINGS_EBOOK_MAX) count=PLAYER_SETTINGS_EBOOK_MAX;
     for (unsigned i=0;i<count;++i) {
@@ -401,6 +450,11 @@ esp_err_t player_settings_save(const player_settings_t *v)
         const player_settings_ebook_t *e=&v->ebook[i];
         if (!e->key || !e->pages ||
             e->pages>PLAYER_SETTINGS_EBOOK_MAX_PAGES || e->page>=e->pages)
+            return ESP_ERR_INVALID_ARG;
+    }
+    for (int i=0;i<ALARM_COUNT;++i) {
+        if (v->alarm[i].hour>=24 || v->alarm[i].minute>=60 ||
+            v->alarm[i].wday_mask>0x7F)
             return ESP_ERR_INVALID_ARG;
     }
     if (s_have_saved && player_settings_equal(v,&s_saved))
