@@ -2,8 +2,15 @@
  * board GPIO, power snapshot and task creation are replaced. */
 #include <assert.h>
 #include <stdio.h>
+#define UI_HOST_HAPTIC_RECORD 1
 #include "../../main/ui/ui_adj_panel.c"
 #include "../../main/volume_keys.c"
+
+static unsigned ratchet_events;
+void ui_host_haptic_record(haptic_event_t event)
+{
+    if (event == HAPTIC_EVENT_RATCHET) ++ratchet_events;
+}
 
 static ui_device_state_t state = {.brightness=80, .volume=50};
 static bool locked_page, dark, ui_locked, allow_lock=true;
@@ -226,7 +233,103 @@ int main(void)
     lvgl_port_unlock();
     assert(!state.auto_brightness && state.brightness==70 && state.manual_brightness==70 && br_calls==1);
     assert(auto_calls==3 && !backend_automatic);
-    puts("PASS automatic slider sync retains mode/preference; explicit off and manual drag save preference");
+
+    /* 声光滑条手动棘轮：每跨 5 个数值触发一次，30 ms 限速；程序化同步、
+     * 实体键、静音按钮、光感同步和同档微调均不触发。 */
+    ratchet_events=0;
+    state.brightness=50; state.volume=50; state.auto_brightness=false; state.muted=false;
+    lvgl_port_lock(0); ui_adj_panel_update(); lvgl_port_unlock();
+    assert(ratchet_events==0);
+    advance(40);
+    lvgl_port_lock(0);
+    lv_slider_set_value(s_bright_slider,54,LV_ANIM_OFF);
+    lv_obj_send_event(s_bright_slider,LV_EVENT_VALUE_CHANGED,NULL);
+    lvgl_port_unlock();
+    assert(ratchet_events==0);
+    lvgl_port_lock(0);
+    lv_slider_set_value(s_bright_slider,55,LV_ANIM_OFF);
+    lv_obj_send_event(s_bright_slider,LV_EVENT_VALUE_CHANGED,NULL);
+    lvgl_port_unlock();
+    assert(ratchet_events==1);
+    /* 同一次 tick 内连续跨档：档位更新但 30 ms 内不重复投递。 */
+    lvgl_port_lock(0);
+    lv_slider_set_value(s_bright_slider,60,LV_ANIM_OFF);
+    lv_obj_send_event(s_bright_slider,LV_EVENT_VALUE_CHANGED,NULL);
+    lvgl_port_unlock();
+    assert(ratchet_events==1);
+    advance(30);
+    lvgl_port_lock(0);
+    lv_slider_set_value(s_bright_slider,65,LV_ANIM_OFF);
+    lv_obj_send_event(s_bright_slider,LV_EVENT_VALUE_CHANGED,NULL);
+    lvgl_port_unlock();
+    assert(ratchet_events==2);
+    puts("PASS brightness slider ratchet gates/throttle and programmatic sync");
+
+    ratchet_events=0;
+    state.volume=50; state.muted=false;
+    lvgl_port_lock(0); ui_adj_panel_update(); lvgl_port_unlock();
+    advance(40);
+    lvgl_port_lock(0);
+    lv_slider_set_value(s_vol_slider,55,LV_ANIM_OFF);
+    lv_obj_send_event(s_vol_slider,LV_EVENT_VALUE_CHANGED,NULL);
+    lvgl_port_unlock();
+    assert(ratchet_events==1 && state.volume==55);
+    /* 实体键程序化改值不触发棘轮，并把基准同步到 60。 */
+    ui_adj_panel_adjust_volume(5);
+    assert(state.volume==60 && ratchet_events==1);
+    advance(40);
+    lvgl_port_lock(0);
+    lv_slider_set_value(s_vol_slider,61,LV_ANIM_OFF);
+    lv_obj_send_event(s_vol_slider,LV_EVENT_VALUE_CHANGED,NULL);
+    lvgl_port_unlock();
+    assert(ratchet_events==1);
+    lvgl_port_lock(0);
+    lv_slider_set_value(s_vol_slider,65,LV_ANIM_OFF);
+    lv_obj_send_event(s_vol_slider,LV_EVENT_VALUE_CHANGED,NULL);
+    lvgl_port_unlock();
+    assert(ratchet_events==2);
+    /* 静音/取消静音的程序化滑条动画不触发棘轮。 */
+    ratchet_events=0;
+    state.volume=50; state.muted=false;
+    lvgl_port_lock(0); ui_adj_panel_update(); lvgl_port_unlock();
+    advance(40);
+    lvgl_port_lock(0); mute_btn_cb(NULL); lvgl_port_unlock();
+    assert(s_muted && lv_slider_get_value(s_vol_slider)==0 && ratchet_events==0);
+    advance(400);
+    assert(ratchet_events==0);
+    lvgl_port_lock(0); mute_btn_cb(NULL); lvgl_port_unlock();
+    assert(!s_muted && lv_slider_get_value(s_vol_slider)==50 && ratchet_events==0);
+    advance(400);
+    assert(ratchet_events==0);
+    advance(40);
+    lvgl_port_lock(0);
+    lv_slider_set_value(s_vol_slider,51,LV_ANIM_OFF);
+    lv_obj_send_event(s_vol_slider,LV_EVENT_VALUE_CHANGED,NULL);
+    lvgl_port_unlock();
+    assert(ratchet_events==0);
+    lvgl_port_lock(0);
+    lv_slider_set_value(s_vol_slider,55,LV_ANIM_OFF);
+    lv_obj_send_event(s_vol_slider,LV_EVENT_VALUE_CHANGED,NULL);
+    lvgl_port_unlock();
+    assert(ratchet_events==1);
+    /* 光感同步亮度滑条不触发，并把基准同步到 80。 */
+    ratchet_events=0;
+    lvgl_port_lock(0);
+    state.brightness=80; ui_adj_panel_update_brightness();
+    lvgl_port_unlock();
+    assert(ratchet_events==0);
+    advance(40);
+    lvgl_port_lock(0);
+    lv_slider_set_value(s_bright_slider,81,LV_ANIM_OFF);
+    lv_obj_send_event(s_bright_slider,LV_EVENT_VALUE_CHANGED,NULL);
+    lvgl_port_unlock();
+    assert(ratchet_events==0);
+    lvgl_port_lock(0);
+    lv_slider_set_value(s_bright_slider,85,LV_ANIM_OFF);
+    lv_obj_send_event(s_bright_slider,LV_EVENT_VALUE_CHANGED,NULL);
+    lvgl_port_unlock();
+    assert(ratchet_events==1);
+    puts("PASS volume slider ratchet, key/mute/ambient sync without haptics");
     puts("ALL VOLUME TESTS PASSED");
     return 0;
 }

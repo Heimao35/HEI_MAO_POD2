@@ -14,6 +14,7 @@
 
 #include "ui_adj_panel.h"
 #include "ui_lockscreen.h"
+#include "haptic.h"
 #include <stdio.h>
 #include "ui_fonts.h"
 
@@ -39,6 +40,46 @@ static uint32_t s_volume_activity;
 #define VOLUME_PANEL_WIDTH (UI_ADJ_PANEL_WIDTH / 2)
 static bool s_visible = false;
 static bool s_muted   = false;            /**< 是否静音 */
+
+/* 手动拖动亮度/音量滑条的棘轮触觉。
+ * 0..100 滑条按每 5 个数值（与实体音量键步进一致）算一档，只有跨档才
+ * 投递 haptic_play(RATCHET)；30 ms 最短间隔与时钟滚轮/电子书一致，快速
+ * 拖动时保持逐档“咔哒”节奏，避免把 haptic 队列塞成连续震动。
+ * 程序化 lv_slider_set_value() 不会发送 VALUE_CHANGED，因此开机恢复、
+ * 环境光同步、静音按钮和实体音量键都不会误触发；这些路径修改滑条后
+ * 仍显式重置基准档位，确保下一次手动拖动比较的是当前真实位置。 */
+#define ADJ_SLIDER_TICK_STEP       5
+#define ADJ_SLIDER_TICK_MIN_MS     30U
+static int32_t s_bright_tick_gate;
+static uint32_t s_bright_tick_ms;
+static int32_t s_vol_tick_gate;
+static uint32_t s_vol_tick_ms;
+
+static int32_t adj_slider_gate(int32_t value)
+{
+    return value / ADJ_SLIDER_TICK_STEP;
+}
+
+/* 程序化改值后同步基准档位并立即允许下一次跨档触发。 */
+static void adj_slider_tick_reset(lv_obj_t *slider, int32_t *gate, uint32_t *last_ms)
+{
+    *gate = adj_slider_gate(slider ? lv_slider_get_value(slider) : 0);
+    *last_ms = lv_tick_get() - ADJ_SLIDER_TICK_MIN_MS;
+}
+
+/* VALUE_CHANGED 只来自用户拖动/点击滑条（或测试显式发送）。档位内微调
+ * 不震动，跨档时按最短间隔非阻塞投递棘轮事件。 */
+static void adj_slider_tick_value(int32_t value, int32_t *gate, uint32_t *last_ms)
+{
+    int32_t new_gate = adj_slider_gate(value);
+    if (new_gate == *gate) return;
+    uint32_t now = lv_tick_get();
+    if ((uint32_t)(now - *last_ms) >= ADJ_SLIDER_TICK_MIN_MS) {
+        haptic_play(HAPTIC_EVENT_RATCHET);
+        *last_ms = now;
+    }
+    *gate = new_gate;
+}
 
 static ui_brightness_cb_t s_br_cb  = NULL;
 static ui_volume_cb_t     s_vol_cb = NULL;
@@ -93,6 +134,7 @@ static void bright_slider_cb(lv_event_t *e)
     /* 手动拖动仍退出自动模式；单独记住手动偏好，光感调整不会覆盖它。
      * 不改变原滑条布局/事件传播/手势，硬件亮度继续由显示电源任务串行写入。 */
     st->manual_brightness = (uint8_t)val;
+    adj_slider_tick_value(val, &s_bright_tick_gate, &s_bright_tick_ms);
     if (s_br_cb) s_br_cb((uint8_t)val);
 }
 
@@ -116,7 +158,9 @@ static void vol_slider_cb(lv_event_t *e)
 {
     (void)e;
     volume_activity();
-    apply_volume_value((uint8_t)lv_slider_get_value(s_vol_slider));
+    int32_t val = lv_slider_get_value(s_vol_slider);
+    adj_slider_tick_value(val, &s_vol_tick_gate, &s_vol_tick_ms);
+    apply_volume_value((uint8_t)val);
 }
 
 /** @brief 自动亮度按钮点击 —— 切换自动/手动，按钮图标为字母 A */
@@ -150,6 +194,7 @@ static void mute_btn_cb(lv_event_t *e)
         lv_label_set_text(s_mute_icon, LV_SYMBOL_MUTE);
         /* 静音时将音量设为 0 */
         lv_slider_set_value(s_vol_slider, 0, LV_ANIM_ON);
+        adj_slider_tick_reset(s_vol_slider, &s_vol_tick_gate, &s_vol_tick_ms);
         ui_get_device_state()->volume = 0;
         if (s_vol_cb) s_vol_cb(0);
     } else {
@@ -157,6 +202,7 @@ static void mute_btn_cb(lv_event_t *e)
         lv_label_set_text(s_mute_icon, LV_SYMBOL_VOLUME_MID);
         /* 取消静音恢复到 50 */
         lv_slider_set_value(s_vol_slider, 50, LV_ANIM_ON);
+        adj_slider_tick_reset(s_vol_slider, &s_vol_tick_gate, &s_vol_tick_ms);
         ui_get_device_state()->volume = 50;
         if (s_vol_cb) s_vol_cb(50);
     }
@@ -316,6 +362,8 @@ void ui_adj_panel_create(lv_obj_t *parent)
 
     s_vol_slider = create_vertical_slider(vol_col, vol_slider_cb);
     lv_obj_add_event_cb(s_vol_slider, volume_touch_cb, LV_EVENT_ALL, NULL);
+    adj_slider_tick_reset(s_bright_slider, &s_bright_tick_gate, &s_bright_tick_ms);
+    adj_slider_tick_reset(s_vol_slider, &s_vol_tick_gate, &s_vol_tick_ms);
 
     /* 静音按钮 —— 与自动亮度按钮样式相同 */
     s_mute_btn = create_round_btn(vol_col, LV_SYMBOL_VOLUME_MID, mute_btn_cb, &s_mute_icon);
@@ -407,6 +455,8 @@ static void adjust_volume(int delta, bool show_feedback)
         volume_activity();
     }
     lv_slider_set_value(s_vol_slider, value, LV_ANIM_OFF);
+    /* 实体键程序化改值同步基准档位，不额外触发滑条棘轮。 */
+    adj_slider_tick_reset(s_vol_slider, &s_vol_tick_gate, &s_vol_tick_ms);
     apply_volume_value((uint8_t)value);
     if (show_feedback) lv_display_trigger_activity(lv_display_get_default());
 }
@@ -444,6 +494,11 @@ void ui_adj_panel_update(void)
     }
     if (s_bright_slider) lv_slider_set_value(s_bright_slider, st->brightness, LV_ANIM_OFF);
     if (s_vol_slider)    lv_slider_set_value(s_vol_slider, st->volume, LV_ANIM_OFF);
+    /* 状态同步属于程序化刷新，重置棘轮基准档位避免首次手动调节误触发。 */
+    if (s_bright_slider)
+        adj_slider_tick_reset(s_bright_slider, &s_bright_tick_gate, &s_bright_tick_ms);
+    if (s_vol_slider)
+        adj_slider_tick_reset(s_vol_slider, &s_vol_tick_gate, &s_vol_tick_ms);
 }
 
 /* 光感发布只同步亮度滑条，必须持有LVGL锁。set_value不发送VALUE_CHANGED，
@@ -451,8 +506,11 @@ void ui_adj_panel_update(void)
  * 关闭自动模式时保留当前亮度；下次拖动再记录新的手动偏好。 */
 void ui_adj_panel_update_brightness(void)
 {
-    if (s_bright_slider)
+    if (s_bright_slider) {
         lv_slider_set_value(s_bright_slider, ui_get_device_state()->brightness, LV_ANIM_OFF);
+        /* 光感自动调节不是手动操作，同步基准档位且不播放棘轮震动。 */
+        adj_slider_tick_reset(s_bright_slider, &s_bright_tick_gate, &s_bright_tick_ms);
+    }
 }
 
 void ui_adj_panel_set_auto_brightness_callback(ui_auto_brightness_cb_t callback)
