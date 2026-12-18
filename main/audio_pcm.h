@@ -26,6 +26,10 @@ typedef struct {
     atomic_uint underrun_frames; /* 仅feed=true时统计欠载，不计启动静音/暂停 */
     atomic_uint min_queued_bytes; /* DMA 消费后的最低 ring 水位，每 5s 重置 */
     atomic_bool feed;
+    /* MAX98357A 扬声器模块没有硬件音量控制，由 audio_output 在扬声器路由下
+     * 设置 Q15 数字增益；DMA 取空时在 ISR 内按当前增益缩放32bit样本。
+     * 默认 32768（1.0 倍）时跳过缩放，CS43131 路径保持原始逐字节复制。 */
+    atomic_uint gain_q15;
     struct {void *address;uint32_t frames;} dma[AUDIO_DMA_COUNT];
 } audio_pcm_t;
 /* ring 必须是至少 AUDIO_RING_BYTES 字节、4 字节对齐的内部 SRAM。 */
@@ -33,5 +37,7 @@ void audio_pcm_reset(audio_pcm_t *s,uint8_t *ring);
 size_t audio_pcm_push(audio_pcm_t *s,const uint8_t *pcm,size_t frames,unsigned bits,unsigned channels);
 /* ISR中只复制有限字节/清零及无锁32bit计数，不解码、不触碰文件或I2C。 */
 void audio_pcm_dma(audio_pcm_t *s,void *dma,size_t bytes);
+/* 设置 DMA 输出增益（0..32768，32768=不缩放）；仅 audio_output worker 调用。 */
+void audio_pcm_set_gain(audio_pcm_t *s,uint16_t gain_q15);
 bool audio_pcm_drained(audio_pcm_t *s);
 size_t audio_pcm_queued(const audio_pcm_t *s);

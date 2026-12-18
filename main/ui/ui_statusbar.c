@@ -3,11 +3,14 @@
  * @brief 状态栏实现 —— 透明背景，显示连接状态、时间、电量
  *
  * 布局：高度 UI_STATUSBAR_HEIGHT(38px)，宽度铺满屏幕，背景为低不透明度黑色。
- * 左侧 flex 容器放 WiFi/BT/耳机/SD/闹钟图标(20px字体)，中间放时间，
- * 右侧放电量百分比 + 电池图标(26px字体) + 充电闪电。
+ * 左侧 flex 容器放 WiFi/BT/耳机/SD/闹钟/扬声器模块图标(20px字体)，
+ * 中间放时间，右侧放电量百分比 + 电池图标(26px字体) + 充电闪电。
  * 右侧容器使用固定宽度避免百分比文字被裁切。
  * 闹钟图标与通知栏事件图标同为 LV_SYMBOL_BELL，仅当任意一个闹钟槽位
  * 处于启用状态时显示（表示已设闹钟待触发），全部关闭后立即隐藏。
+ * 扬声器模块图标追加在左侧图标组末尾，使用 LV_SYMBOL_VOLUME_MAX
+ * （喇叭+声波），仅当 module_manager 在开机识别到 MAX98357A 扬声器
+ * 扩展模块后显示；它与耳机图标可同时存在（模块固定插入、耳机可另插）。
  */
 
 #include "ui_statusbar.h"
@@ -21,6 +24,7 @@ static lv_obj_t *s_icon_bt    = NULL;
 static lv_obj_t *s_icon_hp    = NULL;
 static lv_obj_t *s_icon_sd    = NULL;
 static lv_obj_t *s_icon_alarm = NULL;
+static lv_obj_t *s_icon_speaker = NULL;
 static lv_obj_t *s_time_lbl  = NULL;
 static lv_obj_t *s_batt_pct  = NULL;
 static lv_obj_t *s_batt_icon = NULL;
@@ -108,6 +112,15 @@ void ui_statusbar_create(lv_obj_t *parent)
     lv_obj_set_style_text_font(s_icon_alarm, SB_ICON_FONT, 0);
     lv_obj_add_flag(s_icon_alarm, LV_OBJ_FLAG_HIDDEN);
 
+    /* 扬声器扩展模块图标：追加在左侧图标组末尾，保持原有图标的顺序、
+     * 间距与字号不变。使用内置 LV_SYMBOL_VOLUME_MAX（喇叭+声波），
+     * 默认隐藏；开机识别到 MAX98357A 扬声器模块后由状态刷新显示。 */
+    s_icon_speaker = lv_label_create(left);
+    lv_label_set_text(s_icon_speaker, LV_SYMBOL_VOLUME_MAX);
+    lv_obj_set_style_text_color(s_icon_speaker, UI_COLOR_STATUS_TEXT, 0);
+    lv_obj_set_style_text_font(s_icon_speaker, SB_ICON_FONT, 0);
+    lv_obj_add_flag(s_icon_speaker, LV_OBJ_FLAG_HIDDEN);
+
     /* ========== 中间时间 ========== */
     s_time_lbl = lv_label_create(s_bar);
     lv_label_set_text(s_time_lbl, "--:--");
@@ -169,6 +182,10 @@ void ui_statusbar_update(void)
      * 不访问 Flash/I2C。 */
     if (alarm_any_enabled())    lv_obj_remove_flag(s_icon_alarm, LV_OBJ_FLAG_HIDDEN);
     else                        lv_obj_add_flag(s_icon_alarm, LV_OBJ_FLAG_HIDDEN);
+    /* 扬声器模块是否插入只在开机识别一次；这里仅读 RAM 状态。 */
+    if (st->speaker_module_present)
+                                lv_obj_remove_flag(s_icon_speaker, LV_OBJ_FLAG_HIDDEN);
+    else                        lv_obj_add_flag(s_icon_speaker, LV_OBJ_FLAG_HIDDEN);
 
     /* 未校准/失联时不用旧演示时间冒充 RTC，保持原时间位置与字号。 */
     if(st->time_valid) snprintf(buf, sizeof(buf), "%02d:%02d", st->hour, st->minute);

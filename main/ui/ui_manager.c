@@ -554,6 +554,20 @@ void ui_manager_set_camera_available(bool available)
     ESP_LOGI(TAG, "Camera entry %s", available ? "available" : "hidden");
 }
 
+void ui_manager_set_speaker_available(bool available)
+{
+    if (!lvgl_port_lock(50)) {
+        ESP_LOGW(TAG, "Speaker module state not published: LVGL busy");
+        return;
+    }
+    /* 仅更新状态栏图标的数据源；扬声器是否实际参与播放由 audio_output
+     * 根据模块类型、耳机和蓝牙状态在音频任务内决定。 */
+    ui_get_device_state()->speaker_module_present = available;
+    ui_statusbar_update();
+    lvgl_port_unlock();
+    ESP_LOGI(TAG, "Speaker module icon %s", available ? "shown" : "hidden");
+}
+
 /**
  * @brief 进入锁屏
  */

@@ -13,6 +13,7 @@ static ui_device_state_t s_device_state = {
     .bt_connected      = false,
     .headphone_inserted = false,
     .sd_card_inserted  = false,
+    .speaker_module_present = false,
     .charging          = false,
     .power_valid       = false,
     .battery_present   = false,

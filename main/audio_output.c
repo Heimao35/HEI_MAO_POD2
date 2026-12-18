@@ -3,6 +3,7 @@
 #include "audio_pcm.h"
 #include "audio_player.h"
 #include "cs43131.h"
+#include "speaker_module.h"
 #include "music_library.h"
 #include "sd_card.h"
 #include "pmic_axp2101.h"
@@ -101,6 +102,16 @@ static bool session_open_now(void)
 static i2s_chan_handle_t s_tx;
 static TickType_t s_poll_at,s_retry_at;
 static bool s_have_retry,s_hp_dirty,s_hp;
+/* 本地输出路由（仅 audio worker 读写）：
+ * - s_route_speaker 表示 s_tx 当前 GPIO 配置为 MAX98357A（IO27/28/29，
+ *   无 MCLK）还是 CS43131（GPIO46/51/50/49）；两者互斥，复用同一个
+ *   I2S TX channel/DMA，不增加内部 DMA 占用。
+ * - s_applied_key 缓存已写入硬件的音量状态（bit8=蓝牙连接），避免每轮
+ *   重复写 CS43131 I2C/切换 SD_MODE；路由或 TX 启停时置 UINT32_MAX
+ *   强制重新应用。
+ * - s_speaker_enabled 缓存 SD_MODE 电平，避免重复 GPIO 写/日志。 */
+static bool s_route_speaker,s_speaker_enabled;
+static unsigned s_applied_key=UINT32_MAX;
 /* 视频 PCM 模式：共用同一 I2S/DAC/ring，但生产者是视频 worker。
  * s_video_cmd 与音乐命令共用 s_cmd_mux；serial 只用于 open/close，
  * play/flush/eof 用独立原子量，避免频繁重配 I2S。 */
@@ -110,7 +121,6 @@ static video_command_t s_video_cmd;
 static uint32_t s_video_serial;              /* worker 已处理的 serial */
 static bool s_video_worker_active;           /* worker-only：stop_tx 不更新音乐进度 */
 static TickType_t s_video_diag_at;           /* worker-only 5s 视频PCM诊断 */
-static unsigned s_video_volume=UINT32_MAX;   /* worker-only 音量缓存 */
 static atomic_uint s_video_ack;              /* worker 已回应到 serial */
 static atomic_bool s_video_failed;           /* 本会话配置失败 */
 static atomic_bool s_video_eof_req;
@@ -137,6 +147,55 @@ static uint32_t s_lock_timeouts;
 static unsigned dac_volume(void)
 {
     return bt_audio_is_connected()?0:atomic_load(&s_volume);
+}
+/* 本地输出优先级：蓝牙已连接时本地静音（由 local_volume_apply 处理）；
+ * 否则插耳机走 CS43131；否则若插入扬声器模块走 MAX98357A；没有扬声器
+ * 模块时保持原行为（CS43131，即使未插耳机）。 */
+static bool speaker_route_selected(void)
+{
+    return speaker_module_is_present() && !s_hp;
+}
+/* 与蓝牙 PCM 路径一致的 Q15 线性增益：0..100 -> 0..32768。 */
+static uint16_t volume_to_q15(unsigned volume)
+{
+    if(volume>100U)volume=100U;
+    return (uint16_t)((volume*32768U+50U)/100U);
+}
+/* 控制 MAX98357A SD_MODE；只有状态变化时才写 GPIO。失败时不更新缓存，
+ * 下一次音量刷新/worker 循环会重试。 */
+static esp_err_t speaker_amp_set(bool enable)
+{
+    if(!speaker_module_is_present())return ESP_OK;
+    if(s_speaker_enabled==enable)return ESP_OK;
+    esp_err_t ret=speaker_module_set_enabled(enable);
+    if(ret==ESP_OK)s_speaker_enabled=enable;
+    else ESP_LOGW(TAG,"Speaker SD_MODE -> %d failed: %s",enable?1:0,esp_err_to_name(ret));
+    return ret;
+}
+/* 把当前用户音量/静音和蓝牙状态应用到当前本地输出后端。
+ * - CS43131：保持现有硬件数字衰减行为；蓝牙连接时传 0 静音。
+ * - MAX98357A：芯片无音量寄存器，用 audio_pcm Q15 数字增益控制响度；
+ *   蓝牙连接时 gain=0 且拉低 SD_MODE 彻底关闭功放（蓝牙优先级最高），
+ *   断开后自动恢复用户音量与 SD_MODE。
+ * 返回非 ESP_OK 时调用方按现有播放失败/视频重试策略处理。 */
+static esp_err_t local_volume_apply(void)
+{
+    const unsigned vol=atomic_load(&s_volume);
+    const bool bt=bt_audio_is_connected();
+    const unsigned key=vol|(bt?0x100U:0U);
+    if(key==s_applied_key)return ESP_OK;
+    esp_err_t ret;
+    if(s_route_speaker) {
+        ret=speaker_amp_set(!bt);
+        if(ret!=ESP_OK)return ret;
+        audio_pcm_set_gain(&s_pcm,volume_to_q15(bt?0U:vol));
+    } else {
+        unsigned v=dac_volume();
+        ret=cs43131_volume(v,v==0);
+        if(ret!=ESP_OK)return ret;
+    }
+    s_applied_key=key;
+    return ESP_OK;
 }
 static TickType_t record_max(TickType_t *maximum,TickType_t start)
 {
@@ -313,12 +372,22 @@ static void stop_tx(void)
     atomic_store_explicit(&s_pcm.feed,false,memory_order_release);
     /* 暂停/停止时清空蓝牙侧残留 PCM，恢复播放不能从旧位置继续。 */
     bt_stream_reset();
+    s_applied_key=UINT32_MAX; /* 下次启动必须重新应用音量/SD_MODE */
     if(s_tx_on) {
-        /* mute ramp期间DAC继续供时钟，已经排入DMA的有效样本仍计入进度。
-         * 新ring数据停止进入DMA，所以暂停后保留的PCM不会被静音消耗。 */
-        esp_err_t ret=cs43131_stop();
-        if(ret!=ESP_OK) {ESP_LOGW(TAG,"DAC stop: %s",esp_err_to_name(ret));cs43131_abort();s_dac_ready=false;}
-        i2s_channel_disable(s_tx);s_tx_on=false;
+        if(s_route_speaker) {
+            /* 扬声器路由：先让 DMA 只补静音并关断 MAX98357A，再停 I2S；
+             * 不调用 cs43131_stop()（DAC 当前并未 prepare/start，调用会
+             * 误改 CS43131 状态）。 */
+            audio_pcm_set_gain(&s_pcm,0);
+            (void)speaker_amp_set(false);
+            i2s_channel_disable(s_tx);s_tx_on=false;
+        } else {
+            /* mute ramp期间DAC继续供时钟，已经排入DMA的有效样本仍计入进度。
+             * 新ring数据停止进入DMA，所以暂停后保留的PCM不会被静音消耗。 */
+            esp_err_t ret=cs43131_stop();
+            if(ret!=ESP_OK) {ESP_LOGW(TAG,"DAC stop: %s",esp_err_to_name(ret));cs43131_abort();s_dac_ready=false;}
+            i2s_channel_disable(s_tx);s_tx_on=false;
+        }
     }
     /* 视频会话的帧数不属于音乐进度，不能改写音乐进度条/续播位置。 */
     if(!s_video_worker_active) update_position();
@@ -432,6 +501,16 @@ static esp_err_t open_session(command_t c)
             /* 实验分支：P4 已是 I2S master，所有 supported_rate() 都可配置；
              * 这里只拒绝真正未列出的采样率。 */
             ESP_LOGW(TAG,"%s %luHz unsupported sample rate",
+                     info.is_wav?"WAV":"audio",(unsigned long)info.sample_rate);
+            ret=ESP_ERR_NOT_SUPPORTED;
+        }
+        /* 扬声器模块（MAX98357A）最高 96 kHz；无耳机且无扬声器模块时仍按
+         * 原 CS43131 路径，不受此限制。192 kHz WAV 在扬声器路由下明确拒绝，
+         * 不做静默重采样；插入耳机后可重新播放。 */
+        if(ret==ESP_OK && speaker_route_selected() &&
+           info.sample_rate>SPEAKER_MODULE_MAX_SAMPLE_RATE_HZ) {
+            ESP_LOGW(TAG,"Speaker module max %uHz; %s %luHz requires headphones",
+                     (unsigned)SPEAKER_MODULE_MAX_SAMPLE_RATE_HZ,
                      info.is_wav?"WAV":"audio",(unsigned long)info.sample_rate);
             ret=ESP_ERR_NOT_SUPPORTED;
         }
@@ -637,6 +716,12 @@ static esp_err_t create_tx(uint32_t sample_rate)
         return ret;
     }
     s_tx_rate=sample_rate;
+    /* 新建通道先按 CS43131 引脚配置；真正启动时 local_output_start() 会
+     * 根据当前耳机/扬声器模块状态调用 i2s_select_route() 切换。 */
+    s_route_speaker=false;
+    s_applied_key=UINT32_MAX;
+    (void)speaker_amp_set(false);
+    audio_pcm_set_gain(&s_pcm,32768U);
     return ESP_OK;
 }
 static esp_err_t configure_tx(void)
@@ -647,6 +732,15 @@ static esp_err_t configure_tx(void)
         if(!i2s_rate_supported(s_format.sample_rate))
             ESP_LOGW(TAG,"Unsupported I2S sample rate %luHz",
                      (unsigned long)s_format.sample_rate);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    /* MAX98357A 最高 96 kHz。扬声器路由下拒绝 176.4/192 kHz WAV，不静默
+     * 重采样；插入耳机后同一文件可由 CS43131 正常播放。 */
+    if(speaker_route_selected() &&
+       s_format.sample_rate>SPEAKER_MODULE_MAX_SAMPLE_RATE_HZ) {
+        ESP_LOGW(TAG,"Speaker module max %uHz; %luHz requires headphones",
+                 (unsigned)SPEAKER_MODULE_MAX_SAMPLE_RATE_HZ,
+                 (unsigned long)s_format.sample_rate);
         return ESP_ERR_NOT_SUPPORTED;
     }
     esp_err_t ret=create_tx(s_format.sample_rate);
@@ -681,32 +775,106 @@ static esp_err_t clear_dma(void)
     s_dma_primed=true;
     return ESP_OK;
 }
+/* 切换 s_tx 的 GPIO 路由（仅在通道 READY/未 enable 时调用，即已 disable）。
+ * 两种本地输出复用同一 TX channel 和 DMA，不新增内部 DMA 分配；CS43131
+ * 路径需要 GPIO46 输出 MCLK，MAX98357A 路径不需要 MCLK。 */
+static esp_err_t i2s_select_route(bool speaker)
+{
+    if(!s_tx)return ESP_ERR_INVALID_STATE;
+    if(s_route_speaker==speaker)return ESP_OK;
+    if(s_tx_on)return ESP_ERR_INVALID_STATE;
+    i2s_std_gpio_config_t gpio={0};
+    if(speaker) {
+        gpio.mclk=I2S_GPIO_UNUSED;
+        gpio.bclk=(gpio_num_t)SPEAKER_MODULE_I2S_BCLK_GPIO;
+        gpio.ws=(gpio_num_t)SPEAKER_MODULE_I2S_LRCLK_GPIO;
+        gpio.dout=(gpio_num_t)SPEAKER_MODULE_I2S_DOUT_GPIO;
+        gpio.din=I2S_GPIO_UNUSED;
+        /* 切到扬声器前确保功放已关断（上层在 stop_tx 已关）；保持关闭直到
+         * 新路由的 DMA 静音预载完成、local_volume_apply() 拉高 SD_MODE。 */
+        (void)speaker_amp_set(false);
+        audio_pcm_set_gain(&s_pcm,0);
+    } else {
+        gpio.mclk=AUDIO_I2S_MCLK_GPIO;
+        gpio.bclk=51;
+        gpio.ws=50;
+        gpio.dout=49;
+        gpio.din=I2S_GPIO_UNUSED;
+        (void)speaker_amp_set(false);
+        audio_pcm_set_gain(&s_pcm,32768U);
+    }
+    esp_err_t ret=i2s_channel_reconfig_std_gpio(s_tx,&gpio);
+    if(ret!=ESP_OK) {
+        ESP_LOGE(TAG,"I2S GPIO route -> %s failed: %s",
+                 speaker?"MAX98357A":"CS43131",esp_err_to_name(ret));
+        return ret;
+    }
+    s_route_speaker=speaker;
+    s_applied_key=UINT32_MAX;
+    ESP_LOGI(TAG,"I2S route -> %s",speaker?
+             "MAX98357A speaker (DOUT=IO27 BCLK=IO28 LRCLK=IO29)" :
+             "CS43131 (MCLK=GPIO46 BCLK=GPIO51 WS=GPIO50 DOUT=GPIO49)");
+    return ESP_OK;
+}
+/* 启动本地 TX（音乐/视频/USB声卡共用）：
+ * 1) 按当前耳机/扬声器模块状态选择路由并切换 GPIO（通道此时已 disable）；
+ * 2) 预载 8 块静音 DMA、enable I2S；
+ * 3) CS43131：先让 I2S 输出 MCLK 再 prepare/start_hp；MAX98357A：只需
+ *    SD_MODE 与数字增益，由调用方在确认启动有效后 local_volume_apply()。
+ * 成功时 s_tx_on=true，*speaker_out 标记本次路由；调用方负责 feed/音量。 */
+static esp_err_t local_output_start(uint32_t rate,bool *speaker_out)
+{
+    const bool speaker=speaker_route_selected();
+    if(speaker_out)*speaker_out=speaker;
+    if(speaker && rate>SPEAKER_MODULE_MAX_SAMPLE_RATE_HZ) {
+        ESP_LOGW(TAG,"Speaker module max %uHz; %luHz requires headphones",
+                 (unsigned)SPEAKER_MODULE_MAX_SAMPLE_RATE_HZ,(unsigned long)rate);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    esp_err_t ret=i2s_select_route(speaker);
+    if(ret!=ESP_OK)return ret;
+    if(speaker)audio_pcm_set_gain(&s_pcm,0); /* 功放/静音先保持，应用音量时再开 */
+    ret=clear_dma();
+    if(ret==ESP_OK)ret=i2s_channel_enable(s_tx);
+    if(ret!=ESP_OK)return ret;
+    s_dma_primed=false; /* enable之后，disable会重置SDK的preload游标。 */
+    s_tx_on=true;
+    s_applied_key=UINT32_MAX;
+    if(!speaker) {
+        /* P4 MCLK 是 DAC 唯一时钟：必须先启动 I2S（MCLK/BCLK/WS 有效）
+         * 并完成静音预载，再让 DAC 从 RCO 切到外部 MCLK。 */
+        ret=cs43131_prepare(rate);
+        if(ret==ESP_OK)ret=cs43131_start_hp();
+        if(ret!=ESP_OK) {
+            cs43131_abort();s_dac_ready=false;
+            i2s_channel_disable(s_tx);s_tx_on=false;
+            s_applied_key=UINT32_MAX;
+            return ret;
+        }
+    }
+    return ESP_OK;
+}
 static esp_err_t start_tx(void)
 {
     command_t latest=command();
     if(latest.serial!=s_current.serial || !latest.play)return ESP_OK;
     atomic_store(&s_active,true);
-    /* 实验分支：DAC 的有源晶振已移除，P4 MCLK 是 DAC 唯一 MCLK。
-     * 必须先启动 I2S（MCLK/BCLK/WS 有效）并预载静音，再让 DAC 从 RCO
-     * 切到外部 MCLK；不能先 cs43131_prepare()，否则 DAC 会短暂失去 MCLK。 */
-    esp_err_t ret=clear_dma();
-    if(ret==ESP_OK)ret=i2s_channel_enable(s_tx);
-    if(ret==ESP_OK) {
-        s_dma_primed=false; /* enable之后，disable会重置SDK的preload游标。 */
-        s_tx_on=true;
-        ret=cs43131_prepare(s_format.sample_rate);
-    }
-    if(ret==ESP_OK)ret=cs43131_start_hp();
+    bool speaker=false;
+    esp_err_t ret=local_output_start(s_format.sample_rate,&speaker);
     latest=command();
     if(ret==ESP_OK && (latest.serial!=s_current.serial || !latest.play)) {stop_tx();return ESP_OK;}
     if(ret==ESP_OK) {
         atomic_store_explicit(&s_pcm.feed,true,memory_order_release);
-        unsigned volume=dac_volume();
-        ret=cs43131_volume(volume,volume==0);
+        ret=local_volume_apply();
     }
     if(ret!=ESP_OK) {
-        cs43131_abort();s_dac_ready=false;
-        if(s_tx_on) {i2s_channel_disable(s_tx);s_tx_on=false;}
+        /* 仅 CS43131 路径需要 abort；扬声器路径没有 I2C 状态可复位。 */
+        if(!speaker) {cs43131_abort();s_dac_ready=false;}
+        if(s_tx_on) {
+            if(s_route_speaker) {(void)speaker_amp_set(false);audio_pcm_set_gain(&s_pcm,0);}
+            i2s_channel_disable(s_tx);s_tx_on=false;
+        }
+        s_applied_key=UINT32_MAX;
         atomic_store(&s_active,false);return ret;
     }
     portENTER_CRITICAL(&s_cmd_mux);
@@ -924,29 +1092,26 @@ static void poll_headphone(void)
 
 static esp_err_t start_video_tx(void)
 {
-    esp_err_t ret=cs43131_prepare(s_format.sample_rate);
-    if(ret==ESP_OK)ret=clear_dma();
-    if(ret==ESP_OK)ret=i2s_channel_enable(s_tx);
-    if(ret==ESP_OK) {
-        s_dma_primed=false;
-        s_tx_on=true;
-        ret=cs43131_start_hp();
-    }
+    bool speaker=false;
+    esp_err_t ret=local_output_start(s_format.sample_rate,&speaker);
     if(ret==ESP_OK) {
         atomic_store_explicit(&s_pcm.feed,true,memory_order_release);
-        unsigned volume=dac_volume();
-        s_video_volume=volume;
-        ret=cs43131_volume(volume,volume==0);
+        ret=local_volume_apply();
     }
     if(ret!=ESP_OK) {
-        cs43131_abort();s_dac_ready=false;
-        if(s_tx_on) {i2s_channel_disable(s_tx);s_tx_on=false;}
+        if(!speaker) {cs43131_abort();s_dac_ready=false;}
+        if(s_tx_on) {
+            if(s_route_speaker) {(void)speaker_amp_set(false);audio_pcm_set_gain(&s_pcm,0);}
+            i2s_channel_disable(s_tx);s_tx_on=false;
+        }
+        s_applied_key=UINT32_MAX;
         atomic_store(&s_active,false);
         return ret;
     }
     atomic_store(&s_active,true);
-    ESP_LOGI(TAG,"Video PCM started: %luHz %ubit %uch",
-        (unsigned long)s_format.sample_rate,s_format.bits_per_sample,s_format.channel);
+    ESP_LOGI(TAG,"Video PCM started: %luHz %ubit %uch, local output=%s",
+        (unsigned long)s_format.sample_rate,s_format.bits_per_sample,s_format.channel,
+        speaker?"MAX98357A":"CS43131");
     return ESP_OK;
 }
 
@@ -963,11 +1128,14 @@ static void video_step(const video_command_t *v)
         atomic_store(&s_video_eof_req,false);
         atomic_store(&s_video_failed,false);
         if(v->active) {
+            /* 新建视频/USB声卡会话时先刷新耳机状态，configure_tx() 才能
+             * 正确判断是否走扬声器路由并执行 96 kHz 上限检查。 */
+            if(s_dac_ready) poll_headphone();
             memset(&s_format,0,sizeof(s_format));
             s_format.sample_rate=v->rate;
             s_format.channel=v->channels;
             s_format.bits_per_sample=v->bits;
-            s_video_volume=UINT32_MAX;
+            s_applied_key=UINT32_MAX;
             esp_err_t ret=configure_tx();
             if(ret!=ESP_OK) {
                 atomic_store(&s_video_failed,true);
@@ -1024,18 +1192,25 @@ static void video_step(const video_command_t *v)
         return;
     }
     size_t queued=audio_pcm_queued(&s_pcm);
+    /* 先刷新耳机状态，保证随后的路由选择/采样率检查使用最新 s_hp。 */
+    if(!s_tx_on || queued>=AUDIO_PCM_HIGH_BYTES) poll_headphone();
+    /* 蓝牙连接期间本地输出静音，不切换引脚（避免打断视频主时钟）；等蓝牙
+     * 断开后再一次性切到最终本地后端。非蓝牙场景下路由变化（例如扬声器
+     * 播放中插入耳机）先停 TX，下一次迭代按新路由重新启动。 */
+    if(s_tx_on && !bt_audio_is_connected() &&
+       speaker_route_selected()!=s_route_speaker) {
+        stop_tx();
+        atomic_store(&s_video_started,false);
+        ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(5));
+        return;
+    }
     /* USB声卡用 cfg.start_bytes 降低启动延迟；视频为0时保持原高水位。 */
     size_t start_bytes=v->start_bytes?v->start_bytes:AUDIO_PCM_HIGH_BYTES;
     if(!s_tx_on && queued && (queued>=start_bytes || atomic_load(&s_video_eof_req))) {
         if(start_video_tx()!=ESP_OK) {ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(50));return;}
         atomic_store(&s_video_started,true);
     }
-    if(!s_tx_on || queued>=AUDIO_PCM_HIGH_BYTES) poll_headphone();
-    if(s_tx_on) {
-        unsigned volume=dac_volume();
-        if(volume!=s_video_volume && cs43131_volume(volume,volume==0)==ESP_OK)
-            s_video_volume=volume;
-    }
+    if(s_tx_on) (void)local_volume_apply();
     TickType_t now_diag=xTaskGetTickCount();
     if((TickType_t)(now_diag-s_video_diag_at)>=pdMS_TO_TICKS(5000)) {
         s_video_diag_at=now_diag;
@@ -1204,6 +1379,14 @@ static void output_step(void)
     /* 低水位时优先补PCM；I2C耳机轮询等音频储备充足后再执行。
      * IRQ仍能通知任务；首次初始化和暂停时不受水位限制。 */
     if(!s_tx_on || audio_pcm_queued(&s_pcm)>=AUDIO_PCM_HIGH_BYTES)poll_headphone();
+    /* 扬声器播放中插入耳机等本地路由变化：蓝牙未连接时先停止 TX，后面的
+     * 启动逻辑会在同一次/下一次迭代按新路由重配 I2S 引脚并继续播放。
+     * 蓝牙连接期间保持原引脚与静音输出，等断开后再切换。耳机拔出由
+     * poll_headphone() 按项目约定直接暂停，不会自动切回扬声器。 */
+    if(s_tx_on && !bt_audio_is_connected() &&
+       speaker_route_selected()!=s_route_speaker) {
+        stop_tx();
+    }
     update_position();report_diagnostics();
     command_t c=command();
     if(c.serial!=s_current.serial) {
@@ -1243,13 +1426,9 @@ static void output_step(void)
         esp_err_t ret=start_tx();if(ret!=ESP_OK) {fail_current(ret,c);return;}
     }
     if(s_tx_on) {
-        static unsigned applied=UINT32_MAX;
-        unsigned volume=dac_volume();
-        if(volume!=applied) {
-            esp_err_t ret=cs43131_volume(volume,volume==0);
-            if(ret!=ESP_OK) {fail_current(ret,c);return;}
-            applied=volume;
-        }
+        /* 统一处理 CS43131 硬件音量 / MAX98357A Q15 数字增益及蓝牙静音。 */
+        esp_err_t ret=local_volume_apply();
+        if(ret!=ESP_OK) {fail_current(ret,c);return;}
     }
     /* 保留接近满队列的储备，只在满队列附近阻塞，提前由 DMA 通知唤醒。
      * 96kHz 下 32KiB 只够约 43ms，而实测一次解码可达 67ms，不能继续等到

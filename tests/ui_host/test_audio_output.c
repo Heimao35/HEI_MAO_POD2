@@ -11,6 +11,10 @@ static ssize_t checked_audio_read(int fd,void *buf,size_t bytes);
  * only, so BT is never connected and the PCM tap/reset are no-ops. */
 static bool bt_connected_double;
 bool bt_audio_is_connected(void) { return bt_connected_double; }
+/* Speaker module is absent in the existing local-DAC regression; these doubles
+ * keep the route selection path linkable and assert the default CS43131 route. */
+bool speaker_module_is_present(void) { return false; }
+esp_err_t speaker_module_set_enabled(bool enable) { (void)enable; return ESP_OK; }
 size_t bt_stream_write(const void *pcm,size_t frames,unsigned bits,
                        unsigned channels,uint32_t rate)
 {
@@ -158,6 +162,8 @@ esp_err_t i2s_channel_init_std_mode(i2s_chan_handle_t tx,const i2s_std_config_t 
  ++configures;return ESP_OK;}
 esp_err_t i2s_channel_reconfig_std_clock(i2s_chan_handle_t tx,const i2s_std_clk_config_t *c)
 {assert(tx && c && !tx_enabled);last_rate=c->sample_rate_hz;++clock_reconfigs;return ESP_OK;}
+esp_err_t i2s_channel_reconfig_std_gpio(i2s_chan_handle_t tx,const i2s_std_gpio_config_t *c)
+{assert(tx && c && !tx_enabled);return ESP_OK;}
 esp_err_t i2s_channel_preload_data(i2s_chan_handle_t tx,const void *src,size_t size,size_t *loaded)
 {
     assert(tx && !tx_enabled && src && size==AUDIO_DMA_FRAMES*8 && loaded);

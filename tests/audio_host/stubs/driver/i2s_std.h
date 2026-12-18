@@ -9,7 +9,11 @@ typedef struct {bool(*on_sent)(i2s_chan_handle_t,i2s_event_data_t*,void*);} i2s_
 typedef int i2s_mclk_multiple_t;
 typedef struct {int role;unsigned dma_desc_num,dma_frame_num;bool auto_clear_before_cb,auto_clear_after_cb;} i2s_chan_config_t;
 typedef struct {uint32_t sample_rate_hz;int mclk_multiple;} i2s_std_clk_config_t;
-typedef struct {i2s_std_clk_config_t clk_cfg;struct {int unused;} slot_cfg;struct {int mclk,bclk,ws,dout,din;} gpio_cfg;} i2s_std_config_t;
+typedef struct {
+    int mclk,bclk,ws,dout,din;
+    struct {unsigned mclk_inv:1,bclk_inv:1,ws_inv:1;} invert_flags;
+} i2s_std_gpio_config_t;
+typedef struct {i2s_std_clk_config_t clk_cfg;struct {int unused;} slot_cfg;i2s_std_gpio_config_t gpio_cfg;} i2s_std_config_t;
 #define I2S_NUM_AUTO -1
 #define I2S_ROLE_SLAVE 0
 #define I2S_ROLE_MASTER 1
@@ -26,6 +30,7 @@ typedef struct {i2s_std_clk_config_t clk_cfg;struct {int unused;} slot_cfg;struc
 esp_err_t i2s_new_channel(const i2s_chan_config_t*,i2s_chan_handle_t*,i2s_chan_handle_t*);
 esp_err_t i2s_channel_init_std_mode(i2s_chan_handle_t,const i2s_std_config_t*);
 esp_err_t i2s_channel_reconfig_std_clock(i2s_chan_handle_t,const i2s_std_clk_config_t*);
+esp_err_t i2s_channel_reconfig_std_gpio(i2s_chan_handle_t,const i2s_std_gpio_config_t*);
 esp_err_t i2s_channel_register_event_callback(i2s_chan_handle_t,const i2s_event_callbacks_t*,void*);
 esp_err_t i2s_channel_preload_data(i2s_chan_handle_t,const void*,size_t,size_t*);
 esp_err_t i2s_channel_enable(i2s_chan_handle_t);

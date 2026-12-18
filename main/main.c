@@ -46,6 +46,7 @@
 #include "jpeg_codec.h"
 #include "audio_output.h"
 #include "usb_audio.h"
+#include "module_manager.h"
 #include "camera_module.h"
 #include "camera_preview.h"
 #include "ui_fonts.h"
@@ -461,15 +462,24 @@ void app_main(void)
     esp_err_t pmic_ret = pmic_axp2101_init();
     if (pmic_ret != ESP_OK) ESP_LOGE(TAG, "PMIC monitor init failed: %s", esp_err_to_name(pmic_ret));
 
-    /* 摄像头只在开机检测/初始化一次，运行中不再热插拔轮询。sensor
-     * 句柄由 camera_module 常驻；只有检测成功才创建预览 worker。 */
-    esp_err_t camera_ret = camera_module_init();
-    if (camera_ret != ESP_OK)
-        ESP_LOGW(TAG, "Camera module init failed: %s", esp_err_to_name(camera_ret));
-    const bool camera_present = camera_module_is_present();
+    /* 扩展模块插座（IO27~IO31）开机只识别一次，运行中不再热插拔轮询。
+     * module_manager 先判断 IO31 扬声器上拉、再判断 IO28 摄像头下拉，并
+     * 分发到 speaker_module_init() 或 camera_module_init()；两台设备物理上
+     * 不可能同时插入，因此不会出现摄像头与扬声器同时占用引脚的情况。 */
+    esp_err_t module_ret = module_manager_init();
+    if (module_ret != ESP_OK)
+        ESP_LOGW(TAG, "Expansion module init failed: %s", esp_err_to_name(module_ret));
+    const module_type_t module_type = module_manager_get_type();
+    const bool camera_present = module_type == MODULE_TYPE_CAMERA_OV5647 &&
+                                camera_module_is_present();
+    const bool speaker_present = module_type == MODULE_TYPE_SPEAKER_MAX98357;
+    /* 拍照入口仍只在 OV5647 初始化成功时出现；无模块/扬声器模块都隐藏。 */
     ui_manager_set_camera_available(camera_present);
+    /* 状态栏扬声器图标：与摄像头入口相同，在模块识别完成后再发布。
+     * 函数内部用 LVGL 锁写共享状态并立即刷新，避免等待 1 秒周期定时器。 */
+    ui_manager_set_speaker_available(speaker_present);
     if (camera_present) {
-        camera_ret = camera_preview_init();
+        esp_err_t camera_ret = camera_preview_init();
         if (camera_ret != ESP_OK) {
             ESP_LOGW(TAG, "Camera preview init failed: %s", esp_err_to_name(camera_ret));
             /* 预览 worker 创建失败时，进入拍照页只会停在“正在启动相机”；

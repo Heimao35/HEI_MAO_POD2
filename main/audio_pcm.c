@@ -41,6 +41,21 @@ void audio_pcm_reset(audio_pcm_t *s,uint8_t *ring)
     atomic_init(&s->sent,0);atomic_init(&s->submitted,0);atomic_init(&s->feed,false);
     atomic_init(&s->underrun_frames,0);
     atomic_init(&s->min_queued_bytes,AUDIO_RING_BYTES);
+    atomic_init(&s->gain_q15,32768U); /* 默认直通，不改变 CS43131 路径 */
+}
+void audio_pcm_set_gain(audio_pcm_t *s,uint16_t gain_q15)
+{
+    if(gain_q15>32768U)gain_q15=32768U;
+    atomic_store_explicit(&s->gain_q15,gain_q15,memory_order_relaxed);
+}
+/* 32bit 有符号样本乘 Q15 增益；拆成高17位和低15位，避免在 DMA ISR
+ * 中调用 64 位乘法辅助函数，保持 IRAM/关 cache 场景安全。gain<=32768，
+ * 结果不会超出 int32 范围（32768 时精确等于原样本）。 */
+static inline int32_t IRAM_ATTR scale_q15(int32_t sample,int32_t gain)
+{
+    const int32_t hi=(sample>>15)*gain;
+    const int32_t lo=(int32_t)(((uint32_t)(sample&0x7FFF)*(uint32_t)gain)>>15);
+    return hi+lo;
 }
 size_t audio_pcm_push(audio_pcm_t *s,const uint8_t *pcm,size_t frames,unsigned bits,unsigned channels)
 {
@@ -90,6 +105,14 @@ void IRAM_ATTR audio_pcm_dma(audio_pcm_t *s,void *dma,size_t bytes)
     if(first>take)first=take;
     memcpy(dma,s->ring+(tail&(AUDIO_RING_BYTES-1)),first);
     if(take>first)memcpy((uint8_t*)dma+first,s->ring,take-first);
+    /* 扬声器模块的数字音量：只在 DMA 取数时缩放，ring 内始终保留源 PCM，
+     * 蓝牙/CS43131 路径不受影响；32768 时跳过循环保持原 memcpy 快路径。 */
+    const uint32_t gain=atomic_load_explicit(&s->gain_q15,memory_order_relaxed);
+    if(take && gain!=32768U) {
+        int32_t *words=(int32_t*)dma;
+        const size_t count=take/4U;
+        for(size_t i=0;i<count;++i)words[i]=scale_q15(words[i],(int32_t)gain);
+    }
     /* 只有 ISR 降低水位；任务每个诊断窗口 exchange 重置。记录 DMA 消费后
      * 的最低值，避免任务只在补完数据后采样而漏掉短暂见底。窗口边界允许
      * 一次采样落在任一侧，不增加 ISR 循环、锁或日志。 */

@@ -50,6 +50,15 @@ ui_mode_t ui_manager_get_current_mode(void);
 void ui_manager_set_camera_available(bool available);
 
 /**
+ * @brief 设置本次开机是否检测到扬声器扩展模块（只在开机识别完成后调用一次）。
+ *
+ * 内部短暂获取 LVGL 锁，把结果写入 ui_device_state_t.speaker_module_present
+ * 并立即刷新状态栏，使扬声器图标无需等待 1 秒周期定时器；可在 app_main
+ * 的锁外调用。不改变任何模式页面或手势。
+ */
+void ui_manager_set_speaker_available(bool available);
+
+/**
  * @brief 进入锁屏（短按电源键时调用）
  */
 void ui_manager_lock(void);

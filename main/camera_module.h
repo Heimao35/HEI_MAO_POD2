@@ -1,13 +1,15 @@
 /**
  * @file camera_module.h
- * @brief 摄像头模块开机检测（不再支持运行中热插拔）。
+ * @brief OV5647 摄像头模块初始化（开机识别由 module_manager 负责）。
  *
- * 上电后只检查一次 IO28；若为低电平，再用现有 I2C1 初始化 OV5647
- * sensor（SCCB 地址 0x36，PID 0x5647）。检测结果在本轮运行期间保持不变：
- * 开机没有模块就永久隐藏拍照入口；开机有模块就保留入口，不再响应拔出。
+ * 插座识别已统一交给 module_manager：开机只在 IO31 未检出扬声器上拉、
+ * 且 IO28 读出摄像头下拉时，才调用 camera_module_init() 用现有 I2C1
+ * 初始化 OV5647 sensor（SCCB 地址 0x36，PID 0x5647）。检测结果在本轮
+ * 运行期间保持不变，运行中不响应拔出/重插。
  *
- * 本模块不访问 CSI/ISP/PPA，也不访问 LVGL。sensor 句柄在开机初始化后
- * 常驻，由 camera_preview 在进入拍照页时复用，避免二次 SCCB 探测。
+ * 本模块不访问 IO28/IO31 识别脚，也不访问 CSI/ISP/PPA 或 LVGL。sensor
+ * 句柄在开机初始化后常驻，由 camera_preview 进入拍照页时复用，避免二次
+ * SCCB 探测。IO27/IO29 保持复位默认输入，固件完全不配置或驱动。
  */
 #ifndef CAMERA_MODULE_H
 #define CAMERA_MODULE_H
@@ -25,11 +27,10 @@ typedef enum {
 } camera_module_type_t;
 
 /**
- * @brief 开机检测一次并初始化 OV5647。
+ * @brief 在 module_manager 判定为摄像头模块后初始化 OV5647。
  *
- * 必须在 PMIC 初始化之后调用（I2C1 已由 PMIC 创建）。若 IO28 为高，
- * 直接返回 ESP_OK 并保持 present=false；若 IO28 为低但 SCCB 初始化失败，
- * 返回错误但不会在后续运行中重试。
+ * 必须在 PMIC 初始化之后调用（I2C1 已由 PMIC 创建）。本函数不再读取
+ * IO28；若 SCCB 初始化失败会返回错误并保持 present=false，不重试。
  */
 esp_err_t camera_module_init(void);
 

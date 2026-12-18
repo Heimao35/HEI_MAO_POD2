@@ -1,13 +1,14 @@
 /**
  * @file camera_module.c
- * @brief 摄像头模块开机检测/初始化（一次性）。
+ * @brief 摄像头模块初始化（由 module_manager 在识别为摄像头后调用）。
  *
- * 该版本取消运行中热插拔：上电后读取 IO28 一次；只有低电平才通过现有
- * I2C1 做 OV5647 检测。检测成功后 sensor/SCCB 句柄常驻，camera_preview
- * 直接复用，不再重复 ov5647_detect()，避免裸 I2C 探测与 SCCB 驱动交错。
+ * 该版本取消运行中热插拔：插座识别已由 module_manager 通过 IO31/IO28
+ * 完成；本文件不再读取 IO28，只在被选中时通过现有 I2C1 做 OV5647 检测。
+ * 检测成功后 sensor/SCCB 句柄常驻，camera_preview 直接复用，不再重复
+ * ov5647_detect()，避免裸 I2C 探测与 SCCB 驱动交错。
  *
- * IO28：模块 10 kΩ 下拉，P4 内部约 45 kΩ 上拉，插入约 0.6 V。不要加
- * 4.7–10 kΩ 外部上拉，否则分压会进入不确定区。
+ * IO28：模块 10 kΩ 下拉，仅用于开机识别（module_manager 配置临时内部
+ * 上拉并读取）；不要加 4.7–10 kΩ 外部上拉，否则分压会进入不确定区。
  * IO27/IO29：模块 CLK 与 GPIO1（使能脚）现在都由硬件上拉，且已断开与
  * P4 的连接。固件不再配置、上拉/下拉或驱动这两个脚，保持芯片复位后的
  * 默认输入状态，避免内部上下拉再次干扰模块时钟/使能。
@@ -21,7 +22,6 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "esp_cam_sensor_detect.h"
 #include "esp_log.h"
@@ -32,7 +32,6 @@
 
 static const char *TAG = "camera_module";
 
-#define CAMERA_DETECT_GPIO        GPIO_NUM_28
 /* ov5647_set_format() 的 reset 表在软件复位后只等 10 ms 就开始写整张
  * 格式表；偶发传感器还没准备好就 NACK。这里再补 10 ms。 */
 #define CAMERA_SW_RESET_EXTRA_MS  10U
@@ -399,32 +398,12 @@ esp_err_t camera_module_init(void)
 {
     if (atomic_exchange(&s_initialized, true)) return ESP_OK;
 
-    const gpio_config_t detect_cfg = {
-        .pin_bit_mask = 1ULL << CAMERA_DETECT_GPIO,
-        .mode = GPIO_MODE_INPUT,
-        /* 10 kΩ 模块下拉 + 内部上拉，插入约 0.6 V；不要加强外部上拉。 */
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    esp_err_t ret = gpio_config(&detect_cfg);
-    if (ret != ESP_OK) return ret;
-
-    /* IO27（模块 CLK 输入）硬件已断开，固件不再对它做任何配置或驱动，
-     * 保持复位默认的输入状态，避免内部上下拉再次影响模块时钟状态。 */
-    const int detect_level = gpio_get_level(CAMERA_DETECT_GPIO);
-    ESP_LOGI(TAG, "Boot level: IO28=%d", detect_level);
-
-    /* 开机只读一次；模块插入/拔出后不再重新检测。 */
-    if (detect_level != 0) {
-        ESP_LOGI(TAG, "No camera module at boot; camera entry stays hidden");
-        atomic_store(&s_present, false);
-        atomic_store(&s_type, CAMERA_MODULE_NONE);
-        return ESP_OK;
-    }
-    /* IO27/IO29 已由硬件上拉并断开，模块上电后保持使能；这里只留
-     * 100 ms 让板载振荡器/电源稳定，再做唯一一次 SCCB 初始化。 */
+    /* 本函数只会在 module_manager 已通过 IO31/IO28 判定为摄像头模块后
+     * 被调用；不再配置或读取 IO28。IO27/IO29 保持完全不操作。
+     * 留 100 ms 让模块板载振荡器/电源稳定，再做唯一一次 SCCB 初始化。 */
+    ESP_LOGI(TAG, "Initializing OV5647 camera module (selected by module_manager)");
     vTaskDelay(pdMS_TO_TICKS(100));
+    esp_err_t ret = ESP_FAIL;
 
     /* 一次开机内允许有限重试：模块 3.3 V/板载稳压器/晶振从冷启动到
      * SCCB 可响应可能明显慢于 100 ms。前 8 次按 100 kHz，最后 2 次降

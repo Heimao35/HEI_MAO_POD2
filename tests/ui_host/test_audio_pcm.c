@@ -30,6 +30,18 @@ int main(void)
     assert(audio_pcm_push(&stream,(uint8_t*)s32,1,32,2)==1);
     audio_pcm_dma(&stream,dma[0],sizeof(dma[0]));assert(words[0]==s32[0] && words[1]==s32[1]);
     puts("PASS packed24 mono duplication and bit-exact32 stereo");
+    /* MAX98357A Q15 digital gain: 32768 is bit-exact (tested above), 16384
+     * halves positive/negative 32-bit slots, 0 outputs digital silence. */
+    reset();uint32_t gain_in[]={0x40000000,0xC0000000};
+    assert(audio_pcm_push(&stream,(uint8_t*)gain_in,1,32,2)==1);
+    audio_pcm_set_gain(&stream,16384);
+    audio_pcm_dma(&stream,dma[0],sizeof(dma[0]));
+    assert(words[0]==0x20000000 && words[1]==0xE0000000);
+    reset();audio_pcm_set_gain(&stream,0);
+    assert(audio_pcm_push(&stream,(uint8_t*)gain_in,1,32,2)==1);
+    audio_pcm_dma(&stream,dma[0],sizeof(dma[0]));
+    assert(words[0]==0 && words[1]==0);
+    puts("PASS Q15 speaker gain scaling and digital mute");
     reset();uint8_t *large=malloc(AUDIO_RING_BYTES+8);assert(large);
     for(unsigned i=0;i<AUDIO_RING_BYTES+8;++i)large[i]=(uint8_t)(i*7);
     assert(audio_pcm_push(&stream,large,AUDIO_RING_BYTES/8+1,32,2)==AUDIO_RING_BYTES/8);

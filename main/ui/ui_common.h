@@ -219,6 +219,10 @@ typedef struct {
     bool bt_connected;
     bool headphone_inserted;
     bool sd_card_inserted;
+    /* 开机检测到插座上的 MAX98357A 扬声器扩展模块；本轮运行期间保持不变。
+     * 由 module_manager 判定后经 ui_manager_set_speaker_available() 在
+     * LVGL 锁内发布，状态栏据此显示扬声器图标。 */
+    bool speaker_module_present;
     /* 电源状态由 PMIC worker 在 LVGL 锁内整体发布。VBUS 接入与正在充电
      * 分开：充满、未装电池等情况下即便有外部电源，也不显示充电闪电。 */
     bool power_valid;         /**< 最近一次 PMIC 状态读取成功 */
