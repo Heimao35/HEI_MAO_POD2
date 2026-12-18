@@ -25,7 +25,7 @@ typedef enum {
     HAPTIC_EVENT_POWER,          /**< 开机/关机：约 207 ms 的三段渐强长震动 */
     HAPTIC_EVENT_RATCHET,        /**< 滚轮每跨过一档的短促棘轮“咔哒” */
     /**
-     * 通知栏展开：一长一短两段震动（长 174 ms → 约 22 ms 间隔 →
+     * 通知栏展开：一长一短两段震动（长 174 ms → 约 54 ms 间隔 →
      * 短 20 ms）。只由通知栏首次展开时非阻塞投递。
      */
     HAPTIC_EVENT_NOTIFY,

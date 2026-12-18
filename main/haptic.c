@@ -10,13 +10,18 @@
  * - DA7280 的 Waveform Memory 只有 100 字节，掉电后内容丢失；每次 P4
  *   启动都重新上传 click-down / click-up / switch 三个 RTWM sequence。
  *   DCDC1 3.3 V 是系统主供电，已由硬件/eFuse 配置，本驱动不操作 PMIC。
- * - 马达为 NFP-ELV081530（LRA0815，X 轴线性谐振）：谐振频率 170±8 Hz、
- *   额定 0.9 Vrms（工作范围 0.1~0.95 Vrms）、最大额定电流 130 mArms、
- *   阻抗 9±1 Ω、过驱动规格 7 Vp/1 周期正弦、上升/下降时间最大 50 ms。
- *   驱动目标取 176 Hz（实测谐振约 176 Hz，位于规格 170±8 Hz 内）/
- *   0.936 Vrms（工作范围上限内）；ABSMAX/IMAX 已按阻抗 9 Ω 对齐为
- *   1.685 Vp / 187.2 mA，避免电流限制削顶，由 Active Acceleration 在
- *   电流上限内做短时过驱动，而不是持续超过额定电压。
+ * - 板载 LRA 型号由下方“马达型号选择”中的 HAPTIC_MOTOR_SELECT 编译期
+ *   开关选择，两颗马达的芯片寄存器数据彼此独立：
+ *     0) 旧 NFP-ELV081530（170±8 Hz、0.9 Vrms 额定、9±1 Ω、130 mArms）：
+ *        保留已验证的 176 Hz / 0.936 Vrms 寄存器值，不改变旧机手感；
+ *     1) 新 LRA（额定 130 Hz、1.2 Vrms、8±10% Ω、最大 170 mA、
+ *        上升/下降时间 ≤40 ms、X 轴）：NOMMAX=1.193 Vrms、
+ *        ABSMAX=1.685 Vp、IMAX=216 mAp（≈152.7 mArms）；按实测
+ *        Frequency Tracking 收敛点把初始频率设为 140 Hz。
+ *   两套配置都使用 Frequency Tracking + Active Acceleration + Rapid Stop，
+ *   由 Active Acceleration 在 ABSMAX/IMAX 上限内做短时过驱动。
+ *   波形内存的包络均按时间（ms）定义，暂由两颗马达共用；RAPID_STOP_LIM
+ *   也是共用调参值，后续按新马达诊断结果单独调教。
  * - 所有波形都采用 FREQ_TRACK_EN + Active Acceleration + Rapid Stop；
  *   数据格式为 unsigned 0..15（TOP_CFG2.MEM_DATA_SIGNED=0）。176 Hz 下
  *   3 个半周期约 8.52 ms，点击/开关落位脉冲约 12.24 ms，Rapid Stop
@@ -41,13 +46,15 @@
 static const char *TAG = "haptic";
 
 /* ============================ 临时诊断开关 ============================
- * 排查“所有震动发杂/发散”时开启：初始化后打印一次配置/校准寄存器，
- * 并在每次触发 sequence 的过程中/结束后读取频率、阻抗、VDD 与 IRQ 状态。
+ * 排查“所有震动发杂/发散”或调教新马达时开启：初始化后打印一次配置/校准
+ * 寄存器，并在每次触发 sequence 的过程中/结束后读取频率、阻抗、VDD 与
+ * IRQ 状态，供串口监视器分析。
  * 诊断期间暂时关闭 Embedded Mode，使警告/故障位保留到主机读取；每次
  * 触发前的 IRQ_EVENT1 W1C 仍会清除上一段事件。定位完成后改回 0 即可
- * 恢复原正式行为（Embedded Mode 开）。当前诊断已关闭。 */
+ * 恢复原正式行为（Embedded Mode 开）。
+ * 当前为调教新款 130 Hz / 8 Ω 马达已开启（1）；正式量产固件改回 0。 */
 #define HAPTIC_DIAG_LOG                0
-#define HAPTIC_DIAG_DISABLE_EMBEDDED   1
+#define HAPTIC_DIAG_DISABLE_EMBEDDED   0
 
 /* Rapid Stop 实验：
  * 1) 先关闭 Rapid Stop（HAPTIC_TEST_RAPID_STOP_EN=0）验证：杂音明显减弱，
@@ -148,33 +155,80 @@ static const char *TAG = "haptic";
 /* MEM_CTL2：bit7 WAV_MEM_LOCK(1=解锁，0=锁定) */
 #define DA7280_MEM_UNLOCK_BIT   (1U << 7)
 
-/* ============================ LRA 参数（默认值） ============================ */
+/* ============================ 马达型号选择 ============================ */
 
-/* NFP-ELV081530 参数映射（数据手册 Rev1.1）：
- * - 额定电压 0.9 Vrms，工作范围 0.1~0.95 Vrms：
- *     ACTUATOR_NOMMAX 每步 23.4 mV，0x28=40 → 0.936 Vrms（范围内偏强起点；
- *     保守可用 0x26=0.889 Vrms 或 0x27=0.913 Vrms）。
- * - IMAX/ABSMAX 对齐（阻抗 9±1 Ω、额定电流 Max 130 mArms≈184 mAp）：
- *     DA7280 §5.6.2 要求 IMAX 略大于 ABSMAX/Z。取
- *     ACTUATOR_IMAX=0x16 → 7.2×(22+4)=187.2 mA，
- *     ACTUATOR_ABSMAX=0x48 → 72×23.4 mV=1.6848 Vp，
- *     1.6848 Vp / 9 Ω = 187.2 mA，二者精确对齐；该峰值也略高于马达
- *     130 mArms 对应的峰值，短时过驱动不会被电流环削顶。ABSMAX 低于
- *     3.3V-VDD_MARGIN(2.7375V)，不会触发默认 VDD_MARGIN 钳位。
- *     原先 IMAX=0x0E(129.6 mA) 远低于 ABSMAX 2.808 Vp/9Ω=312 mA，
- *     会导致电流限制削顶、BEMF/频率跟踪变差和声音发杂。
- * - 谐振频率：规格 170±8 Hz，实测 Frequency Tracking 锁定在约 176 Hz
- *     （诊断日志 ACT/AVG ≈ 4250~4266，约 175.8~177.4 Hz）。
- *   原名义值 170 Hz 使短脉冲前 5 ms 仍在 172~175 Hz 追赶，故改为
- *   176 Hz：周期计数 = 1/(176 × 1333.32e-9) ≈ 4261 →
- *     H=4261/128=33(0x21)，L=4261%128=37(0x25)，对应 176.0 Hz。
- * V2I_FACTOR 由芯片第一次半周期自动测量阻抗后更新（§5.7.3），这里不覆盖；
- * 若首次校准异常，可读回 CALIB_V2I_H/L、CALIB_IMP_H/L 核对。 */
-#define HAPTIC_ACTUATOR_NOMMAX  0x28
-#define HAPTIC_ACTUATOR_ABSMAX  0x38
-#define HAPTIC_ACTUATOR_IMAX    0x16
-#define HAPTIC_LRA_PER_H        0x21
-#define HAPTIC_LRA_PER_L        0x25
+/*
+ * 编译期开关：为不同马达的设备烧录固件时，只需修改 HAPTIC_MOTOR_SELECT。
+ *   HAPTIC_MOTOR_NFP_ELV081530：旧款 NFP-ELV081530（170±8 Hz、0.9 Vrms 额定、
+ *                               9±1 Ω、130 mArms max），沿用已验证的芯片参数。
+ *   HAPTIC_MOTOR_LRA130_8OHM ：新款 130 Hz LRA（1.2 Vrms 额定、8±10% Ω、
+ *                               170 mA max、上升/下降 ≤40 ms、X 轴方向）。
+ * 两颗马达的 ACTUATOR_NOMMAX/ABSMAX/IMAX 与初始 LRA 周期完全独立；
+ * 切换型号不会改写另一套数据。也支持编译命令 -DHAPTIC_MOTOR_SELECT=...
+ * 覆盖这里的默认值（#ifndef 保护）。当前默认选择新款以便上板调教。
+ */
+#define HAPTIC_MOTOR_NFP_ELV081530 0
+#define HAPTIC_MOTOR_LRA130_8OHM   1
+#ifndef HAPTIC_MOTOR_SELECT
+#define HAPTIC_MOTOR_SELECT        HAPTIC_MOTOR_LRA130_8OHM
+#endif
+
+#if HAPTIC_MOTOR_SELECT == HAPTIC_MOTOR_NFP_ELV081530
+
+/* 旧款 NFP-ELV081530：以下寄存器值完全沿用已实机验证的旧配置，不做重算，
+ * 保证旧设备烧录后手感/行为不变。
+ * - NOMMAX=0x28 → 40×23.4 mV = 0.936 Vrms（额定 0.9 Vrms 工作范围内）。
+ * - ABSMAX=0x38 → 56×23.4 mV = 1.3104 Vp（旧机实际调参值，保留）。
+ * - IMAX=0x16   → 7.2×(22+4) = 187.2 mA 峰值（旧机实际调参值，保留）。
+ * - LRA_PER=4261 → H=4261/128=33(0x21)，L=4261%128=37(0x25)，
+ *   对应 176.0 Hz（旧马达实测谐振约 176 Hz，位于 170±8 Hz 规格内）。 */
+#define HAPTIC_MOTOR_PROFILE_NAME "NFP-ELV081530"
+#define HAPTIC_MOTOR_NOMINAL_HZ   176U
+#define HAPTIC_ACTUATOR_NOMMAX    0x28
+#define HAPTIC_ACTUATOR_ABSMAX    0x38
+#define HAPTIC_ACTUATOR_IMAX      0x16
+#define HAPTIC_LRA_PER_H          0x21
+#define HAPTIC_LRA_PER_L          0x25
+
+#elif HAPTIC_MOTOR_SELECT == HAPTIC_MOTOR_LRA130_8OHM
+
+/* 新款 130 Hz LRA（规格：Rated 1.2 Vrms AC sine、8 Ω±10%、Rated Current
+ * Max 170 mA、130 Hz、Rising/Falling ≤40 ms、X 轴、1.4 G min）。按 DA7280
+ * 数据手册 Rev.3.0 §5.6.2 换算：
+ * - ACTUATOR_NOMMAX：每步 23.4 mV，1.2 Vrms / 23.4 mV = 51.28。
+ *   取 51(0x33) → 1.1934 Vrms，最接近且不超过额定 1.2 Vrms
+ *   （52=1.2168 Vrms 已超过额定值）。AMP=15/15 的稳态满幅即该电压。
+ * - ACTUATOR_ABSMAX：手册只给出额定有效值，没有额外过驱动峰值规格，
+ *   因此把绝对峰值上限保守地设为额定正弦峰值：
+ *   1.2 Vrms × √2 = 1.697 Vp，取 72(0x48) → 72×23.4 mV = 1.6848 Vp
+ *   （73=1.7082 Vp 超过正弦峰值）。Active Acceleration/Rapid Stop 只能
+ *   在 NOMMAX 与此 ABSMAX 之间短时过驱动/制动，不会超过额定正弦峰值。
+ * - ACTUATOR_IMAX：最高峰值 ABSMAX/Znom = 1.6848 Vp / 8 Ω = 210.6 mA。
+ *   IMAX=0x1A → 7.2×(26+4) = 216 mA 峰值，略高于 210.6 mA，避免 8 Ω
+ *   标称阻抗下电流环削顶（0x19=208.8 mA 不够）。对应正弦有效值
+ *   216/√2 ≈ 152.7 mArms < 规格 170 mA Max；即使 8 Ω-10%=7.2 Ω 时
+ *   峰值 1.6848/7.2 ≈ 234 mAp（有效值 165.5 mArms）也未超过额定。
+ * - LRA_PER：实测 Frequency Tracking 在 139~141 Hz 收敛（见调试日志
+ *   ACT/AVG ≈ 5320~5400，约 139~141 Hz），说明这颗样品实际谐振点高于
+ *   标称 130 Hz；初始周期改为按实测中心 140 Hz 设置，让短点击从第一
+ *   个半周期就接近实际谐振点，避免每次从 130 Hz 追赶。
+ *   周期计数 = 1/(140 × 1333.32e-9) ≈ 5357.19，取 5357；
+ *   H=5357/128=41(0x29)，L=5357%128=109(0x6D)，对应 140.005 Hz。
+ *   上板后仍由 Frequency Tracking 在该初始值附近跟踪实际谐振点。
+ * - V2I_FACTOR：与旧款相同，不预先覆盖，由芯片在首次播放的第一个半周期
+ *   自动测量阻抗并更新（§5.7.3）；诊断日志会打印校准结果。实测本样品
+ *   稳定在 9.0~9.2 Ω（标称 8 Ω±10%，说明书写上限 8.8 Ω，样片偏高）。 */
+#define HAPTIC_MOTOR_PROFILE_NAME "LRA-140Hz-8ohm"
+#define HAPTIC_MOTOR_NOMINAL_HZ   140U
+#define HAPTIC_ACTUATOR_NOMMAX    0x33
+#define HAPTIC_ACTUATOR_ABSMAX    0x48
+#define HAPTIC_ACTUATOR_IMAX      0x1A
+#define HAPTIC_LRA_PER_H          0x29
+#define HAPTIC_LRA_PER_L          0x6D
+
+#else
+#error "Unsupported HAPTIC_MOTOR_SELECT: use HAPTIC_MOTOR_NFP_ELV081530 or HAPTIC_MOTOR_LRA130_8OHM"
+#endif
 
 /* TOP_CFG1 目标值：
  * EMBEDDED_MODE=1（无 nIRQ，自清事件/故障）；诊断期间若
@@ -292,10 +346,13 @@ static const char *TAG = "haptic";
  *   （174.08 ms；SNP8 的 ID 高位由 Byte2 的 SNP_ID_H=1 提供）
  * Sequence 7 —— 通知栏展开“一长一短”：一次触发即可由硬件顺序播放
  *   frame 0: SNP8，5.44 ms → 0x08,0x81（174.08 ms 长震动）
- *   frame 1: 内置 SNP0 静音，5.44 ms → 0x08（10.88 ms 间隔）
- *   frame 2: 内置 SNP0 静音，5.44 ms → 0x08（10.88 ms 间隔）
- *   frame 3: SNP7，fast 1.36 ms → 0x07（20.4 ms 短震动）
- *   总时长约 216.24 ms，长、短之间留约 21.76 ms 静音，分段清晰。
+ *   frame 1: 内置 SNP0 静音，5.44 ms 时基，循环 5 次 → 0x08,0xA0
+ *            Byte2=0xA0：COMMAND_TYPE=1 | SNP_ID_LOOP=4（播放 5 次），
+ *            每次 2×5.44=10.88 ms，共 54.4 ms 静音间隔。
+ *            原实现是两个独立静音 frame（仅 21.76 ms），两下震动间隔
+ *            太短、不易分辨；增大到 54.4 ms 后长、短两段明显分开。
+ *   frame 2: SNP7，fast 1.36 ms → 0x07（20.4 ms 短震动）
+ *   总时长约 250.24 ms（174.08 + 54.4 + 21.76）。
  *
  * 内存布局（8 snippets / 8 sequences）：
  *   0x00..0x01 header：0x08, 0x08
@@ -313,9 +370,9 @@ static const uint8_t s_waveform_mem[100] = {
     /* sequence end pointers: SEQ0..SEQ7 */
     0x2D, 0x2E, 0x32, 0x39, 0x3A, 0x3B, 0x3D, 0x42,
     /* index 0x12..0x14: SNP1 click-down / switch-end (12.24 ms) */
-    0xAF, 0x4F, 0x90,
+    0xAC, 0x4C, 0x90,
     /* index 0x15..0x17: SNP2 click-up (AMP 12) */
-    0x87, 0x57, 0x80,
+    0x86, 0x56, 0x80,
     /* index 0x18..0x1A: SNP3 switch-start (AMP 13) */
     0x8D, 0x1D, 0x80,
     /* index 0x1B..0x1D: SNP4 long swell A (AMP 12 @5.44 ms) */
@@ -342,8 +399,8 @@ static const uint8_t s_waveform_mem[100] = {
     0x07,
     /* index 0x3C..0x3D: SEQ6 timer long pulse (SNP8 @5.44 ms, SNP_ID_H=1) */
     0x08, 0x81,
-    /* index 0x3E..0x42: SEQ7 notify expand long + 21.76 ms silence + short */
-    0x08, 0x81, 0x08, 0x08, 0x07,
+    /* index 0x3E..0x42: SEQ7 notify expand long + 54.4 ms silence + short */
+    0x08, 0x81, 0x08, 0xA0, 0x07,
 };
 
 _Static_assert(sizeof(s_waveform_mem) == 100, "DA7280 waveform memory is 100 bytes");
@@ -425,17 +482,33 @@ static esp_err_t da7280_update_reg(uint8_t reg, uint8_t mask, uint8_t target)
     if (ret != ESP_OK) return ret;
     if ((before & mask) == target) return ESP_OK;
 
-    ret = da7280_write_reg(reg, (uint8_t)((before & (uint8_t)~mask) | target));
+    const uint8_t value = (uint8_t)((before & (uint8_t)~mask) | target);
+    ret = da7280_write_reg(reg, value);
     if (ret != ESP_OK) return ret;
 
     uint8_t after = 0;
     ret = da7280_read_reg(reg, &after);
     if (ret != ESP_OK) return ret;
     if ((after & mask) != target) {
-        ESP_LOGW(TAG, "reg 0x%02X readback mismatch: want 0x%02X got 0x%02X (mask 0x%02X)",
+        /* 实板看到 P4 单独复位（DA7280 仍带电）后的第一次初始化里，
+         * FRQ_LRA_PER_L(0x0B) 写入返回成功但立即回读仍是旧值，导致整次
+         * 初始化失败并推迟 2 s 重试；第二次初始化即正常。这里针对
+         * 回读不一致做一次有界重写（等待 1 ms 再回读），避免为一次
+         * 瞬时写入/回读不同步付出整个启动反馈延迟。 */
+        ESP_LOGW(TAG, "reg 0x%02X readback mismatch: want 0x%02X got 0x%02X (mask 0x%02X); retrying",
                  (unsigned)reg, (unsigned)target, (unsigned)after,
                  (unsigned)mask);
-        return ESP_ERR_INVALID_RESPONSE;
+        vTaskDelay(pdMS_TO_TICKS(1));
+        ret = da7280_write_reg(reg, value);
+        if (ret != ESP_OK) return ret;
+        ret = da7280_read_reg(reg, &after);
+        if (ret != ESP_OK) return ret;
+        if ((after & mask) != target) {
+            ESP_LOGW(TAG, "reg 0x%02X readback still mismatched: want 0x%02X got 0x%02X (mask 0x%02X)",
+                     (unsigned)reg, (unsigned)target, (unsigned)after,
+                     (unsigned)mask);
+            return ESP_ERR_INVALID_RESPONSE;
+        }
     }
     return ESP_OK;
 }
@@ -564,8 +637,18 @@ static esp_err_t da7280_init_device(void)
     ret = da7280_write_reg(DA7280_REG_TOP_CTL1, DA7280_OP_MODE_RTWM);
     if (ret != ESP_OK) return ret;
 
-    ESP_LOGI(TAG, "DA7280 ready: rev=0x%02X, LRA NFP-ELV081530 176Hz/0.936Vrms/1.685Vp/187.2mA",
-             (unsigned)rev);
+    ESP_LOGI(TAG, "DA7280 ready: rev=0x%02X, motor=%s (f0=%u Hz)",
+             (unsigned)rev, HAPTIC_MOTOR_PROFILE_NAME,
+             (unsigned)HAPTIC_MOTOR_NOMINAL_HZ);
+    ESP_LOGI(TAG, "Motor cfg: NOMMAX=0x%02X (%u mVrms) ABSMAX=0x%02X (%u mVp) "
+             "IMAX=0x%02X (%u mAp) LRA_PER=0x%02X/0x%02X",
+             (unsigned)HAPTIC_ACTUATOR_NOMMAX,
+             ((unsigned)HAPTIC_ACTUATOR_NOMMAX * 234U) / 10U,
+             (unsigned)HAPTIC_ACTUATOR_ABSMAX,
+             ((unsigned)HAPTIC_ACTUATOR_ABSMAX * 234U) / 10U,
+             (unsigned)HAPTIC_ACTUATOR_IMAX,
+             (72U * ((unsigned)HAPTIC_ACTUATOR_IMAX + 4U)) / 10U,
+             (unsigned)HAPTIC_LRA_PER_H, (unsigned)HAPTIC_LRA_PER_L);
     ESP_LOGI(TAG, "Experiment: RAPID_STOP_EN=%d (CFG1=0x%02X) RAPID_STOP_LIM=%d",
              HAPTIC_TEST_RAPID_STOP_EN, HAPTIC_TOP_CFG1_VALUE,
              HAPTIC_TEST_RAPID_STOP_LIM);
@@ -656,6 +739,10 @@ static void haptic_diag_dump_state(uint8_t seq, uint8_t step, uint32_t elapsed_m
     uint8_t avrl = diag_get(DA7280_REG_LRA_AVR_L, &ok);
     uint8_t adch = diag_get(DA7280_REG_ADC_DATA_H1, &ok);
     uint8_t adcl = diag_get(DA7280_REG_ADC_DATA_L1, &ok);
+    uint8_t imph = diag_get(DA7280_REG_CALIB_IMP_H, &ok);
+    uint8_t impl = diag_get(DA7280_REG_CALIB_IMP_L, &ok);
+    uint8_t v2ih = diag_get(DA7280_REG_CALIB_V2I_H, &ok);
+    uint8_t v2il = diag_get(DA7280_REG_CALIB_V2I_L, &ok);
 
     uint32_t act_cnt = ((uint32_t)acth << 7) | (uint32_t)(actl & 0x7FU);
     uint32_t avr_cnt = ((uint32_t)avrh << 7) | (uint32_t)(avrl & 0x7FU);
@@ -664,7 +751,15 @@ static void haptic_diag_dump_state(uint8_t seq, uint8_t step, uint32_t elapsed_m
     uint32_t avr_hz10 = avr_cnt
         ? (uint32_t)(10000000000.0 / (1333.32 * (double)avr_cnt) + 0.5) : 0U;
     uint32_t vdd_raw = (uint32_t)adch * 128U + (uint32_t)(adcl & 0x7FU);
-    uint32_t vdd_mv = vdd_raw * 1831U / 10U;
+    /* 手册 §5.7.13 / 表 58-59：VDD(mV) = (ADC_VDD_H×128 + ADC_VDD_L[6:0])
+     * × 0.1831。旧诊断按 ×183.1 算成 3314.842 V，放大 1000 倍；改用
+     * raw×1831/10000 得到 mV，再由下面的日志按 x.xxx V 输出
+     * （实测 raw=0x8D/0x38 → 18104 → 3314 mV ≈ 3.314 V）。 */
+    uint32_t vdd_mv = vdd_raw * 1831U / 10000U;
+    /* 5.7.3：首个半周期自动测得的阻抗和更新后的 V2I_FACTOR，用于确认
+     * 新马达的 8 Ω 阻抗已被芯片正确识别（阻抗单位 Ω = raw × 0.0625）。 */
+    uint32_t imp_raw = (uint32_t)imph * 4U + (uint32_t)(impl & 0x03U);
+    uint32_t imp_c100 = imp_raw * 625U / 100U;
 
     ESP_LOGI(TAG, "DIAG seq=%u step=%u +%ums ok=%d: IRQ1=%02X WARN=%02X "
              "SEQDIAG=%02X STA1=%02X STA2=%02X ACTF=%02X",
@@ -677,6 +772,9 @@ static void haptic_diag_dump_state(uint8_t seq, uint8_t step, uint32_t elapsed_m
              (unsigned)(avr_hz10 / 10U), (unsigned)(avr_hz10 % 10U),
              (unsigned)(vdd_mv / 1000U), (unsigned)(vdd_mv % 1000U),
              adch, adcl);
+    ESP_LOGI(TAG, "DIAG cal: IMP=%02X/%02X (%u.%02u ohm) V2I=%02X%02X",
+             imph, impl, (unsigned)(imp_c100 / 100U),
+             (unsigned)(imp_c100 % 100U), v2ih, v2il);
 }
 
 static const uint16_t s_diag_sched_click_down[] = {5, 25, 0xFFFFU};
@@ -684,7 +782,7 @@ static const uint16_t s_diag_sched_click_up[]   = {4, 22, 0xFFFFU};
 static const uint16_t s_diag_sched_switch[]     = {20, 70, 125, 155, 0xFFFFU};
 static const uint16_t s_diag_sched_power[]      = {30, 90, 170, 235, 0xFFFFU};
 static const uint16_t s_diag_sched_ratchet[]    = {4, 22, 0xFFFFU};
-static const uint16_t s_diag_sched_notify[]     = {20, 180, 230, 0xFFFFU};
+static const uint16_t s_diag_sched_notify[]     = {20, 180, 235, 260, 0xFFFFU};
 static const uint16_t s_diag_sched_short[]      = {4, 26, 0xFFFFU};
 static const uint16_t s_diag_sched_long[]       = {30, 100, 180, 0xFFFFU};
 static const uint16_t *const s_diag_sched[] = {
