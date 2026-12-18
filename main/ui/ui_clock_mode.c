@@ -4,7 +4,7 @@
  *        倒计时滚动数字/环形滑盘动画以及通知栏同步。
  *
  * 层级：
- *   s_page（460x460 不透明深色背景，EVENT_BUBBLE 到主屏幕）
+ *   s_page（460x460 半透明深色遮罩背景，透出自定义壁纸；EVENT_BUBBLE 到主屏幕）
  *     ├─ s_pomo_page（x=0 默认；环形刻度盘 + 滚动 MM:SS + 提示）
  *     └─ s_alarm_page（x=460 占位；闹钟图标 + “功能开发中”）
  * 两个子页横向排列，由 ui_manager 的手势识别调用 show_page() 做水平
@@ -71,6 +71,13 @@
 
 /** 棘轮震动最短间隔：与时钟设置滚轮/声光条一致，避免快速甩动连成嗡嗡声。 */
 #define POMO_RATCHET_MIN_INTERVAL_MS 30U
+/**
+ * 时钟模式页面深色背景遮罩的不透明度：
+ * 页面背景色仍为 UI_COLOR_PAGE_BG_DARK，但以半透明覆盖在固定壁纸层之上，
+ * 既保留自定义背景图可见，又为白色文字/圆环/日期提供足够对比度。
+ * 数值越大越不透明（越利于可读性）；当前 LV_OPA_70 约 70% 遮罩。
+ */
+#define CLOCK_PAGE_BG_OPA          LV_OPA_70
 /** 轮询后台快照与通知栏同步的周期（只读 RAM 快照，不访问 I2C/SD）。 */
 #define POMO_UI_POLL_MS            100
 
@@ -866,6 +873,10 @@ static void pomodoro_page_build(lv_obj_t *panel)
 
     const lv_coord_t cx = cw / 2;
     const lv_coord_t cy = ch / 2;
+    /* knob 在 s_pomo_page 中居中定位（与 lv_obj_center 一致）；档位文字
+     * 改挂到全屏 panel 上计算绝对坐标，避免被 knob 的 322x322 边界裁剪。 */
+    const lv_coord_t knob_x = (UI_HOR_RES - (lv_coord_t)knob_side) / 2;
+    const lv_coord_t knob_y = (UI_VER_RES - (lv_coord_t)knob_side) / 2;
     lv_coord_t Rtick = (cw < ch ? cw : ch) / 2 - POMO_TICK_INSET;
     if (Rtick < 6) Rtick = 6;
     const lv_coord_t Rlbl = Rtick + POMO_LBL_GAP;
@@ -891,7 +902,12 @@ static void pomodoro_page_build(lv_obj_t *panel)
 
         const lv_coord_t lx = scale_pml_round(s_slot_sin_pml[i], Rlbl);
         const lv_coord_t ly = -scale_pml_round(s_slot_cos_pml[i], Rlbl);
-        lv_obj_t *lb = lv_label_create(knob);
+        /* 档位文字作为 panel 的子对象（而不是 knob 的子对象）：
+         * 左侧 “45m” 在圆盘左缘处标签框会伸到 knob 坐标 x<0，本 LVGL
+         * 构建的裁剪区以对象 bounds 为准，会裁掉首字符 “4” 只剩 “5m”。
+         * 挂到全屏 panel 并按 knob 居中偏移换算坐标后不再被 knob 裁剪，
+         * 视觉位置与原设计完全一致；非点击且 EVENT_BUBBLE 到主屏幕。 */
+        lv_obj_t *lb = lv_label_create(panel);
         lv_label_set_text(lb, slot_labels[i]);
         lv_obj_set_style_text_color(lb, UI_COLOR_TEXT_CAPTION, LV_PART_MAIN);
         lv_obj_set_style_text_font(lb, &lv_font_montserrat_14, LV_PART_MAIN);
@@ -900,7 +916,7 @@ static void pomodoro_page_build(lv_obj_t *panel)
         lv_obj_set_height(lb, lv_font_get_line_height(&lv_font_montserrat_14));
         lv_coord_t dx = -18;
         if (i == 1) dx += 8; /* 1m 稍向右偏，避免贴近圆环 */
-        lv_obj_set_pos(lb, cx + lx + dx, cy + ly - 10);
+        lv_obj_set_pos(lb, knob_x + cx + lx + dx, knob_y + cy + ly - 10);
         lv_obj_add_flag(lb, LV_OBJ_FLAG_EVENT_BUBBLE);
         lv_obj_remove_flag(lb, LV_OBJ_FLAG_CLICKABLE);
     }
@@ -1085,10 +1101,12 @@ void ui_clock_mode_create(lv_obj_t *parent)
     s_page = lv_obj_create(parent);
     lv_obj_set_size(s_page, UI_HOR_RES, UI_VER_RES);
     lv_obj_set_pos(s_page, 0, 0);
-    /* 不透明深色背景：与时钟设置/设置子页一致，避免浅色壁纸影响时间
-     * 可读性；不改变固定壁纸层或其它模式页的透明策略。 */
+    /* 背景：保留原页面深色底 UI_COLOR_PAGE_BG_DARK，但设为 CLOCK_PAGE_BG_OPA
+     * 半透明覆盖在固定壁纸层之上，透出自定义背景图的同时提高文字/圆环
+     * 可读性（原纯色不透明 -> 现在约 70% 深色遮罩）。番茄钟和闹钟主页面
+     * 透明共享这一背景与同一张壁纸；闹钟编辑子页使用自己的深色不透明底。 */
     lv_obj_set_style_bg_color(s_page, UI_COLOR_PAGE_BG_DARK, 0);
-    lv_obj_set_style_bg_opa(s_page, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_opa(s_page, CLOCK_PAGE_BG_OPA, 0);
     lv_obj_set_style_border_width(s_page, 0, 0);
     lv_obj_set_style_radius(s_page, 0, 0);
     lv_obj_set_style_pad_all(s_page, 0, 0);

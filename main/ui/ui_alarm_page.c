@@ -3,7 +3,7 @@
  * @brief 闹钟子页实现：实时时钟 + 5 个闹钟槽列表 + 全屏编辑子页。
  *
  * 交互与风格约定（按当前项目统一规范）：
- * - 顶部实时 HH:MM:SS 使用与番茄钟相同的 48px 滚动数字（12 行 strip，
+ * - 顶部实时 HH:MM:SS 使用 48px 递增循环滚动数字（两轮 0..9，
  *   380ms 基础 + 95ms/格，上限 2200ms），文字纯白；
  * - 列表行：项目统一深灰卡片 UI_COLOR_LIST_ROW_BG；
  *   * 开关为项目统一样式（关闭深灰轨道，打开白色轨道+深色旋钮），
@@ -38,8 +38,8 @@
 #define ALR_TIME_ANIM_BASE_MS       380
 #define ALR_TIME_ANIM_PER_SLOT_MS   95
 #define ALR_TIME_ANIM_MAX_MS        2200
-/** strip 行数与番茄钟一致：'-',0,9..1,重复0（用于 1→0 单步回绕）。 */
-#define ALR_STRIP_LAST_ROW          11
+/** strip 行：行 0 为 '-'，行 1..20 为两轮完整的 0..9（递增循环滚动）。 */
+#define ALR_STRIP_LAST_ROW          20
 /** 距上次刷新超过该时间（页面/锁屏隐藏后回来）直接对齐时间，不做长动画。 */
 #define ALR_SNAP_GAP_MS             1500U
 
@@ -76,7 +76,18 @@
 #define ROLLER_TICK_MIN_INTERVAL_MS 30U
 #define ROLLER_SNAP_TIMEOUT_MS      350U
 
-/* ======================== 滚动数字结构/状态 ======================== */
+/* ======================== 滚动数字结构/状态 ========================
+ * 实时时钟每秒钟的数字只会 +1（0→1→…→9→0 循环）。旧实现把 12 行数字
+ * 按“0,9,8..1,0”排列，并在环形索引上取最短步数：0→1 会只花 1 步时间
+ * 却跨过 9 个物理行，看起来就是快速反向滚过多个数字。
+ * 新实现为每个数字列准备两轮完整的 0..9 顺序（行 0 为占位 '-'，行
+ * 1..20 为 0..9,0..9..9）：
+ *   - 任意数字变化都按“递增方向”在行上向后滚动：(new-old+10)%10 行；
+ *     0→1 只滚 1 行，9→0 滚到下一轮的 0 也只滚 1 行，随后无动画瞬移
+ *     回第一轮的同一数字（画面完全相同看不出跳变）。
+ *   - 多个数字跨度（例如 5→8）也按 0-9 逐个循环滚动，不反向跳跃。
+ *   - 显示 '-' 时回到第 0 行；进入/离开数字时按经过的行数计算动画时长。
+ * 行 r 显示在视口时 strip y = -r * sh；数字 d 的规范行 = 1 + d。 */
 typedef struct {
     lv_obj_t *viewport;
     lv_obj_t *strip;
@@ -127,36 +138,21 @@ static const char *const s_wd_cn_rtc[7] = {
     "周天", "周一", "周二", "周三", "周四", "周五", "周六",
 };
 
-/* ======================== 滚动数字（与番茄钟/示例一致） ======================== */
-static uint8_t alr_digit_to_slot(int8_t d)
+/* ======================== 滚动数字（递增方向循环 0..9） ======================== */
+/** 行号 -> 数字：行 0 为占位 '-'(-1)，行 1..20 为 (row-1)%10（两轮 0..9）。 */
+static int8_t alr_row_digit(int32_t row)
 {
-    if (d < 0) return 0;
-    if (d > 9) d = 9;
-    if (d == 0) return 1u;
-    return (uint8_t)(11u - (uint8_t)d);
+    if (row <= 0) return -1;
+    if (row > ALR_STRIP_LAST_ROW) row = ALR_STRIP_LAST_ROW;
+    return (int8_t)((row - 1) % 10);
 }
 
-static int8_t alr_ring_idx_from_slot(uint8_t s)
+/** 数字 d 的规范行（第一轮，行 1..10）；'-' 为行 0。 */
+static int32_t alr_digit_row(int8_t digit)
 {
-    if (s == 0u || s > 11u) return -1;
-    if (s == 11u) return 0;
-    return (int8_t)(s - 1u);
-}
-
-static uint8_t alr_ring_step_fwd_slot(uint8_t s)
-{
-    if (s == 0u) return s;
-    if (s == 10u) return 11u;
-    if (s == 11u) return 2u;
-    return (uint8_t)(s + 1u);
-}
-
-static uint8_t alr_ring_step_back_slot(uint8_t s)
-{
-    if (s == 0u) return 0u;
-    if (s == 1u) return 10u;
-    if (s == 2u) return 1u;
-    return (uint8_t)(s - 1u);
+    if (digit < 0) return 0;
+    if (digit > 9) digit = 9;
+    return 1 + (int32_t)digit;
 }
 
 static lv_coord_t alr_slot_height(void)
@@ -164,55 +160,27 @@ static lv_coord_t alr_slot_height(void)
     return lv_font_get_line_height(ALR_FONT) + ALR_SLOT_PAD * 2;
 }
 
-static lv_coord_t alr_strip_y_for_slot(uint8_t s)
+static lv_coord_t alr_strip_y_for_row(int32_t row)
 {
-    const lv_coord_t sh = alr_slot_height();
-    return (lv_coord_t)(-((int32_t)ALR_STRIP_LAST_ROW - (int32_t)s) *
-                        (int32_t)sh);
+    return (lv_coord_t)(-(int32_t)row * (int32_t)alr_slot_height());
 }
 
-static void alr_sync_shown_from_geom(alr_roll_digit_t *r)
+/**
+ * 动画被打断（新目标到来）时，按 strip 当前实际位置落到最近整数行，
+ * 求出该行显示的数字，并瞬移回该数字的规范行（同一数字，画面无跳变）。
+ */
+static int8_t alr_resync_to_canonical_row(alr_roll_digit_t *r)
 {
-    if (!r->strip) return;
+    if (!r->strip || !lv_obj_is_valid(r->strip)) return r->shown_digit;
     const lv_coord_t sh = alr_slot_height();
-    const lv_coord_t y = lv_obj_get_y(r->strip);
-    int32_t k;
-    if (y <= 0) {
-        k = ALR_STRIP_LAST_ROW -
-            (int32_t)(((int32_t)(-y) + (int32_t)sh / 2) / (int32_t)sh);
-    } else {
-        k = ALR_STRIP_LAST_ROW -
-            (int32_t)(((int32_t)y + (int32_t)sh / 2) / (int32_t)sh);
-    }
-    if (k < 0) k = 0;
-    if (k > ALR_STRIP_LAST_ROW) k = ALR_STRIP_LAST_ROW;
-    if (k == 0) r->shown_digit = -1;
-    else if (k == 1 || k == 11) r->shown_digit = 0;
-    else r->shown_digit = (int8_t)(11 - k);
-}
-
-static void alr_resync_after_cut(alr_roll_digit_t *r)
-{
-    if (!r->strip || !lv_obj_is_valid(r->strip)) return;
-    const lv_coord_t y = lv_obj_get_y(r->strip);
-    lv_coord_t best_d = LV_COORD_MAX;
-    uint8_t nearest_s = 0;
-    for (uint8_t s = 0; s <= ALR_STRIP_LAST_ROW; s++) {
-        const lv_coord_t sy = alr_strip_y_for_slot(s);
-        lv_coord_t d = y - sy;
-        if (d < 0) d = (lv_coord_t)(-d);
-        if (d < best_d) {
-            best_d = d;
-            nearest_s = s;
-        }
-    }
-    int8_t digit;
-    if (nearest_s == 0u) digit = -1;
-    else if (nearest_s == 1u || nearest_s == 11u) digit = 0;
-    else digit = (int8_t)(11 - (int32_t)nearest_s);
+    const int32_t y = (int32_t)lv_obj_get_y(r->strip);
+    int32_t row = (-y + (int32_t)sh / 2) / (int32_t)sh;
+    if (row < 0) row = 0;
+    if (row > ALR_STRIP_LAST_ROW) row = ALR_STRIP_LAST_ROW;
+    const int8_t digit = alr_row_digit(row);
     r->shown_digit = digit;
-    lv_obj_set_y(r->strip, alr_strip_y_for_slot(alr_digit_to_slot(digit)));
-    alr_sync_shown_from_geom(r);
+    lv_obj_set_y(r->strip, alr_strip_y_for_row(alr_digit_row(digit)));
+    return digit;
 }
 
 static void alr_anim_y(void *var, int32_t v)
@@ -223,24 +191,17 @@ static void alr_anim_y(void *var, int32_t v)
 static void alr_anim_ready(lv_anim_t *anim)
 {
     alr_roll_digit_t *rd = (alr_roll_digit_t *)lv_anim_get_user_data(anim);
-    if (rd && rd->strip && lv_obj_is_valid(rd->strip)) {
-        rd->shown_digit = rd->target_digit;
-        if (lv_obj_get_y(rd->strip) == alr_strip_y_for_slot(11)) {
-            lv_obj_set_y(rd->strip, alr_strip_y_for_slot(1));
-        }
-    }
+    if (!rd || !rd->strip || !lv_obj_is_valid(rd->strip)) return;
+    rd->shown_digit = rd->target_digit;
+    /* 落在第二轮（或重复行）的同一数字上：无动画瞬移回第一轮规范行，
+     * 两行画面完全相同，因此看不出跳变。 */
+    lv_obj_set_y(rd->strip, alr_strip_y_for_row(alr_digit_row(rd->target_digit)));
 }
 
-static uint32_t alr_anim_duration_ms(uint8_t from_slot, uint8_t to_slot,
-                                     int ring_steps)
+static uint32_t alr_anim_duration_ms(uint32_t steps)
 {
-    int dist = (int)to_slot - (int)from_slot;
-    if (dist < 0) dist = -dist;
-    if (from_slot != 0u && to_slot != 0u && ring_steps >= 0) {
-        dist = ring_steps;
-    }
     uint32_t ms = ALR_TIME_ANIM_BASE_MS +
-                  (uint32_t)dist * ALR_TIME_ANIM_PER_SLOT_MS;
+                  steps * ALR_TIME_ANIM_PER_SLOT_MS;
     if (ms > ALR_TIME_ANIM_MAX_MS) ms = ALR_TIME_ANIM_MAX_MS;
     return ms;
 }
@@ -276,15 +237,18 @@ static void alr_build_digit(alr_roll_digit_t *r, lv_obj_t *parent,
     lv_obj_set_style_bg_opa(r->strip, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_border_width(r->strip, 0, LV_PART_MAIN);
     lv_obj_set_style_pad_all(r->strip, 0, LV_PART_MAIN);
-    lv_obj_set_pos(r->strip, 0, alr_strip_y_for_slot(0));
+    lv_obj_set_pos(r->strip, 0, alr_strip_y_for_row(0));
 
-    static const char *const sym[] = {
-        "-", "0", "9", "8", "7", "6", "5", "4", "3", "2", "1", "0",
-    };
-    for (int i = 0; i < (int)(sizeof(sym) / sizeof(sym[0])); i++) {
+    /* 行 0 = '-'；行 1..20 = 0,1..9,0,1..9（两轮递增循环，支持 0→1
+     * 只滚一行、9→0 刚好滚到下一轮的 0）。 */
+    for (int i = 0; i <= ALR_STRIP_LAST_ROW; ++i) {
+        char sym[2];
+        if (i == 0) sym[0] = '-';
+        else sym[0] = (char)('0' + ((i - 1) % 10));
+        sym[1] = '\0';
         lv_obj_t *lb = lv_label_create(r->strip);
         lv_obj_remove_flag(lb, LV_OBJ_FLAG_CLICKABLE);
-        lv_label_set_text(lb, sym[i]);
+        lv_label_set_text(lb, sym);
         lv_label_set_long_mode(lb, LV_LABEL_LONG_CLIP);
         lv_obj_set_style_text_font(lb, ALR_FONT, LV_PART_MAIN);
         lv_obj_set_style_text_color(lb, UI_COLOR_TEXT, LV_PART_MAIN);
@@ -292,7 +256,7 @@ static void alr_build_digit(alr_roll_digit_t *r, lv_obj_t *parent,
         lv_obj_set_style_text_align(lb, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
         lv_obj_set_style_text_letter_space(lb, 1, LV_PART_MAIN);
         lv_obj_set_size(lb, col_w, sh);
-        lv_obj_set_pos(lb, 0, (ALR_STRIP_LAST_ROW - i) * sh);
+        lv_obj_set_pos(lb, 0, i * sh);
     }
 }
 
@@ -302,7 +266,7 @@ static void alr_roll_set_immediate(alr_roll_digit_t *r, int8_t digit)
     lv_anim_delete(r->strip, alr_anim_y);
     r->shown_digit = digit;
     r->target_digit = digit;
-    lv_obj_set_y(r->strip, alr_strip_y_for_slot(alr_digit_to_slot(digit)));
+    lv_obj_set_y(r->strip, alr_strip_y_for_row(alr_digit_row(digit)));
 }
 
 static void alr_roll_to(alr_roll_digit_t *r, int8_t new_digit, bool animate)
@@ -312,42 +276,50 @@ static void alr_roll_to(alr_roll_digit_t *r, int8_t new_digit, bool animate)
         alr_roll_set_immediate(r, new_digit);
         return;
     }
+    if (r->shown_digit == new_digit && r->target_digit == new_digit) return;
+
     r->target_digit = new_digit;
     lv_anim_delete(r->strip, alr_anim_y);
-    alr_resync_after_cut(r);
+    const int8_t from_digit = alr_resync_to_canonical_row(r);
+    if (from_digit == new_digit) {
+        r->shown_digit = new_digit;
+        r->target_digit = new_digit;
+        lv_obj_set_y(r->strip, alr_strip_y_for_row(alr_digit_row(new_digit)));
+        return;
+    }
 
-    const uint8_t from_slot = alr_digit_to_slot(r->shown_digit);
-    const uint8_t to_slot = alr_digit_to_slot(new_digit);
-    if (from_slot == to_slot) return;
-
-    const lv_coord_t y_from = alr_strip_y_for_slot(from_slot);
-    lv_coord_t y_to = alr_strip_y_for_slot(to_slot);
-    int ring_steps = -1;
-    if (from_slot != 0u && to_slot != 0u) {
-        const int8_t rf = alr_ring_idx_from_slot(from_slot);
-        const int8_t rt = alr_ring_idx_from_slot(to_slot);
-        if (rf >= 0 && rt >= 0) {
-            const int step_fwd = (int)((rt - rf + 10) % 10);
-            const int step_back = (int)((rf - rt + 10) % 10);
-            ring_steps = step_fwd <= step_back ? step_fwd : step_back;
-            uint8_t s = from_slot;
-            if (step_fwd <= step_back) {
-                for (int k = 0; k < ring_steps; k++)
-                    s = alr_ring_step_fwd_slot(s);
-            } else {
-                for (int k = 0; k < ring_steps; k++)
-                    s = alr_ring_step_back_slot(s);
-            }
-            y_to = alr_strip_y_for_slot(s);
+    const int32_t from_row = alr_digit_row(from_digit);
+    int32_t to_row;
+    uint32_t steps;
+    if (from_digit < 0) {
+        /* '-' -> 数字：从行 0 顺序滚到目标数字规范行（经过 0..d）。 */
+        to_row = alr_digit_row(new_digit);
+        steps = (uint32_t)(to_row - from_row);
+    } else if (new_digit < 0) {
+        /* 数字 -> '-'（仅时钟失效时）：反向滚回占位行。 */
+        to_row = 0;
+        steps = (uint32_t)from_row;
+    } else {
+        /* 0..9 递增循环：只朝数字变大的方向滚动，差值取模 10。
+         * 0→1 = 1 行；9→0 滚到下一轮的 0 = 1 行；5→8 = 3 行。 */
+        steps = (uint32_t)((new_digit - from_digit + 10) % 10);
+        if (steps == 0U) {
+            r->shown_digit = new_digit;
+            r->target_digit = new_digit;
+            lv_obj_set_y(r->strip, alr_strip_y_for_row(from_row));
+            return;
         }
+        to_row = from_row + (int32_t)steps;
+        /* 两轮完整 0..9 保证最大 10+9=19 <= ALR_STRIP_LAST_ROW(20)。 */
     }
 
     lv_anim_t a;
     lv_anim_init(&a);
     lv_anim_set_var(&a, r->strip);
     lv_anim_set_exec_cb(&a, alr_anim_y);
-    lv_anim_set_values(&a, y_from, y_to);
-    lv_anim_set_duration(&a, alr_anim_duration_ms(from_slot, to_slot, ring_steps));
+    lv_anim_set_values(&a, alr_strip_y_for_row(from_row),
+                       alr_strip_y_for_row(to_row));
+    lv_anim_set_duration(&a, alr_anim_duration_ms(steps));
     lv_anim_set_path_cb(&a, lv_anim_path_ease_out);
     lv_anim_set_completed_cb(&a, alr_anim_ready);
     lv_anim_set_user_data(&a, r);
@@ -976,6 +948,9 @@ static void build_edit_page(lv_obj_t *parent)
     s_edit_page = lv_obj_create(parent);
     lv_obj_set_size(s_edit_page, UI_HOR_RES, UI_VER_RES);
     lv_obj_set_pos(s_edit_page, UI_HOR_RES, 0);
+    /* 编辑子页使用原页面深色不透明背景：完全覆盖下层的闹钟实时时钟/
+     * 列表页，避免透明背景导致两页内容混叠；也保证滚轮与星期按键上
+     * 文字的对比度。番茄钟/闹钟两个主页面继续使用自定义壁纸。 */
     lv_obj_set_style_bg_color(s_edit_page, UI_COLOR_PAGE_BG_DARK, 0);
     lv_obj_set_style_bg_opa(s_edit_page, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s_edit_page, 0, 0);
