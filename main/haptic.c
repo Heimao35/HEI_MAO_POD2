@@ -23,9 +23,11 @@
  *   波形内存的包络均按时间（ms）定义，暂由两颗马达共用；RAPID_STOP_LIM
  *   也是共用调参值，后续按新马达诊断结果单独调教。
  * - 所有波形都采用 FREQ_TRACK_EN + Active Acceleration + Rapid Stop；
- *   数据格式为 unsigned 0..15（TOP_CFG2.MEM_DATA_SIGNED=0）。176 Hz 下
- *   3 个半周期约 8.52 ms，点击/开关落位脉冲约 12.24 ms，Rapid Stop
- *   才会生效。另有一段约 206.72 ms 的三段渐强长震动用于开机/关机。
+ *   数据格式为 unsigned 0..15（TOP_CFG2.MEM_DATA_SIGNED=0）。点击按下
+ *   （SNP1）为满幅 10.88 ms 短促强脉冲，>140 Hz 下 3 个半周期约
+ *   10.71 ms，可使 Rapid Stop 生效；抬起（SNP2）为较低幅度的 6.8 ms
+ *   短脉冲，明显轻于按下。另有一段约 206.72 ms 的三段渐强长震动用于
+ *   开机/关机。
  */
 
 #include "haptic.h"
@@ -265,19 +267,26 @@ static const char *TAG = "haptic";
  * 每个 PWL 字节：bit7=RMP(1 ramp/0 step)，bits6:4=TIME(时基数-1)，
  * bits3:0=AMP(加速度使能时为无符号 0..15，15=100%)。
  *
- * 下降沿拉长实验（保持总时长、把保持段缩 1 tb 换给下降沿）已实测：
- * 手感反而变散、冲击力变弱、杂音增大，故已撤回，恢复为原来的保持/下降
- * 比例。当前保留的较优组合是 ABSMAX=0x38、RAPID_STOP_LIM=7 + 原波形。
+ * 下降沿拉长实验：历史版本曾在旧马达/旧波形上把保持段缩短 1 tb、
+ * 下降沿加长 1 tb，当时主观手感变散、冲击变弱、杂音增大而撤回。本次按
+ * 用户明确要求在新按下波形上再次尝试这一分配（保持 4→3 tb、下降
+ * 2→3 tb），总时长仍保持 10.88 ms；若实机觉得变散，可把 SNP1 后两字节
+ * 改回 0x3F, 0x90（上升段 0x9F 不变）恢复原比例。
  *
- * Snippet 1 —— 点击按下 / 开关落位：较重/较实 (~12.24 ms，100%)
- *   ramp 0→15 over 2 tb  (0x9F)
- *   step hold 15 for 5 tb (0x4F)
- *   ramp 15→0 over 2 tb   (0x90)
- *   176 Hz 下 3 个半周期约 8.52 ms，12.24 ms 可触发 Rapid Stop。
- * Snippet 2 —— 点击松开：较轻 (~10.88 ms，AMP 12≈80%，约 0.75 Vrms)
- *   ramp 0→12 over 1 tb   (0x8C)
- *   step hold 12 for 6 tb (0x5C)
- *   ramp 12→0 over 1 tb   (0x80)
+ * Snippet 1 —— 点击按下 / 开关落位：短促、有力（10.88 ms，AMP 15=100%）
+ *   ramp 0→15 over 2 tb   (0x9F，2.72 ms，保持不变)
+ *   step hold 15 for 3 tb (0x2F，4.08 ms，原 4 tb 缩短 1 tb)
+ *   ramp 15→0 over 3 tb   (0xA0，4.08 ms，原 2 tb 延长 1 tb)
+ *   总 2+3+3=8 tb × 1.36 ms = 10.88 ms，上升沿、峰值和总时长都不变，
+ *   只把保持段缩短、下降段延长。新马达 140 Hz 下 3 个半周期约
+ *   10.71 ms，10.88 ms 仍刚超过该阈值，Rapid Stop 可生效；旧 176 Hz
+ *   余量更大。
+ * Snippet 2 —— 点击抬起：较轻但同样短促（6.8 ms，AMP 8≈53%）
+ *   ramp 0→8 over 1 tb (0x88，1.36 ms)
+ *   step hold 8 for 3 tb (0x28，4.08 ms)
+ *   ramp 8→0 over 1 tb (0x80，1.36 ms)
+ *   总 1+3+1=5 tb × 1.36 ms = 6.8 ms。上升比按下更快、峰值约为按下
+ *   的 53%、持续时间更短，抬起回弹明显轻于按下且干净利落。
  * Snippet 3 —— 开关起始：轻拨动 (~5.44 ms，AMP 13≈87%，约 0.81 Vrms)
  *   ramp 0→13 over 1 tb   (0x8D)
  *   step hold 13 for 2 tb (0x1D)
@@ -328,9 +337,9 @@ static const char *TAG = "haptic";
  *            Byte1=0x08(COMMAND_TYPE=0, GAIN=0, TIMEBASE=01, SNP=0)
  *            Byte2=0xC8(COMMAND_TYPE=1, SNP_ID_LOOP=9 → 10 次)
  *            10 × 2 × 5.44 ms = 108.8 ms
- *   frame 2: 复用 SNP1，fast 1.36 ms → 0x01（落位脉冲 12.24 ms）
+ *   frame 2: 复用 SNP1，fast 1.36 ms → 0x01（落位脉冲 10.88 ms）
  *   起始 5.44 ms + 静音 108.8 ms 后开始落位脉冲，落位脉冲中心约
- *   120.4 ms，加上 I2C/worker 触发延迟正好落在 120 ms 动画末尾附近。
+ *   119.7 ms，加上 I2C/worker 触发延迟正好落在 120 ms 动画末尾附近。
  * Sequence 3 —— 开机/关机长震动：三段“中—强—中”渐强波形，约 206.72 ms
  *   frame 0: SNP4，5.44 ms 时基 → 0x0C（48.96 ms）
  *   frame 1: 静音 SNP0，5.44 ms 时基，循环 2 次 → 0x08,0x88（21.76 ms）
@@ -369,10 +378,11 @@ static const uint8_t s_waveform_mem[100] = {
     0x14, 0x17, 0x1A, 0x1D, 0x20, 0x23, 0x27, 0x2C,
     /* sequence end pointers: SEQ0..SEQ7 */
     0x2D, 0x2E, 0x32, 0x39, 0x3A, 0x3B, 0x3D, 0x42,
-    /* index 0x12..0x14: SNP1 click-down / switch-end (12.24 ms) */
-    0xAC, 0x4C, 0x90,
-    /* index 0x15..0x17: SNP2 click-up (AMP 12) */
-    0x86, 0x56, 0x80,
+    /* index 0x12..0x14: SNP1 click-down / switch-end (AMP 15, 10.88 ms:
+     * ramp 2 tb unchanged, hold 3 tb, release ramp 3 tb) */
+    0x9D, 0x2D, 0xA0,
+    /* index 0x15..0x17: SNP2 click-up (AMP 8, 6.8 ms) */
+    0x88, 0x28, 0x80,
     /* index 0x18..0x1A: SNP3 switch-start (AMP 13) */
     0x8D, 0x1D, 0x80,
     /* index 0x1B..0x1D: SNP4 long swell A (AMP 12 @5.44 ms) */
