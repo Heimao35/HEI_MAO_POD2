@@ -51,7 +51,7 @@ typedef struct {
 } video_page_t;
 
 /**
- * @brief 扫描 MEDIA/video，重建索引。
+ * @brief 扫描 MEDIA/video，在 PSRAM 重建内存索引（不写 SD）。
  * @param cancel 可选的取消标志；锁屏/关机时置位，扫描会尽快退出。
  * @note 调用方必须持有 sd_card_io_lock()。扫描过程中每隔若干目录项
  *       让出 CPU，避免长目录把 LVGL 或音频饿死。

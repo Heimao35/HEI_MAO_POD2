@@ -1076,7 +1076,7 @@ static bool process_one_thumbnail(void)
             } else if (path_ok &&
                        thumb_cache_load(THUMB_CACHE_IMG, path, IMAGE_THUMB_W,
                                         IMAGE_THUMB_H, s_thumb_pixels[slot])) {
-                /* SD 上的小图命中：只需一次 20KB 读，不再解码原图。 */
+                /* PSRAM 缩略图缓存命中：无需再读源 JPEG 或解码原图。 */
                 ok = true;
                 from_cache = true;
             } else {

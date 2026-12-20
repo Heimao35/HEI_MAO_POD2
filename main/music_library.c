@@ -1,5 +1,6 @@
 #include "music_library.h"
 #include "sd_card.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -11,8 +12,13 @@
 #include <errno.h>
 
 #define MUSIC_DIR SD_SYS_DIR "/MUSIC"
-#define INDEX_PATH SD_SYS_DIR "/.hmcache/music.idx"
+/* 曲库元数据全部放在 PSRAM，不再写 SD 卡上的 .hmcache/music.idx。
+ * 每条 music_item_t 1024 B；8192 首约 8 MiB，足够普通曲库且为 PSRAM
+ * 留出余量。达到上限标记 truncated，不写 SD。 */
+#define MUSIC_RAM_MAX_ITEMS 8192U
 static const char *TAG = "music_library";
+static music_item_t *s_items;
+static uint32_t s_capacity;
 static uint32_t s_count;
 static bool s_truncated;
 
@@ -91,34 +97,48 @@ static bool scan_folder(music_item_t *item)
     return sd_card_is_present();
 }
 
-void music_library_reset(void) { s_count = 0; s_truncated = false; }
+void music_library_reset(void)
+{
+    if (s_items) {
+        heap_caps_free(s_items);
+        s_items = NULL;
+    }
+    s_capacity = 0;
+    s_count = 0;
+    s_truncated = false;
+}
 uint32_t music_library_get_count(void) { return s_count; }
 bool music_library_is_truncated(void) { return s_truncated; }
+
+/* 按需扩增 PSRAM 曲目数组；旧数据整体搬到新数组后释放旧块。
+ * 返回 false 表示达到上限或 PSRAM 分配失败，调用方负责标记截断/错误。 */
+static bool music_items_reserve(void)
+{
+    if (s_count < s_capacity) return true;
+    uint32_t cap = s_capacity ? s_capacity * 2U : 64U;
+    if (cap > MUSIC_RAM_MAX_ITEMS) cap = MUSIC_RAM_MAX_ITEMS;
+    if (cap <= s_count) return false;
+    music_item_t *grown = heap_caps_malloc((size_t)cap * sizeof(*grown),
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!grown) {
+        ESP_LOGW(TAG, "Cannot allocate %lu music entries in PSRAM",
+                 (unsigned long)cap);
+        return false;
+    }
+    if (s_items) {
+        memcpy(grown, s_items, (size_t)s_count * sizeof(*grown));
+        heap_caps_free(s_items);
+    }
+    s_items = grown;
+    s_capacity = cap;
+    return true;
+}
 
 esp_err_t music_library_scan(void)
 {
     music_library_reset();
     DIR *dir = opendir(MUSIC_DIR);
     if (!dir) { ESP_LOGW(TAG, "Cannot open %s: errno=%d", MUSIC_DIR, errno); return ESP_FAIL; }
-    /* 首次挂载的目录创建若曾暂时失败，在后台重试时重新确认索引目录。
-     * 不格式化卡，不修改音频；仅使用原有可丢弃缓存目录和索引。 */
-#ifdef _WIN32
-    int mkdir_ret = mkdir(SD_SYS_DIR "/.hmcache"); /* MinGW host regression harness */
-#else
-    int mkdir_ret = mkdir(SD_SYS_DIR "/.hmcache", 0755);
-#endif
-    if (mkdir_ret != 0 && errno != EEXIST) {
-        int saved_errno = errno;
-        ESP_LOGE(TAG, "Cannot create index directory: errno=%d", saved_errno);
-        closedir(dir);
-        return ESP_FAIL;
-    }
-    FILE *index = fopen(INDEX_PATH, "wb");
-    if (!index) {
-        int saved_errno = errno;
-        ESP_LOGE(TAG, "Cannot create bounded disk index: errno=%d", saved_errno);
-        closedir(dir); return ESP_FAIL;
-    }
     struct dirent *e;
     music_item_t item;
     esp_err_t result = ESP_OK;
@@ -137,20 +157,19 @@ esp_err_t music_library_scan(void)
         if (e->d_name[0] == '.' || !is_type(MUSIC_DIR, e, true)) continue;
         memset(&item, 0, sizeof(item));
         if (!copy_name(item.name, e->d_name) || !scan_folder(&item)) continue;
-        if (s_count >= MUSIC_INDEX_MAX_BYTES / sizeof(item)) { s_truncated = true; break; }
-        if (fwrite(&item, sizeof(item), 1, index) != 1) {
-            ESP_LOGW(TAG, "Index write failed at song %lu: errno=%d", (unsigned long)s_count, errno);
-            result = ESP_FAIL;
+        if (s_count >= MUSIC_RAM_MAX_ITEMS) {
+            s_truncated = true;
+            ESP_LOGW(TAG, "Music library reached PSRAM entry limit %u", MUSIC_RAM_MAX_ITEMS);
             break;
         }
-        ++s_count;
-        if (!(s_count % 128)) ESP_LOGI(TAG, "Indexed %lu songs", (unsigned long)s_count);
+        if (!music_items_reserve()) {
+            result = ESP_ERR_NO_MEM;
+            break;
+        }
+        s_items[s_count++] = item;
+        if (!(s_count % 128)) ESP_LOGI(TAG, "Indexed %lu songs in PSRAM", (unsigned long)s_count);
     }
     if (!sd_card_is_present()) result = ESP_ERR_INVALID_STATE;
-    if (fclose(index) != 0) {
-        ESP_LOGW(TAG, "Index close failed: errno=%d", errno);
-        result = ESP_FAIL;
-    }
     closedir(dir);
     if (result != ESP_OK) music_library_reset();
     ESP_LOGI(TAG, "Scan: %lu songs, capped=%d, result=%s", (unsigned long)s_count,
@@ -160,7 +179,7 @@ esp_err_t music_library_scan(void)
 
 static bool valid_item(const music_item_t *item)
 {
-    /* Cache files are disposable, and must never be trusted as path input. */
+    /* 名称来自目录项扫描；仍保留路径字段边界校验，防止后续逻辑误用。 */
     const char *fields[] = {item->name, item->audio, item->cover, item->lyric};
     for (unsigned i = 0; i < 4; ++i) {
         if (!memchr(fields[i], 0, MUSIC_NAME_MAX) || strchr(fields[i], '/') ||
@@ -171,30 +190,23 @@ static bool valid_item(const music_item_t *item)
 
 esp_err_t music_library_get_item(uint32_t index, music_item_t *out)
 {
-    if (!out || index >= s_count) return ESP_ERR_INVALID_ARG;
-    FILE *fp = fopen(INDEX_PATH, "rb");
-    if (!fp) return ESP_FAIL;
-    bool ok = fseek(fp, (long)(index * sizeof(*out)), SEEK_SET) == 0 &&
-              fread(out, sizeof(*out), 1, fp) == 1;
-    fclose(fp);
-    return ok && valid_item(out) ? ESP_OK : ESP_FAIL;
+    if (!out || !s_items || index >= s_count) return ESP_ERR_INVALID_ARG;
+    const music_item_t *item = &s_items[index];
+    if (!valid_item(item)) return ESP_FAIL;
+    *out = *item;
+    return ESP_OK;
 }
 
 esp_err_t music_library_get_page(uint32_t first, music_page_t *out)
 {
-    if (!out || first >= s_count) return ESP_ERR_INVALID_ARG;
+    if (!out || !s_items || first >= s_count) return ESP_ERR_INVALID_ARG;
     memset(out, 0, sizeof(*out));
     out->first = first;
-    FILE *fp = fopen(INDEX_PATH, "rb");
-    if (!fp) return ESP_FAIL;
-    esp_err_t ret = ESP_OK;
-    music_item_t item;
-    if (fseek(fp, (long)(first * sizeof(item)), SEEK_SET) != 0) ret = ESP_FAIL;
-    /* One open/seek per page, then sequential reads; no per-row FAT chain walk. */
-    for (uint32_t i = first; ret == ESP_OK && i < s_count && out->count < MUSIC_PAGE_SIZE; ++i) {
-        if (fread(&item, sizeof(item), 1, fp) != 1 || !valid_item(&item)) { ret = ESP_FAIL; break; }
-        memcpy(out->names[out->count++], item.name, MUSIC_NAME_MAX);
+    /* 直接顺序读取 PSRAM 中的曲目数组；不做任何 SD 索引读写。 */
+    for (uint32_t i = first; i < s_count && out->count < MUSIC_PAGE_SIZE; ++i) {
+        const music_item_t *item = &s_items[i];
+        if (!valid_item(item)) return ESP_FAIL;
+        memcpy(out->names[out->count++], item->name, MUSIC_NAME_MAX);
     }
-    fclose(fp);
-    return ret;
+    return ESP_OK;
 }

@@ -843,8 +843,8 @@ static bool make_thumbnail(uint32_t slot, uint32_t index, const video_item_t *it
     }
     publish_thumbnail(slot, index, s_thumb_pixels[slot],
                       VIDEO_PLAYER_THUMB_SIZE, VIDEO_PLAYER_THUMB_SIZE, generation);
-    /* 写入磁盘缓存是尽力而为；停止/释放请求已经排队时跳过，避免锁屏/
-     * 关机等待这次可选的 SD 写。命中缓存的不必重写。 */
+    /* 写入 PSRAM 缩略图缓存是尽力而为；停止/释放请求已经排队时跳过。
+     * 命中缓存的不必重写；该路径不再写 SD 卡。 */
     if (decoded && !atomic_load(&s_cancel) &&
         !atomic_load(&s_stop_request) && !atomic_load(&s_release_request))
         thumb_cache_store(THUMB_CACHE_VIDEO, path, VIDEO_PLAYER_THUMB_SIZE,
@@ -960,7 +960,7 @@ static void scan_library(void)
     s_library_generation = generation;
     s_library_valid = true;
     /* 重新扫描后同一个索引可能对应另一个视频（目录顺序变化），RAM
-     * 缓存按索引保存，必须整体作废；磁盘缓存仍按源文件键校验。 */
+     * 缓存按索引保存，必须整体作废；PSRAM 缩略图缓存仍按源文件键校验。 */
     for (unsigned i = 0; i < VIDEO_THUMB_MEM_SLOTS; ++i)
         s_thumb_mem[i].valid = false;
     publish_library(video_library_get_count(), video_library_is_truncated(), generation);

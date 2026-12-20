@@ -22,7 +22,7 @@ typedef struct {
 } music_page_t;
 
 /* All APIs are worker-only, with sd_card_io_lock held. No persistent open files.
- * Index is rebuilt on mount/rescan; RAM does not grow with the number of songs.
+ * The PSRAM index is rebuilt on mount/rescan and freed on reset; no SD index file is written.
  * Files with missing sidecars remain selectable and display a fallback. */
 esp_err_t music_library_scan(void);
 void music_library_reset(void);

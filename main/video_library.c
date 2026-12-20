@@ -1,6 +1,9 @@
 /**
  * @file video_library.c
- * @brief 视频目录扫描、磁盘索引和 4 条一页的读取接口。
+ * @brief 视频目录扫描、PSRAM 内存索引和 4 条一页的读取接口。
+ *
+ * 索引全部保存在 PSRAM，不再写 SD 的 .hmcache/video.idx：
+ * 每次扫描重建内存列表，播放/翻页直接从内存读取，SD 只读不写。
  *
  * 支持两种布局（UI 显示名不变）：
  * - 文件夹布局：MEDIA/video/<name>/<name>.mjpeg|.mjpg，可选同名 .wav；
@@ -9,6 +12,7 @@
 
 #include "video_library.h"
 #include "sd_card.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -20,21 +24,14 @@
 #include <sys/stat.h>
 
 #define VIDEO_DIR   SD_SYS_DIR "/MEDIA/video"
-#define INDEX_DIR   SD_SYS_DIR "/.hmcache"
-#define INDEX_PATH  INDEX_DIR "/video.idx"
 /* 文件夹布局最多出现两层各 255 字节的名字，路径缓冲要能容纳两者。 */
 #define VIDEO_PATH_MAX (2U * VIDEO_NAME_MAX + sizeof(VIDEO_DIR) + 8U)
-
-/* 索引缓存带有版本头：结构体新增 kind/ext/has_audio 后，旧固件留下的
- * 索引会在首次读取时被判为过期，由播放器触发重新扫描，而不是误读。 */
-static const char INDEX_MAGIC[8] = {'H', 'M', 'V', 'I', 'D', '3', 0, 0};
-typedef struct {
-    char magic[8];
-    uint32_t entry_size;
-    uint32_t count;
-} index_header_t;
+/* 视频条目约 264 B；2048 条约 540 KiB PSRAM，足够日常视频库。 */
+#define VIDEO_RAM_MAX_ITEMS 2048U
 
 static const char *TAG = "video_library";
+static video_item_t *s_items;
+static uint32_t s_capacity;
 static uint32_t s_count;
 static bool s_truncated;
 
@@ -54,6 +51,11 @@ static bool video_ext(const char *name)
 
 void video_library_reset(void)
 {
+    if (s_items) {
+        heap_caps_free(s_items);
+        s_items = NULL;
+    }
+    s_capacity = 0;
     s_count = 0;
     s_truncated = false;
 }
@@ -145,22 +147,6 @@ static bool regular_entry(const char *name, const struct dirent *entry)
     return regular_nonempty(path);
 }
 
-static esp_err_t index_open(FILE **out)
-{
-    *out = NULL;
-    FILE *fp = fopen(INDEX_PATH, "rb");
-    if (!fp) return ESP_FAIL;
-    index_header_t h;
-    if (fread(&h, sizeof(h), 1, fp) != 1 || memcmp(h.magic, INDEX_MAGIC, sizeof(h.magic)) ||
-        h.entry_size != sizeof(video_item_t) || h.count != s_count) {
-        fclose(fp);
-        /* 旧版布局/被截断的缓存：让播放器重新扫描，不把它当成 IO 失败。 */
-        return ESP_ERR_INVALID_STATE;
-    }
-    *out = fp;
-    return ESP_OK;
-}
-
 static bool valid_item(const video_item_t *item)
 {
     if (!memchr(item->name, 0, sizeof(item->name)) || !item->name[0] ||
@@ -170,18 +156,38 @@ static bool valid_item(const video_item_t *item)
     return item->kind == VIDEO_KIND_FILE ? video_ext(item->name) : true;
 }
 
-static esp_err_t scan_path(FILE *index, const char *name, const video_item_t *item)
+/* 按需扩增 PSRAM 条目数组；旧数据搬到新块后释放旧块。 */
+static bool video_items_reserve(void)
 {
-    if (s_count >= (VIDEO_INDEX_MAX_BYTES - sizeof(index_header_t)) / sizeof(*item)) {
+    if (s_count < s_capacity) return true;
+    uint32_t cap = s_capacity ? s_capacity * 2U : 32U;
+    if (cap > VIDEO_RAM_MAX_ITEMS) cap = VIDEO_RAM_MAX_ITEMS;
+    if (cap <= s_count) return false;
+    video_item_t *grown = heap_caps_malloc((size_t)cap * sizeof(*grown),
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!grown) {
+        ESP_LOGW(TAG, "Cannot allocate %lu video entries in PSRAM",
+                 (unsigned long)cap);
+        return false;
+    }
+    if (s_items) {
+        memcpy(grown, s_items, (size_t)s_count * sizeof(*grown));
+        heap_caps_free(s_items);
+    }
+    s_items = grown;
+    s_capacity = cap;
+    return true;
+}
+
+static esp_err_t append_item(const video_item_t *item)
+{
+    if (s_count >= VIDEO_RAM_MAX_ITEMS) {
         s_truncated = true;
+        ESP_LOGW(TAG, "Video library reached PSRAM entry limit %u", VIDEO_RAM_MAX_ITEMS);
         return ESP_ERR_INVALID_SIZE;
     }
-    if (fwrite(item, sizeof(*item), 1, index) != 1) {
-        ESP_LOGW(TAG, "Video index write failed at %lu (%s): errno=%d",
-                 (unsigned long)s_count, name, errno);
-        return ESP_FAIL;
-    }
-    ++s_count;
+    if (s_count == s_capacity && !video_items_reserve()) return ESP_ERR_NO_MEM;
+    s_items[s_count++] = *item;
     return ESP_OK;
 }
 
@@ -193,27 +199,6 @@ esp_err_t video_library_scan(atomic_bool *cancel)
     DIR *dir = opendir(VIDEO_DIR);
     if (!dir) {
         ESP_LOGW(TAG, "Cannot open %s: errno=%d", VIDEO_DIR, errno);
-        return ESP_FAIL;
-    }
-
-    if (mkdir(INDEX_DIR, 0755) != 0 && errno != EEXIST) {
-        ESP_LOGE(TAG, "Cannot create index directory: errno=%d", errno);
-        closedir(dir);
-        return ESP_FAIL;
-    }
-    FILE *index = fopen(INDEX_PATH, "wb");
-    if (!index) {
-        ESP_LOGE(TAG, "Cannot create video index: errno=%d", errno);
-        closedir(dir);
-        return ESP_FAIL;
-    }
-    index_header_t header;
-    memcpy(header.magic, INDEX_MAGIC, sizeof(header.magic));
-    header.entry_size = sizeof(video_item_t);
-    header.count = 0;
-    if (fwrite(&header, sizeof(header), 1, index) != 1) {
-        fclose(index);
-        closedir(dir);
         return ESP_FAIL;
     }
 
@@ -264,32 +249,20 @@ esp_err_t video_library_scan(atomic_bool *cancel)
             item.has_audio = 0;
         }
 
-        esp_err_t ret = scan_path(index, item.name, &item);
+        esp_err_t ret = append_item(&item);
         if (ret == ESP_ERR_INVALID_SIZE) {
-            result = ESP_OK; /* 达到索引上限：保留已写入部分并标记截断。 */
+            result = ESP_OK; /* 达到 PSRAM 上限：保留已索引部分并标记截断。 */
             break;
         }
         if (ret != ESP_OK) {
             result = ret;
             break;
         }
-        if (!(s_count % 128)) ESP_LOGI(TAG, "Indexed %lu videos", (unsigned long)s_count);
+        if (!(s_count % 128)) ESP_LOGI(TAG, "Indexed %lu videos in PSRAM", (unsigned long)s_count);
     }
 
     if (cancel && atomic_load(cancel)) result = ESP_ERR_INVALID_STATE;
     if (!sd_card_is_present() && result == ESP_OK) result = ESP_ERR_INVALID_STATE;
-    if (result == ESP_OK) {
-        header.count = s_count;
-        if (fseeko(index, (off_t)offsetof(index_header_t, count), SEEK_SET) != 0 ||
-            fwrite(&header.count, sizeof(header.count), 1, index) != 1) {
-            ESP_LOGW(TAG, "Video index header update failed: errno=%d", errno);
-            result = ESP_FAIL;
-        }
-    }
-    if (fclose(index) != 0) {
-        ESP_LOGW(TAG, "Video index close failed: errno=%d", errno);
-        if (result == ESP_OK) result = ESP_FAIL;
-    }
     closedir(dir);
 
     if (result != ESP_OK) {
@@ -303,42 +276,26 @@ esp_err_t video_library_scan(atomic_bool *cancel)
 
 esp_err_t video_library_get_item(uint32_t index, video_item_t *out)
 {
-    if (!out || index >= s_count) return ESP_ERR_INVALID_ARG;
-    FILE *fp;
-    esp_err_t ret = index_open(&fp);
-    if (ret != ESP_OK) return ret;
-    off_t offset = (off_t)sizeof(index_header_t) + (off_t)index * (off_t)sizeof(*out);
-    bool ok = fseeko(fp, offset, SEEK_SET) == 0 &&
-              fread(out, sizeof(*out), 1, fp) == 1;
-    fclose(fp);
-    return ok && valid_item(out) ? ESP_OK : ESP_FAIL;
+    if (!out || !s_items || index >= s_count) return ESP_ERR_INVALID_ARG;
+    const video_item_t *item = &s_items[index];
+    if (!valid_item(item)) return ESP_FAIL;
+    *out = *item;
+    return ESP_OK;
 }
 
 esp_err_t video_library_get_page(uint32_t first, video_page_t *out)
 {
-    if (!out || first >= s_count) return ESP_ERR_INVALID_ARG;
+    if (!out || !s_items || first >= s_count) return ESP_ERR_INVALID_ARG;
     memset(out, 0, sizeof(*out));
     out->first = first;
 
-    FILE *fp;
-    esp_err_t ret = index_open(&fp);
-    if (ret != ESP_OK) return ret;
-    off_t offset = (off_t)sizeof(index_header_t) + (off_t)first * (off_t)sizeof(video_item_t);
-    if (fseeko(fp, offset, SEEK_SET) != 0) {
-        ret = ESP_FAIL;
-    }
-    for (uint32_t i = first; ret == ESP_OK && i < s_count &&
-                         out->count < VIDEO_PAGE_SIZE; ++i) {
-        video_item_t item;
-        if (fread(&item, sizeof(item), 1, fp) != 1 || !valid_item(&item)) {
-            ret = ESP_FAIL;
-            break;
-        }
-        memcpy(out->names[out->count], item.name, VIDEO_NAME_MAX);
-        out->sizes[out->count] = item.size;
-        out->items[out->count] = item;
+    for (uint32_t i = first; i < s_count && out->count < VIDEO_PAGE_SIZE; ++i) {
+        const video_item_t *item = &s_items[i];
+        if (!valid_item(item)) return ESP_FAIL;
+        memcpy(out->names[out->count], item->name, VIDEO_NAME_MAX);
+        out->sizes[out->count] = item->size;
+        out->items[out->count] = *item;
         ++out->count;
     }
-    fclose(fp);
-    return ret;
+    return ESP_OK;
 }

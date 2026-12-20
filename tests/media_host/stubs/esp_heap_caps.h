@@ -9,4 +9,5 @@ void test_heap_free(void *ptr);
 #define heap_caps_malloc test_heap_malloc
 #define heap_caps_calloc test_heap_calloc
 #define heap_caps_aligned_alloc test_heap_aligned_alloc
+#define heap_caps_free test_heap_free
 #define free test_heap_free

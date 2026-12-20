@@ -78,7 +78,8 @@ static void create_sys_dirs(void)
     ensure_dir(SD_SYS_DIR "/MEDIA/video");
     ensure_dir(SD_SYS_DIR "/MEDIA/lock_scr");
     ensure_dir(SD_SYS_DIR "/BIN");
-    ensure_dir(SD_SYS_DIR "/.hmcache");
+    /* .hmcache 已完全移除：曲库/视频索引改用 PSRAM，缩略图缓存改用 PSRAM；
+     * 不再在 SD 卡上创建缓存目录或写任何缓存文件。 */
 }
 
 static esp_err_t do_mount(void)

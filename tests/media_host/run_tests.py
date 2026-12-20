@@ -216,8 +216,7 @@ def tests(lib):
     sysdir = Path("test_sd/HEI_MAO_POD_SYS")
     music = sysdir / "MUSIC"
     music.mkdir(parents=True)
-    # Reproduce an absent cache directory after first-mount directory creation
-    # was incomplete. The actual scanner must create it on this attempt.
+    # The library must keep its index in PSRAM and never create .hmcache.
     assert not (sysdir / ".hmcache").exists()
     for i in range(1300):
         d = music / f"song{i:04d}"
@@ -234,7 +233,8 @@ def tests(lib):
     assert lib.music_library_scan() == 0
     assert lib.music_library_get_count() == 1301
     assert not lib.music_library_is_truncated()
-    assert (sysdir / ".hmcache/music.idx").stat().st_size == 1301*C.sizeof(Item)
+    assert lib.test_live_bytes() >= 1301*C.sizeof(Item)   # PSRAM index, not a disk index
+    assert not (sysdir / ".hmcache").exists()
     item, page = Item(), Page()
     names = set()
     for start in range(0, 1301, 8):
@@ -250,17 +250,17 @@ def tests(lib):
             assert item.audio == b"Track.FLAC" and item.cover == b"track.JPG" and item.lyric == b"TRACK.LRC"
     assert lib.music_library_get_item(1301, C.byref(item)) != 0
     assert lib.music_library_scan() == 0 and lib.music_library_get_count() == 1301
-    print("PASS missing-cache-directory recovery, 1301-song disk index, 8-row pages, sidecars and rescan")
+    print("PASS 1301-song PSRAM index without .hmcache, 8-row pages, sidecars and rescan")
 
-    with open(sysdir / ".hmcache/music.idx", "r+b") as f:
-        f.write(b"x"*256)  # missing NUL in untrusted cache
+    lib.music_library_reset()
+    assert lib.test_live_bytes() == 0
     assert lib.music_library_get_item(0, C.byref(item)) != 0
     lib.test_set_inserted(False)
     assert lib.music_library_scan() != 0 and lib.music_library_get_count() == 0
     lib.test_set_inserted(True)
     lib.music_library_reset()
     assert lib.test_live_bytes() == 0
-    print("PASS corrupted index rejection, absent-card cancellation, empty reset")
+    print("PASS reset frees PSRAM index, absent-card cancellation, empty reset")
     print("ALL MEDIA HOST TESTS PASSED")
 
 def main():
