@@ -22,13 +22,25 @@ typedef enum {
     HAPTIC_EVENT_CLICK_DOWN = 0, /**< 按下：较重、较实的短促脉冲 */
     HAPTIC_EVENT_CLICK_UP,       /**< 松开：较轻的短促回弹脉冲 */
     HAPTIC_EVENT_SWITCH,         /**< 开关：与 120 ms 旋钮滑动同步的两段式 */
-    HAPTIC_EVENT_POWER,          /**< 开机/关机：约 207 ms 的三段渐强长震动 */
+    HAPTIC_EVENT_POWER,          /**< 开关机：500 ms 连续长震动（DRO 固定谐振频率） */
     HAPTIC_EVENT_RATCHET,        /**< 滚轮每跨过一档的短促棘轮“咔哒” */
     /**
      * 通知栏展开：一长一短两段震动（长 174 ms → 约 54 ms 间隔 →
      * 短 20 ms）。只由通知栏首次展开时非阻塞投递。
      */
     HAPTIC_EVENT_NOTIFY,
+    /**
+     * 充电插入“充能”波形：约 800 ms 连续长震动（DRO 宽频扫频），
+     * 音调从 84 Hz 连续升到 232 Hz，幅度平滑渐强后淡出。由 PMIC
+     * 检测到 VBUS 插入时非阻塞投递。
+     */
+    HAPTIC_EVENT_CHARGE_IN,
+    /**
+     * 充电结束“泄放”波形：约 800 ms 连续长震动，是 CHARGE_IN 的
+     * 严格时间反演：音调从 232 Hz 连续降到 84 Hz，幅度平滑衰减。
+     * 充电拔出或充满/停止充电时投递。
+     */
+    HAPTIC_EVENT_CHARGE_OUT,
 } haptic_event_t;
 
 /** 创建队列和常驻 worker；不等待 DA7280/DCDC1 就绪，不阻塞启动。 */
@@ -79,8 +91,8 @@ bool haptic_timer_alarm_active(void);
  * @brief 关机/重启前的同步长震动反馈。
  *
  * 仅在 DA7280 已就绪且队列投递成功时返回 true；随后阻塞等待约
- * 207 ms（加少量余量，受 timeout_ms 上限约束）以保证震动在 PMIC
- * 断电前完成。只能在非 LVGL 任务（如 system_power worker）调用，
+ * 540 ms（500 ms 连续长震动 + 余量，受 timeout_ms 上限约束）以保证
+ * 震动在 PMIC 断电前完成。只能在非 LVGL 任务（如 system_power worker）调用，
  * 不可在 LVGL 回调、ISR 或持 LVGL 锁时调用。
  */
 bool haptic_power_feedback(uint32_t timeout_ms);

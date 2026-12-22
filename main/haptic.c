@@ -79,10 +79,10 @@ static const char *TAG = "haptic";
 #define HAPTIC_TASK_STACK     4096
 #define HAPTIC_TASK_PRIO      5
 #define HAPTIC_TASK_CORE      1           /* 与 LVGL/UI 同核，降低按键触发延迟 */
-/* 长震动 Sequence 3 的标称时长 206.72 ms；关机等待加 20 ms 余量，确保
- * PMIC 断电前波形已经播放完毕。 */
-#define HAPTIC_POWER_SEQ_MS       207U
-#define HAPTIC_POWER_WAIT_MARGIN_MS 20U
+/* 开机/关机连续长震动：500 ms DRO 连续嗡鸣（不再使用旧的 207 ms 三段式）。
+ * 关机同步等待加 40 ms 余量，确保 PMIC 断电前扫频已经完成。 */
+#define HAPTIC_POWER_MS            500U
+#define HAPTIC_POWER_WAIT_MARGIN_MS 40U
 
 /* DA7280 寄存器地址（Rev.3.0 寄存器表） */
 #define DA7280_REG_CHIP_REV        0x00
@@ -111,6 +111,7 @@ static const char *TAG = "haptic";
 #define DA7280_REG_TOP_INT_CFG7_L  0x1F
 #define DA7280_REG_TOP_INT_CFG8    0x20
 #define DA7280_REG_TOP_CTL1        0x22
+#define DA7280_REG_TOP_CTL2        0x23
 #define DA7280_REG_SEQ_CTL1        0x24
 #define DA7280_REG_SEQ_CTL2        0x28
 #define DA7280_REG_MEM_CTL1        0x2C
@@ -144,6 +145,7 @@ static const char *TAG = "haptic";
 #define DA7280_CTL1_SEQ_START      (1U << 4)
 #define DA7280_CTL1_STANDBY_EN     (1U << 3)
 #define DA7280_CTL1_OP_MODE_MASK   0x07U
+#define DA7280_OP_MODE_DRO         0x01U
 #define DA7280_OP_MODE_RTWM        0x03U
 
 /* SEQ_CTL1：bit2 FREQ_WAVEFORM_TIMEBASE(1=快速时基)，bit1 WAVEGEN_MODE，
@@ -252,6 +254,44 @@ static const char *TAG = "haptic";
      DA7280_CFG1_FREQ_TRACK_EN | DA7280_CFG1_ACCELERATION_EN | \
      HAPTIC_TOP_CFG1_RAPID_STOP)
 
+/* 宽频 DRO 扫频（充电充能/泄放）临时配置：音调由 worker 周期性更新
+ * LRA_PER + OVERRIDE_VAL 连续插值，手册 §5.7.5 要求关闭频率跟踪、
+ * Active Acceleration 与 Rapid Stop；84~232 Hz 位于 25~300 Hz 有限范围，
+ * 无需额外改 BEMF/DELAY 寄存器。EMBEDDED_MODE 保持原调试/正式设定。 */
+#define HAPTIC_CFG1_WIDEBAND_CLEAR \
+    (DA7280_CFG1_FREQ_TRACK_EN | DA7280_CFG1_ACCELERATION_EN | \
+     DA7280_CFG1_RAPID_STOP_EN)
+#define HAPTIC_TOP_CFG1_WIDEBAND_VALUE \
+    (HAPTIC_TOP_CFG1_VALUE & ~HAPTIC_CFG1_WIDEBAND_CLEAR)
+
+/* ACCELERATION_EN=0 时 OVERRIDE_VAL 按二补码解释（0x00..0x7F 为正幅度
+ * 0..+100%），TOP_CFG2 的 MEM_DATA_SIGNED 置 1；普通 RTWM 序列恢复 0。 */
+#define HAPTIC_CFG2_SIGNED_VALUE DA7280_CFG2_MEM_DATA_SIGNED
+
+/* DRO 连续震动参数：
+ * - 充电插入/结束：800 ms 连续宽频扫频，20 ms 更新一次（约 40 个连续
+ *   台阶），频率 84↔232 Hz 线性升降；幅度包络两端 6%(约48ms)平滑淡入/
+ *   淡出，本体从 30% 线性升到 100%（反向波形为严格时间反演）。
+ * - 开机/关机：500 ms 固定谐振频率连续嗡鸣；开机平滑淡入-保持-淡出，
+ *   关机淡入更快、尾部淡出更长（能量衰减感），全程无静音分段。 */
+#define HAPTIC_DRO_TICK_MS            20U
+#define HAPTIC_CHARGE_MS              800U
+#define HAPTIC_CHARGE_FADE_PERMILLE   60U
+#define HAPTIC_CHARGE_FREQ_LOW_HZ     84U
+#define HAPTIC_CHARGE_FREQ_HIGH_HZ    232U
+#define HAPTIC_CHARGE_AMP_START_PERM  300U
+#define HAPTIC_POWER_ON_FADE_IN_MS    100U
+#define HAPTIC_POWER_ON_FADE_OUT_MS   100U
+#define HAPTIC_POWER_OFF_FADE_IN_MS   60U
+#define HAPTIC_POWER_OFF_FADE_OUT_MS  250U
+
+typedef enum {
+    DRO_PATTERN_CHARGE_IN = 0,
+    DRO_PATTERN_CHARGE_OUT,
+    DRO_PATTERN_POWER_ON,
+    DRO_PATTERN_POWER_OFF,
+} dro_pattern_t;
+
 /* ============================ 波形内存（100 字节） ============================ */
 
 /*
@@ -346,7 +386,8 @@ static const char *TAG = "haptic";
  *   frame 2: SNP5，5.44 ms 时基 → 0x0D（65.28 ms）
  *   frame 3: 静音 SNP0，5.44 ms 时基，循环 2 次 → 0x08,0x88（21.76 ms）
  *   frame 4: SNP4，5.44 ms 时基 → 0x0C（48.96 ms）
- *   总时长 206.72 ms；与 HAPTIC_POWER_SEQ_MS 对应。
+ *   总时长 206.72 ms；这是旧版三段式开关机序列（现已不再触发，
+ *   开机/关机改用下方 DRO 连续长震动，仅保留波形内存布局兼容）。
  * Sequence 4 —— 滚轮棘轮：frame SNP6，gain 0 dB，fast 1.36 ms → 0x06
  *   （10.88 ms 单个轻短“咔哒”，时钟滚轮跨档时触发）
  * Sequence 5 —— 计时结束“短”脉冲：frame SNP7，fast 1.36 ms → 0x07
@@ -363,6 +404,11 @@ static const char *TAG = "haptic";
  *   frame 2: SNP7，fast 1.36 ms → 0x07（20.4 ms 短震动）
  *   总时长约 250.24 ms（174.08 + 54.4 + 21.76）。
  *
+ * 充电充能/泄放连续扫频不再使用 RTWM 波形内存，而由 worker 通过 DRO
+ * 模式（OVERRIDE_VAL + LRA_PER 实时更新）以 20 ms 步进连续插值输出，
+ * 详见下方 dro_* 实现；这里仅保留原来的 8 snippets / 8 sequences，
+ * 波形内存仍占用 67 字节，剩余字节填 0。
+ *
  * 内存布局（8 snippets / 8 sequences）：
  *   0x00..0x01 header：0x08, 0x08
  *   0x02..0x09 snippet end pointers: 0x14,0x17,0x1A,0x1D,0x20,0x23,0x27,0x2C
@@ -378,8 +424,7 @@ static const uint8_t s_waveform_mem[100] = {
     0x14, 0x17, 0x1A, 0x1D, 0x20, 0x23, 0x27, 0x2C,
     /* sequence end pointers: SEQ0..SEQ7 */
     0x2D, 0x2E, 0x32, 0x39, 0x3A, 0x3B, 0x3D, 0x42,
-    /* index 0x12..0x14: SNP1 click-down / switch-end (AMP 15, 10.88 ms:
-     * ramp 2 tb unchanged, hold 3 tb, release ramp 3 tb) */
+    /* index 0x12..0x14: SNP1 click-down / switch-end (AMP 13, 10.88 ms) */
     0x9D, 0x2D, 0xA0,
     /* index 0x15..0x17: SNP2 click-up (AMP 8, 6.8 ms) */
     0x88, 0x28, 0x80,
@@ -421,7 +466,7 @@ enum {
     HAPTIC_SEQ_CLICK_DOWN = 0,
     HAPTIC_SEQ_CLICK_UP = 1,
     HAPTIC_SEQ_SWITCH = 2,
-    HAPTIC_SEQ_POWER = 3, /* 开机/关机：约 207 ms 三段渐强长震动 */
+    HAPTIC_SEQ_POWER = 3, /* 旧三段式序列（保留索引，不再触发） */
     HAPTIC_SEQ_RATCHET = 4, /* 滚轮棘轮：单个轻短“咔哒” */
     HAPTIC_SEQ_TIMER_SHORT = 5, /* 计时结束提醒：短脉冲（20.4 ms） */
     HAPTIC_SEQ_TIMER_LONG = 6, /* 计时结束提醒：长脉冲（174.08 ms） */
@@ -451,6 +496,9 @@ typedef struct {
 } haptic_queue_msg_t;
 
 static i2c_master_dev_handle_t s_dev;
+/* 仅 haptic worker 访问：当前 DA7280 是否为宽频扫频配置（关闭频率跟踪、
+ * Active Acceleration、Rapid Stop）。播放普通序列前自动恢复标准配置。 */
+static bool s_wideband_mode;
 static QueueHandle_t s_queue;
 static TaskHandle_t s_task;
 static atomic_bool s_ready;
@@ -465,6 +513,20 @@ static uint8_t s_alarm_rounds_total;
 static uint8_t s_alarm_step;
 static int64_t s_alarm_next_us;
 static int64_t s_alarm_end_us;
+/* 连续震动（充电/开关机）DRO 状态（仅 haptic worker 读写）。
+ * 每 20 ms 通过 I2C 更新 LRA_PER 与 OVERRIDE_VAL：充电做 84~232 Hz 线性
+ * 扫频（800 ms），开关机在谐振频率输出连续长震动（500 ms），不再使用
+ * RTWM 波形内存的三段式开关机序列。 */
+static bool s_dro_running;
+static dro_pattern_t s_dro_pattern;
+static int64_t s_dro_t0_us;
+static int64_t s_dro_next_us;
+static uint8_t s_dro_last_h;
+static uint8_t s_dro_last_l;
+static uint8_t s_dro_last_amp;
+/* FRQ_LRA_PER_L bit7 为保留位；DRO 频繁更新低频字节时只读一次保留原值，
+ * 避免每 20 ms 做读-改-写回读触发异步回读误判。 */
+static uint8_t s_dro_lra_per_l_rsv;
 
 /* ============================ I2C 辅助 ============================ */
 
@@ -646,6 +708,7 @@ static esp_err_t da7280_init_device(void)
     /* 7) 进入 RTWM 待机（SEQ_START=0），等待 I2C 触发。 */
     ret = da7280_write_reg(DA7280_REG_TOP_CTL1, DA7280_OP_MODE_RTWM);
     if (ret != ESP_OK) return ret;
+    s_wideband_mode = false; /* 初始化已写回标准 CFG1 与默认 LRA_PER */
 
     ESP_LOGI(TAG, "DA7280 ready: rev=0x%02X, motor=%s (f0=%u Hz)",
              (unsigned)rev, HAPTIC_MOTOR_PROFILE_NAME,
@@ -665,12 +728,71 @@ static esp_err_t da7280_init_device(void)
     return ESP_OK;
 }
 
-/* RTWM 触发：先清 SEQ_START 停止上一段（同时保证 RTWM 模式），清旧
- * 事件、选择 sequence，再写 SEQ_START=1 产生起始事件。四次短 I2C 写，
- * 约 0.3~0.4 ms；之后芯片约 0.75 ms 开始输出。 */
+/* DRO 播放中的频率实时更新：直接写寄存器、不做立即回读校验。
+ * 实机现象：DRO 运行中写入 LRA_PER 后芯片按半周期异步切换，立即回读
+ * 可能仍是旧值，da7280_update_reg() 会把这种正常时序误判为写失败，
+ * 导致扫频中途/结束后重新初始化并误播开机长震动。
+ * bit7 保留位在 dro_start() 进入 DRO 前读取一次并保存。 */
+static esp_err_t da7280_write_lra_period_dro(uint8_t per_h, uint8_t per_l)
+{
+    esp_err_t ret = da7280_write_reg(DA7280_REG_FRQ_LRA_PER_H, per_h);
+    if (ret != ESP_OK) return ret;
+    return da7280_write_reg(DA7280_REG_FRQ_LRA_PER_L,
+                            (uint8_t)(per_l | s_dro_lra_per_l_rsv));
+}
+
+/* 读一次保留其他位、写目标值但不立即回读校验；用于 DRO 退出恢复：
+ * 停止输出后芯片内部周期/模拟状态可能还需要一个半周期稳定，立即回读
+ * 同样可能得到过渡值，不能据此判定 I2C 写失败。 */
+static esp_err_t da7280_write_masked_no_readback(uint8_t reg, uint8_t mask,
+                                                 uint8_t target)
+{
+    uint8_t before = 0;
+    esp_err_t ret = da7280_read_reg(reg, &before);
+    if (ret != ESP_OK) return ret;
+    return da7280_write_reg(reg,
+                            (uint8_t)((before & (uint8_t)~mask) | target));
+}
+
+/* 退出宽频 DRO 配置，恢复普通 RTWM 波形所需的标准 LRA 设置：
+ * MEM_DATA_SIGNED=0（无符号 0..15）、默认 LRA_PER（本马达 140 Hz）、
+ * FREQ_TRACK_EN + Active Acceleration + Rapid Stop 全部恢复。
+ *
+ * 两个实机时序问题都在这里处理：
+ * 1) DRO 播放中/刚停止时芯片按半周期异步更新，立即回读 LRA_PER 可能是
+ *    旧值，update_reg() 会误判写失败并触发 1 秒后的重新初始化/开机长震；
+ *    因此恢复使用无回读校验的直接写。
+ * 2) OVERRIDE_VAL=0/停止输出需要在过零处生效。充电结束扫频的低频终点是
+ *    84 Hz（半周期约 6 ms），若马上把 LRA_PER 改回 140 Hz 并恢复 CFG1，
+ *    低频段残留输出会短暂变成一段无频率变化的 140 Hz 震动拖尾（充电插入
+ *    终点 232 Hz 半周期短，所以不明显）。这里等待 12 ms（超过 84 Hz 的
+ *    一个完整周期）确保静音/停止确实生效，再写回标准频率与配置。 */
+static esp_err_t da7280_restore_standard_mode(void)
+{
+    if (!s_wideband_mode) return ESP_OK;
+    vTaskDelay(pdMS_TO_TICKS(12));
+    esp_err_t ret = da7280_write_masked_no_readback(
+        DA7280_REG_TOP_CFG2, DA7280_CFG2_MEM_DATA_SIGNED, 0);
+    if (ret == ESP_OK)
+        ret = da7280_write_lra_period_dro(HAPTIC_LRA_PER_H, HAPTIC_LRA_PER_L);
+    if (ret == ESP_OK)
+        ret = da7280_write_masked_no_readback(
+            DA7280_REG_TOP_CFG1, DA7280_CFG1_VALUE_MASK, HAPTIC_TOP_CFG1_VALUE);
+    if (ret == ESP_OK) {
+        s_wideband_mode = false;
+        ESP_LOGI(TAG, "Output config: standard LRA tracking");
+    }
+    return ret;
+}
+
+/* RTWM 触发：先清 SEQ_START 停止上一段（同时保证 RTWM 模式），若芯片
+ * 仍处于充电宽频 DRO 配置则先恢复标准配置，再清旧事件、选择 sequence，
+ * 最后写 SEQ_START=1 触发。普通序列正常路径不产生额外 I2C 写。 */
 static esp_err_t da7280_play_sequence(uint8_t seq_id)
 {
     esp_err_t ret = da7280_write_reg(DA7280_REG_TOP_CTL1, DA7280_OP_MODE_RTWM);
+    if (ret != ESP_OK) return ret;
+    ret = da7280_restore_standard_mode();
     if (ret != ESP_OK) return ret;
     /* 无 nIRQ/未等待完成：顺手 W1C 清除上一段的 SEQ_DONE/故障事件，
      * 避免旧事件残留影响下一次触发判断（Embedded Mode 也会自动清）。 */
@@ -680,6 +802,244 @@ static esp_err_t da7280_play_sequence(uint8_t seq_id)
     if (ret != ESP_OK) return ret;
     return da7280_write_reg(DA7280_REG_TOP_CTL1,
                             DA7280_OP_MODE_RTWM | DA7280_CTL1_SEQ_START);
+}
+
+/* ============================ 连续震动（DRO） ============================ */
+
+/* 频率 → LRA_PER 周期计数：1/(Hz × 1333.32 ns)
+ * = 750007.5 / Hz，四舍五入用定点整数除法避免浮点/库依赖。 */
+static uint32_t dro_period_count(uint32_t hz)
+{
+    if (hz < 25U) hz = 25U;
+    return (750007500U + hz * 500U) / (hz * 1000U);
+}
+
+static bool dro_is_charge(dro_pattern_t pattern)
+{
+    return pattern == DRO_PATTERN_CHARGE_IN ||
+           pattern == DRO_PATTERN_CHARGE_OUT;
+}
+
+static uint32_t dro_duration_ms(dro_pattern_t pattern)
+{
+    return dro_is_charge(pattern) ? HAPTIC_CHARGE_MS : HAPTIC_POWER_MS;
+}
+
+static uint32_t charge_hz_at(uint32_t phase)
+{
+    return HAPTIC_CHARGE_FREQ_LOW_HZ +
+           ((HAPTIC_CHARGE_FREQ_HIGH_HZ - HAPTIC_CHARGE_FREQ_LOW_HZ) *
+            phase + 500U) / 1000U;
+}
+
+/* phase 0..1000：0=充能起点(84Hz/最低能量)，1000=充能终点(232Hz/最高能量)。
+ * 幅度包络：首尾各 6% 平滑淡入/淡出；本体从 30% 线性升到 100%。
+ * 返回 DRO OVERRIDE_VAL 0..127（ACCELERATION_EN=0 时正半幅 0..+100%）。 */
+static uint8_t charge_amp_at(uint32_t phase)
+{
+    const uint32_t fade = HAPTIC_CHARGE_FADE_PERMILLE;
+    uint32_t base = HAPTIC_CHARGE_AMP_START_PERM +
+        ((1000U - HAPTIC_CHARGE_AMP_START_PERM) * phase) / 1000U;
+    uint32_t edge = 1000U;
+    if (phase < fade)
+        edge = phase * 1000U / fade;
+    else if (phase > 1000U - fade)
+        edge = (1000U - phase) * 1000U / fade;
+    const uint32_t permille = base * edge / 1000U;
+    return (uint8_t)((permille * 127U + 500U) / 1000U);
+}
+
+/* 开机/关机连续长震动的幅度包络（0..127，线性上升/保持/线性下降）。
+ * 开机：100 ms 淡入、300 ms 满幅、100 ms 淡出；
+ * 关机：60 ms 淡入、190 ms 满幅、250 ms 长淡出（能量泄放感）。 */
+static uint8_t power_amp_at(dro_pattern_t pattern, uint32_t elapsed_ms)
+{
+    if (elapsed_ms > HAPTIC_POWER_MS) elapsed_ms = HAPTIC_POWER_MS;
+    const bool off = pattern == DRO_PATTERN_POWER_OFF;
+    const uint32_t fade_in = off ? HAPTIC_POWER_OFF_FADE_IN_MS
+                                 : HAPTIC_POWER_ON_FADE_IN_MS;
+    const uint32_t fade_out = off ? HAPTIC_POWER_OFF_FADE_OUT_MS
+                                  : HAPTIC_POWER_ON_FADE_OUT_MS;
+    uint32_t permille = 1000U;
+    if (elapsed_ms < fade_in) {
+        permille = elapsed_ms * 1000U / fade_in;
+    } else if (elapsed_ms > HAPTIC_POWER_MS - fade_out) {
+        permille = (HAPTIC_POWER_MS - elapsed_ms) * 1000U / fade_out;
+    }
+    return (uint8_t)((permille * 127U + 500U) / 1000U);
+}
+
+/* 按已流逝毫秒计算并写入当前频率/幅度（只在值变化时写对应寄存器）。
+ * 充电：rising 使用 phase 0→1000，falling 使用 1000-phase 时间反演。
+ * 开关机：频率固定为马达标称谐振频率，只更新幅度包络。 */
+static esp_err_t dro_apply_at(uint32_t elapsed_ms)
+{
+    esp_err_t ret = ESP_OK;
+    if (dro_is_charge(s_dro_pattern)) {
+        if (elapsed_ms > HAPTIC_CHARGE_MS) elapsed_ms = HAPTIC_CHARGE_MS;
+        const uint32_t u = (uint32_t)(((uint64_t)elapsed_ms * 1000ULL) /
+                                      HAPTIC_CHARGE_MS);
+        const uint32_t phase = (s_dro_pattern == DRO_PATTERN_CHARGE_IN)
+                                   ? u : (1000U - u);
+        const uint32_t count = dro_period_count(charge_hz_at(phase));
+        const uint8_t per_h = (uint8_t)(count / 128U);
+        const uint8_t per_l = (uint8_t)(count % 128U);
+        const uint8_t amp = charge_amp_at(phase);
+        if (per_h != s_dro_last_h || per_l != s_dro_last_l) {
+            ret = da7280_write_lra_period_dro(per_h, per_l);
+            if (ret == ESP_OK) {
+                s_dro_last_h = per_h;
+                s_dro_last_l = per_l;
+            }
+        }
+        if (ret == ESP_OK && amp != s_dro_last_amp) {
+            ret = da7280_write_reg(DA7280_REG_TOP_CTL2, amp);
+            if (ret == ESP_OK) s_dro_last_amp = amp;
+        }
+    } else {
+        const uint8_t amp = power_amp_at(s_dro_pattern, elapsed_ms);
+        if (amp != s_dro_last_amp) {
+            ret = da7280_write_reg(DA7280_REG_TOP_CTL2, amp);
+            if (ret == ESP_OK) s_dro_last_amp = amp;
+        }
+    }
+    return ret;
+}
+
+static void dro_clear_state(void)
+{
+    s_dro_running = false;
+    s_dro_pattern = DRO_PATTERN_CHARGE_IN;
+    s_dro_t0_us = 0;
+    s_dro_next_us = 0;
+    s_dro_last_h = 0xFF;
+    s_dro_last_l = 0xFF;
+    s_dro_last_amp = 0xFF;
+    s_dro_lra_per_l_rsv = 0;
+}
+
+/* 启动一次连续 DRO 震动（充电 800 ms 扫频 / 开关机 500 ms 固定频率长震）。
+ * 配置流程：
+ *   停止当前输出 -> 必要时恢复标准配置 -> CFG2 有符号(OVERRIDE_VAL) ->
+ *   CFG1 关闭频率跟踪/加速/Rapid Stop -> 读一次保留位并写初始 LRA_PER
+ *   与 OVERRIDE_VAL=0 -> TOP_CTL1.OPERATION_MODE=DRO(1) 开始输出；
+ * 随后由 worker 每 20 ms 更新幅度/频率。 */
+static esp_err_t dro_start(dro_pattern_t pattern)
+{
+    esp_err_t ret = da7280_write_reg(DA7280_REG_TOP_CTL1, 0x00);
+    if (ret == ESP_OK) ret = da7280_restore_standard_mode();
+    if (ret == ESP_OK) {
+        ret = da7280_update_reg(DA7280_REG_TOP_CFG2,
+                                DA7280_CFG2_MEM_DATA_SIGNED,
+                                HAPTIC_CFG2_SIGNED_VALUE);
+    }
+    if (ret == ESP_OK) {
+        ret = da7280_update_reg(DA7280_REG_TOP_CFG1,
+                                DA7280_CFG1_VALUE_MASK,
+                                HAPTIC_TOP_CFG1_WIDEBAND_VALUE);
+    }
+    /* 进入 DRO 前先读一次 LRA_PER_L，保存 bit7 保留位供后续直接写回；
+     * 此时输出已停止，回读值稳定。 */
+    uint8_t per_l_now = 0;
+    if (ret == ESP_OK) ret = da7280_read_reg(DA7280_REG_FRQ_LRA_PER_L, &per_l_now);
+    if (ret != ESP_OK) return ret;
+    s_wideband_mode = true;
+    s_dro_pattern = pattern;
+    s_dro_last_h = 0xFF;
+    s_dro_last_l = 0xFF;
+    s_dro_last_amp = 0xFF;
+    s_dro_lra_per_l_rsv = per_l_now & 0x80U;
+
+    uint32_t hz;
+    if (pattern == DRO_PATTERN_CHARGE_IN) {
+        hz = HAPTIC_CHARGE_FREQ_LOW_HZ;
+    } else if (pattern == DRO_PATTERN_CHARGE_OUT) {
+        hz = HAPTIC_CHARGE_FREQ_HIGH_HZ;
+    } else {
+        hz = HAPTIC_MOTOR_NOMINAL_HZ;
+    }
+    const uint32_t count = dro_period_count(hz);
+    ret = da7280_write_lra_period_dro((uint8_t)(count / 128U),
+                                      (uint8_t)(count % 128U));
+    if (ret == ESP_OK) {
+        s_dro_last_h = (uint8_t)(count / 128U);
+        s_dro_last_l = (uint8_t)(count % 128U);
+    }
+    if (ret == ESP_OK) ret = da7280_write_reg(DA7280_REG_TOP_CTL2, 0);
+    if (ret == ESP_OK) s_dro_last_amp = 0;
+    if (ret == ESP_OK) ret = da7280_write_reg(DA7280_REG_TOP_CTL1,
+                                              DA7280_OP_MODE_DRO);
+    if (ret != ESP_OK) return ret;
+
+    const int64_t now = esp_timer_get_time();
+    s_dro_t0_us = now;
+    s_dro_next_us = now + (int64_t)HAPTIC_DRO_TICK_MS * 1000LL;
+    s_dro_running = true;
+    if (dro_is_charge(pattern)) {
+        const bool rising = pattern == DRO_PATTERN_CHARGE_IN;
+        ESP_LOGI(TAG, "Charge sweep start: %s %u->%u Hz, %u ms",
+                 rising ? "rise" : "fall",
+                 (unsigned)(rising ? HAPTIC_CHARGE_FREQ_LOW_HZ
+                                   : HAPTIC_CHARGE_FREQ_HIGH_HZ),
+                 (unsigned)(rising ? HAPTIC_CHARGE_FREQ_HIGH_HZ
+                                   : HAPTIC_CHARGE_FREQ_LOW_HZ),
+                 (unsigned)HAPTIC_CHARGE_MS);
+    } else {
+        ESP_LOGI(TAG, "Power vibration start: %s %u Hz, %u ms",
+                 pattern == DRO_PATTERN_POWER_ON ? "on" : "off",
+                 (unsigned)HAPTIC_MOTOR_NOMINAL_HZ,
+                 (unsigned)HAPTIC_POWER_MS);
+    }
+    return ESP_OK;
+}
+
+/* 立即终止 DRO 连续震动（用于新事件抢占/错误清理）：停止输出并恢复标准模式。 */
+static esp_err_t dro_abort(void)
+{
+    if (!s_dro_running && !s_wideband_mode) return ESP_OK;
+    s_dro_running = false;
+    esp_err_t ret = da7280_write_reg(DA7280_REG_TOP_CTL1, 0x00);
+    if (ret == ESP_OK) ret = da7280_restore_standard_mode();
+    if (ret != ESP_OK) s_wideband_mode = false; /* 状态不确定：由上层重新初始化 */
+    return ret;
+}
+
+/* worker 周期服务：每 20 ms 更新一档频率/幅度，结束后自动停止并恢复配置。 */
+static esp_err_t dro_service_tick(void)
+{
+    if (!s_dro_running) return ESP_OK;
+    const int64_t now = esp_timer_get_time();
+    if (now < s_dro_next_us) return ESP_OK;
+
+    const uint32_t duration = dro_duration_ms(s_dro_pattern);
+    const int64_t elapsed_us = now - s_dro_t0_us;
+    if (elapsed_us >= (int64_t)duration * 1000LL) {
+        esp_err_t ret = dro_apply_at(duration); /* 淡出到 0 */
+        if (ret == ESP_OK)
+            ret = da7280_write_reg(DA7280_REG_TOP_CTL1, 0x00);
+        if (ret == ESP_OK) ret = da7280_restore_standard_mode();
+        s_dro_running = false;
+        if (ret == ESP_OK) ESP_LOGI(TAG, "DRO vibration finished");
+        return ret;
+    }
+
+    esp_err_t ret = dro_apply_at((uint32_t)(elapsed_us / 1000LL));
+    if (ret != ESP_OK) return ret;
+    /* 固定 20 ms 网格推进；若调度延迟则直接跳过已错过的中间点。 */
+    while (s_dro_next_us <= now)
+        s_dro_next_us += (int64_t)HAPTIC_DRO_TICK_MS * 1000LL;
+    return ESP_OK;
+}
+
+static TickType_t dro_wait_ticks(int64_t now_us)
+{
+    if (!s_dro_running) return pdMS_TO_TICKS(1000);
+    int64_t remain_us = s_dro_next_us - now_us;
+    int64_t ms = (remain_us + 999LL) / 1000LL;
+    if (ms < 1) ms = 1;
+    if (ms > 1000) ms = 1000;
+    TickType_t ticks = pdMS_TO_TICKS((uint32_t)ms);
+    return ticks ? ticks : 1;
 }
 
 /* ============================ 临时诊断 ============================ */
@@ -795,10 +1155,16 @@ static const uint16_t s_diag_sched_ratchet[]    = {4, 22, 0xFFFFU};
 static const uint16_t s_diag_sched_notify[]     = {20, 180, 235, 260, 0xFFFFU};
 static const uint16_t s_diag_sched_short[]      = {4, 26, 0xFFFFU};
 static const uint16_t s_diag_sched_long[]       = {30, 100, 180, 0xFFFFU};
+/* DRO 连续震动诊断采样计划：索引 8/9=充电升/降（800 ms），
+ * 10/11=开机/关机（500 ms），不对应 RTWM sequence。 */
+static const uint16_t s_diag_sched_charge[]     = {40, 180, 320, 460, 600, 740, 820, 0xFFFFU};
+static const uint16_t s_diag_sched_power_dro[]  = {40, 140, 260, 390, 520, 0xFFFFU};
 static const uint16_t *const s_diag_sched[] = {
     s_diag_sched_click_down, s_diag_sched_click_up, s_diag_sched_switch,
     s_diag_sched_power, s_diag_sched_ratchet, s_diag_sched_short,
     s_diag_sched_long, s_diag_sched_notify,
+    s_diag_sched_charge, s_diag_sched_charge,
+    s_diag_sched_power_dro, s_diag_sched_power_dro,
 };
 static const uint16_t *s_diag_offsets;
 static uint8_t s_diag_seq;
@@ -855,7 +1221,6 @@ static uint8_t sequence_for_event(uint8_t event)
     case HAPTIC_EVENT_CLICK_DOWN: return HAPTIC_SEQ_CLICK_DOWN;
     case HAPTIC_EVENT_CLICK_UP:   return HAPTIC_SEQ_CLICK_UP;
     case HAPTIC_EVENT_SWITCH:     return HAPTIC_SEQ_SWITCH;
-    case HAPTIC_EVENT_POWER:      return HAPTIC_SEQ_POWER;
     case HAPTIC_EVENT_RATCHET:    return HAPTIC_SEQ_RATCHET;
     case HAPTIC_EVENT_NOTIFY:     return HAPTIC_SEQ_NOTIFY;
     default: return 0xFF;
@@ -980,21 +1345,23 @@ static void haptic_task(void *arg)
             esp_err_t ret = da7280_init_device();
             if (ret == ESP_OK) {
                 /* 重新上传波形会清掉芯片内的播放状态；任何进行中的计时
-                 * 提醒都不能跨初始化继续，先清逻辑状态再开放 ready。 */
+                 * 提醒/充电扫频都不能跨初始化继续，先清逻辑状态再开放 ready。 */
                 alarm_clear_state();
+                dro_clear_state();
                 atomic_store(&s_ready, true);
                 next_init_us = 0;
                 if (s_queue) xQueueReset(s_queue);
 #if HAPTIC_DIAG_LOG
                 haptic_diag_dump_config();
 #endif
-                /* 开机反馈：每次 DA7280 波形加载完成后播放一次长震动。 */
-                esp_err_t boot_ret = da7280_play_sequence(HAPTIC_SEQ_POWER);
+                /* 开机反馈：DA7280 每次加载完成后播放 500 ms 连续长震动
+                 * （DRO 固定谐振频率 + 平滑包络），不再使用原三段式序列。 */
+                esp_err_t boot_ret = dro_start(DRO_PATTERN_POWER_ON);
                 if (boot_ret == ESP_OK) {
-                    ESP_LOGI(TAG, "Boot haptic: long vibration (%u ms)",
-                             (unsigned)HAPTIC_POWER_SEQ_MS);
+                    ESP_LOGI(TAG, "Boot haptic: continuous long vibration (%u ms)",
+                             (unsigned)HAPTIC_POWER_MS);
 #if HAPTIC_DIAG_LOG
-                    haptic_diag_arm(HAPTIC_SEQ_POWER);
+                    haptic_diag_arm(10U);
 #endif
                 } else {
                     ESP_LOGW(TAG, "Boot haptic failed: %s; reinitializing",
@@ -1005,6 +1372,7 @@ static void haptic_task(void *arg)
                 continue;
             }
             alarm_clear_state();
+            dro_clear_state();
             if (now - last_log_us >= 5000000LL) {
                 last_log_us = now;
                 ESP_LOGW(TAG, "DA7280 init failed: %s; retrying", esp_err_to_name(ret));
@@ -1031,6 +1399,20 @@ static void haptic_task(void *arg)
                 continue;
             }
         }
+        if (s_dro_running) {
+            esp_err_t dro_ret = dro_service_tick();
+            if (dro_ret != ESP_OK) {
+                ESP_LOGW(TAG, "DRO vibration update failed: %s; reinitializing",
+                         esp_err_to_name(dro_ret));
+                (void)da7280_write_reg(DA7280_REG_TOP_CTL1, 0x00);
+                dro_clear_state();
+                alarm_clear_state();
+                s_wideband_mode = false;
+                atomic_store(&s_ready, false);
+                next_init_us = esp_timer_get_time() + 1000000LL;
+                continue;
+            }
+        }
 
         haptic_queue_msg_t msg = {0};
 #if HAPTIC_DIAG_LOG
@@ -1039,6 +1421,10 @@ static void haptic_task(void *arg)
         haptic_diag_service();
 #endif
         TickType_t wait = alarm_wait_ticks(esp_timer_get_time());
+        {
+            const TickType_t cwait = dro_wait_ticks(esp_timer_get_time());
+            if (cwait < wait) wait = cwait;
+        }
 #if HAPTIC_DIAG_LOG
         int32_t diag_ms = haptic_diag_next_delay_ms();
         if (diag_ms >= 0) {
@@ -1051,6 +1437,18 @@ static void haptic_task(void *arg)
             continue;
 
         if (msg.code == HAPTIC_MSG_ALARM_START) {
+            if (s_dro_running) {
+                esp_err_t abort_ret = dro_abort();
+                if (abort_ret != ESP_OK) {
+                    ESP_LOGW(TAG, "Charge sweep abort failed: %s; reinitializing",
+                             esp_err_to_name(abort_ret));
+                    dro_clear_state();
+                    alarm_clear_state();
+                    atomic_store(&s_ready, false);
+                    next_init_us = esp_timer_get_time() + 1000000LL;
+                    continue;
+                }
+            }
             /* API 已经同步置 active=true；这里只启动 worker 节拍状态。
              * 若同时存在尚未处理的停止请求（极快 start→stop），让停止
              * 消息/标志优先，避免多播出一段短脉冲。 */
@@ -1076,6 +1474,78 @@ static void haptic_task(void *arg)
             if (msg.code != (uint8_t)HAPTIC_EVENT_POWER) continue;
             alarm_stop();
         }
+        /* 充电插入/结束：启动 800 ms 连续 DRO 宽频扫频。若上一次 DRO
+         * 震动尚在播放（极短时间内连续插拔），先中止并恢复标准配置。 */
+        if (msg.code == (uint8_t)HAPTIC_EVENT_CHARGE_IN ||
+            msg.code == (uint8_t)HAPTIC_EVENT_CHARGE_OUT) {
+            const bool rising = msg.code == (uint8_t)HAPTIC_EVENT_CHARGE_IN;
+            if (s_dro_running) {
+                esp_err_t abort_ret = dro_abort();
+                if (abort_ret != ESP_OK) {
+                    ESP_LOGW(TAG, "DRO vibration abort failed: %s; reinitializing",
+                             esp_err_to_name(abort_ret));
+                    dro_clear_state();
+                    alarm_clear_state();
+                    s_wideband_mode = false;
+                    atomic_store(&s_ready, false);
+                    next_init_us = esp_timer_get_time() + 1000000LL;
+                    continue;
+                }
+            }
+            esp_err_t charge_ret = dro_start(rising ? DRO_PATTERN_CHARGE_IN
+                                                    : DRO_PATTERN_CHARGE_OUT);
+            if (charge_ret != ESP_OK) {
+                ESP_LOGW(TAG, "Charge sweep start failed: %s; reinitializing",
+                         esp_err_to_name(charge_ret));
+                (void)da7280_write_reg(DA7280_REG_TOP_CTL1, 0x00);
+                dro_clear_state();
+                alarm_clear_state();
+                s_wideband_mode = false;
+                atomic_store(&s_ready, false);
+                next_init_us = esp_timer_get_time() + 1000000LL;
+                continue;
+            }
+#if HAPTIC_DIAG_LOG
+            haptic_diag_arm(rising ? 8U : 9U);
+#endif
+            continue;
+        }
+        /* 开关机 POWER 事件：统一改为 500 ms 连续长震动 DRO（关机为长
+         * 淡出包络），不再使用旧三段式 RTWM 序列；可抢占充电扫频或闹钟。 */
+        if (msg.code == (uint8_t)HAPTIC_EVENT_POWER) {
+            if (s_dro_running) {
+                esp_err_t abort_ret = dro_abort();
+                if (abort_ret != ESP_OK) {
+                    ESP_LOGW(TAG, "DRO vibration abort failed: %s; reinitializing",
+                             esp_err_to_name(abort_ret));
+                    dro_clear_state();
+                    alarm_clear_state();
+                    s_wideband_mode = false;
+                    atomic_store(&s_ready, false);
+                    next_init_us = esp_timer_get_time() + 1000000LL;
+                    continue;
+                }
+            }
+            esp_err_t power_ret = dro_start(DRO_PATTERN_POWER_OFF);
+            if (power_ret != ESP_OK) {
+                ESP_LOGW(TAG, "Power vibration start failed: %s; reinitializing",
+                         esp_err_to_name(power_ret));
+                (void)da7280_write_reg(DA7280_REG_TOP_CTL1, 0x00);
+                dro_clear_state();
+                alarm_clear_state();
+                s_wideband_mode = false;
+                atomic_store(&s_ready, false);
+                next_init_us = esp_timer_get_time() + 1000000LL;
+                continue;
+            }
+#if HAPTIC_DIAG_LOG
+            haptic_diag_arm(11U);
+#endif
+            continue;
+        }
+        /* 其他 DRO 连续震动（充电/开关机）播放期间忽略普通点击/开关等
+         * 事件，避免中途打断产生突变；1.2 s 内自动结束或由 POWER 抢占。 */
+        if (s_dro_running) continue;
         uint8_t seq = sequence_for_event(msg.code);
         if (seq == 0xFF) continue;
 
@@ -1086,6 +1556,8 @@ static void haptic_task(void *arg)
             ESP_LOGW(TAG, "DA7280 trigger seq %u failed: %s",
                      (unsigned)seq, esp_err_to_name(ret));
             alarm_clear_state();
+            dro_clear_state();
+            s_wideband_mode = false;
             atomic_store(&s_ready, false);
             next_init_us = esp_timer_get_time() + 1000000LL;
         }
@@ -1176,7 +1648,7 @@ bool haptic_power_feedback(uint32_t timeout_ms)
     };
     if (xQueueSend(s_queue, &msg, 0) != pdTRUE) return false;
 
-    uint32_t wait_ms = HAPTIC_POWER_SEQ_MS + HAPTIC_POWER_WAIT_MARGIN_MS;
+    uint32_t wait_ms = HAPTIC_POWER_MS + HAPTIC_POWER_WAIT_MARGIN_MS;
     if (timeout_ms < wait_ms) wait_ms = timeout_ms;
     if (wait_ms) vTaskDelay(pdMS_TO_TICKS(wait_ms));
     return true;

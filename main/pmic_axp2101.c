@@ -1,6 +1,8 @@
 #include "pmic_axp2101.h"
 #include "rtc_clock.h"
 #include "system_power.h"
+#include "screen_power.h"
+#include "haptic.h"
 #include "driver/i2c_master.h"
 #include "driver/gpio.h"
 #include "esp_attr.h"
@@ -452,6 +454,39 @@ static void publish_power_sample(const power_sample_t *sample)
     lvgl_port_unlock();
 }
 
+/* 充电插入/结束的触觉反馈边沿检测（仅 PMIC worker 调用）。
+ * 首次有效采样只建立基线，不在开机时补播；之后：
+ *  - VBUS 由无到有 -> CHARGE_IN（充能升调）
+ *  - VBUS 拔出，或 VBUS 仍在但 charging 1->0（充满/停止充电）-> CHARGE_OUT
+ * haptic_play() 非阻塞，这里不在 LVGL 锁内、也不等待 I2C。 */
+static bool s_charge_haptic_primed;
+static bool s_prev_vbus;
+static bool s_prev_charging;
+
+static void service_charge_haptic(const power_sample_t *sample)
+{
+    if (!sample->valid) return;
+    if (!s_charge_haptic_primed) {
+        s_charge_haptic_primed = true;
+        s_prev_vbus = sample->vbus_present;
+        s_prev_charging = sample->charging;
+        return;
+    }
+    const bool inserted = !s_prev_vbus && sample->vbus_present;
+    const bool removed = s_prev_vbus && !sample->vbus_present;
+    const bool charge_ended = s_prev_charging && !sample->charging;
+    /* 熄屏（含亮度渐灭和 Light-sleep）期间不播放插拔电震动，但仍更新
+     * 边沿快照，避免亮屏后补播熄屏期间发生的插拔事件。 */
+    const bool screen_dark = screen_power_is_dark();
+    if (inserted) {
+        if (!screen_dark) haptic_play(HAPTIC_EVENT_CHARGE_IN);
+    } else if (removed || charge_ended) {
+        if (!screen_dark) haptic_play(HAPTIC_EVENT_CHARGE_OUT);
+    }
+    s_prev_vbus = sample->vbus_present;
+    s_prev_charging = sample->charging;
+}
+
 /* One bounded worker iteration, also exercised by the host regressions.
  * An I2C failure publishes unknown instead of leaving a stale charging icon;
  * the next scheduled attempt re-establishes the monitor without resetting
@@ -499,6 +534,7 @@ static esp_err_t monitor_step(void)
     system_power_update_battery(sample.valid,sample.battery_present,
         sample.battery_pct_valid,sample.battery_pct,sample.vbus_present);
     publish_power_sample(&sample);
+    service_charge_haptic(&sample);
     return ret != ESP_OK ? ret : output_ret;
 }
 

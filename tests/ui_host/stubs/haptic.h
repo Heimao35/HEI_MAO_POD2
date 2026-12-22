@@ -10,6 +10,8 @@ typedef enum {
     HAPTIC_EVENT_POWER,
     HAPTIC_EVENT_RATCHET,
     HAPTIC_EVENT_NOTIFY,
+    HAPTIC_EVENT_CHARGE_IN,
+    HAPTIC_EVENT_CHARGE_OUT,
 } haptic_event_t;
 #ifdef UI_HOST_HAPTIC_RECORD
 /* Optional hook for tests that assert which haptic events UI code enqueues. */

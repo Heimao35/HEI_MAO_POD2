@@ -24,7 +24,7 @@
 #define SAVE_DELAY_MS 3000U
 #define LOW_BATTERY_DELAY_MS 30000U
 #define LOW_BATTERY_RETRY_MS 5000U
-#define SHUTDOWN_HAPTIC_TIMEOUT_MS 250U
+#define SHUTDOWN_HAPTIC_TIMEOUT_MS 600U
 static const char *TAG="system_power";
 static TaskHandle_t s_worker;
 static atomic_bool s_held, s_dialog, s_finalizing, s_popup_requested, s_latched, s_woke_on_press;
@@ -194,9 +194,9 @@ static void finish(system_power_action_t action, bool low_battery)
     if (ret==ESP_OK) ret=player_settings_save(&snapshot);
     if (ret==ESP_OK) {
         ESP_LOGI(TAG,"Settings committed and verified; action=%d",action);
-        /* 关机/重启前播放长震动（约 207 ms）。必须在 PMIC 软关机/重启
-         * 之前完成，因此在这里同步等待；DA7280 未就绪时立即返回，不
-         * 额外拖慢关机。 */
+        /* 关机/重启前播放 500 ms 连续长震动（DRO 固定谐振频率 + 长
+         * 淡出包络）。必须在 PMIC 软关机/重启之前完成，因此在这里同步
+         * 等待约 540 ms；DA7280 未就绪时立即返回，不额外拖慢关机。 */
         if (!haptic_power_feedback(SHUTDOWN_HAPTIC_TIMEOUT_MS))
             ESP_LOGD(TAG,"Shutdown haptic unavailable");
         /* 低电路径必须由 PMIC owner 最后新读电量/VBUS 再断电；手动
