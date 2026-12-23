@@ -15,6 +15,7 @@ bool bt_audio_is_connected(void) { return bt_connected_double; }
  * keep the route selection path linkable and assert the default CS43131 route. */
 bool speaker_module_is_present(void) { return false; }
 esp_err_t speaker_module_set_enabled(bool enable) { (void)enable; return ESP_OK; }
+bool microphone_module_is_present(void) { return false; }
 size_t bt_stream_write(const void *pcm,size_t frames,unsigned bits,
                        unsigned channels,uint32_t rate)
 {

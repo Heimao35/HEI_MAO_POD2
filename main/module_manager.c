@@ -1,16 +1,19 @@
 /**
  * @file module_manager.c
- * @brief 扩展模块插座开机识别：IO31 扬声器上拉 / IO28 摄像头下拉。
+ * @brief 扩展模块插座开机识别：IO31 扬声器上拉 / IO28 麦克风上拉 / IO28 摄像头下拉。
  *
  * 识别只做一次，结果以原子变量保存。IO27/IO28/IO29/IO30 在扬声器模块下
  * 由 audio_output/speaker_module 使用；摄像头模块下 IO27/IO29 保持完全不
- * 配置（模块硬件已断开并本地固定），IO28 只用于本次识别后释放。
+ * 配置（模块硬件已断开并本地固定），IO28 只用于本次识别后释放；麦克风
+ * 模块下 IO30/IO31 由 microphone_module 的 PDM RX 驱动在启动录音时使用，
+ * IO28 只用于本次识别后释放。
  */
 #include "module_manager.h"
 
 #include <stdatomic.h>
 
 #include "camera_module.h"
+#include "microphone_module.h"
 #include "speaker_module.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
@@ -68,7 +71,28 @@ static esp_err_t probe_module(module_type_t *type)
     }
     release_input(speaker_id);
 
-    /* 2) 再测摄像头识别脚 IO28：摄像头模块 10 kΩ 下拉会压过 P4 内部上拉。 */
+    /* 2) 再测麦克风识别脚 IO28：麦克风模块外部上拉会压过 P4 内部下拉。
+     * 悬空/摄像头模块（10 kΩ 下拉）在内部下拉下都读到低电平；扬声器模块
+     * 已在上一步返回，其 IO28(BCLK) 不会被这里误判。 */
+    const gpio_num_t mic_id = (gpio_num_t)MICROPHONE_MODULE_DETECT_GPIO;
+    ret = config_input_pull(mic_id, false, true);
+    if (ret != ESP_OK) return ret;
+    vTaskDelay(pdMS_TO_TICKS(2));
+    const int mic_level = gpio_get_level(mic_id);
+    ESP_LOGI(TAG, "Boot ID: IO%d=%d (microphone pull-up)", MICROPHONE_MODULE_DETECT_GPIO, mic_level);
+    if (mic_level != 0) {
+        release_input(mic_id);
+        ret = microphone_module_init();
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "Microphone module present but init failed: %s", esp_err_to_name(ret));
+            return ret;
+        }
+        *type = MODULE_TYPE_MICROPHONE_SPK0838;
+        return ESP_OK;
+    }
+    release_input(mic_id);
+
+    /* 3) 最后测 IO28：摄像头模块 10 kΩ 下拉会压过 P4 内部上拉。 */
     ret = config_input_pull(MODULE_ID_CAMERA_GPIO, true, false);
     if (ret != ESP_OK) return ret;
     vTaskDelay(pdMS_TO_TICKS(2));
@@ -121,8 +145,9 @@ bool module_manager_is(module_type_t type)
 const char *module_manager_type_name(module_type_t type)
 {
     switch (type) {
-    case MODULE_TYPE_CAMERA_OV5647:    return "camera OV5647";
-    case MODULE_TYPE_SPEAKER_MAX98357: return "speaker MAX98357A";
-    default:                           return "none";
+    case MODULE_TYPE_CAMERA_OV5647:      return "camera OV5647";
+    case MODULE_TYPE_SPEAKER_MAX98357:   return "speaker MAX98357A";
+    case MODULE_TYPE_MICROPHONE_SPK0838: return "microphone SPK0838HT4H-1";
+    default:                             return "none";
     }
 }

@@ -9,9 +9,11 @@
  * 识别顺序（先判断扬声器，避免摄像头模块的 IO27/IO29 规定被破坏）：
  *   1. IO31 配为输入并打开内部下拉，读到高电平（扬声器模块外部上拉）
  *      -> MODULE_TYPE_SPEAKER_MAX98357；
- *   2. 否则 IO28 配为输入并打开内部上拉，读到低电平（摄像头模块 10 kΩ
+ *   2. 否则 IO28 配为输入并打开内部下拉，读到高电平（麦克风模块外部上拉）
+ *      -> MODULE_TYPE_MICROPHONE_SPK0838；
+ *   3. 否则 IO28 配为输入并打开内部上拉，读到低电平（摄像头模块 10 kΩ
  *      下拉）-> MODULE_TYPE_CAMERA_OV5647；
- *   3. 否则 MODULE_TYPE_NONE。
+ *   4. 否则 MODULE_TYPE_NONE。
  * 判定完成后释放临时上下拉，未选中的模块代码不会配置其功能引脚。
  *
  * 本管理器只做识别和分发，不访问 LVGL/音频/DMA；UI 图标和音频路由由
@@ -31,6 +33,7 @@ typedef enum {
     MODULE_TYPE_NONE = 0,
     MODULE_TYPE_CAMERA_OV5647,
     MODULE_TYPE_SPEAKER_MAX98357,
+    MODULE_TYPE_MICROPHONE_SPK0838,
 } module_type_t;
 
 /**

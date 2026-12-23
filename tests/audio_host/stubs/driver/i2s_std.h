@@ -15,6 +15,8 @@ typedef struct {
 } i2s_std_gpio_config_t;
 typedef struct {i2s_std_clk_config_t clk_cfg;struct {int unused;} slot_cfg;i2s_std_gpio_config_t gpio_cfg;} i2s_std_config_t;
 #define I2S_NUM_AUTO -1
+#define I2S_NUM_0 0
+#define I2S_NUM_1 1
 #define I2S_ROLE_SLAVE 0
 #define I2S_ROLE_MASTER 1
 #define I2S_GPIO_UNUSED -1

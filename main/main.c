@@ -463,9 +463,11 @@ void app_main(void)
     if (pmic_ret != ESP_OK) ESP_LOGE(TAG, "PMIC monitor init failed: %s", esp_err_to_name(pmic_ret));
 
     /* 扩展模块插座（IO27~IO31）开机只识别一次，运行中不再热插拔轮询。
-     * module_manager 先判断 IO31 扬声器上拉、再判断 IO28 摄像头下拉，并
-     * 分发到 speaker_module_init() 或 camera_module_init()；两台设备物理上
-     * 不可能同时插入，因此不会出现摄像头与扬声器同时占用引脚的情况。 */
+     * module_manager 先判断 IO31 扬声器上拉、再判断 IO28 麦克风上拉，最后
+     * 判断 IO28 摄像头下拉，并分发到 speaker_module_init()、
+     * microphone_module_init() 或 camera_module_init()；模块物理上不可能
+     * 同时插入，因此不会出现摄像头/扬声器/麦克风同时占用引脚的情况。
+     * 麦克风模块当前只完成识别和 PDM RX 驱动，不发布 UI 入口或录音功能。 */
     esp_err_t module_ret = module_manager_init();
     if (module_ret != ESP_OK)
         ESP_LOGW(TAG, "Expansion module init failed: %s", esp_err_to_name(module_ret));

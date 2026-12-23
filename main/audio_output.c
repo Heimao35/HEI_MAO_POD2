@@ -4,6 +4,7 @@
 #include "audio_player.h"
 #include "cs43131.h"
 #include "speaker_module.h"
+#include "microphone_module.h"
 #include "music_library.h"
 #include "sd_card.h"
 #include "pmic_axp2101.h"
@@ -685,8 +686,12 @@ static esp_err_t create_tx(uint32_t sample_rate)
     }
     if(s_tx)return ESP_OK;
     /* 实验分支：P4 输出 BCLK/WS，CS43131 ASP 为 slave。
-     * GPIO51/50 从 DAC 时钟输入改为 P4 输出；DAC 必须先写 0x40018=0x0C。 */
-    i2s_chan_config_t channel=I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO,I2S_ROLE_MASTER);
+     * GPIO51/50 从 DAC 时钟输入改为 P4 输出；DAC 必须先写 0x40018=0x0C。
+     * 麦克风模块的 PDM RX 硬件只能注册在 I2S0，因此识别到麦克风模块时
+     * 播放 TX 固定使用 I2S1，预先让出 I2S0 给后续录音功能；无麦克风模块
+     * 时保持原来的 I2S_NUM_AUTO 行为不变。 */
+    const i2s_port_t tx_port = microphone_module_is_present() ? I2S_NUM_1 : I2S_NUM_AUTO;
+    i2s_chan_config_t channel=I2S_CHANNEL_DEFAULT_CONFIG(tx_port,I2S_ROLE_MASTER);
     channel.dma_desc_num=AUDIO_DMA_COUNT;channel.dma_frame_num=AUDIO_DMA_FRAMES;
     channel.auto_clear_before_cb=false;channel.auto_clear_after_cb=false;
     esp_err_t ret=i2s_new_channel(&channel,&s_tx,NULL);
