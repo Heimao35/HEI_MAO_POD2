@@ -29,6 +29,7 @@
 
 #include "bt_link.h"
 #include "link_protocol.h"
+#include "wifi_audio.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -195,6 +196,11 @@ void bt_audio_set_enabled(bool enabled)
         return;
     }
 
+    if (atomic_load(&s_enabled)) return;
+
+    /* 射频互斥：U4 的 2.4 GHz 射频由蓝牙/Wi-Fi 共用，打开蓝牙前先关闭
+     * Wi-Fi；U4 侧由 bt_link worker 发送 WIFI_DISABLE 后再处理蓝牙命令。 */
+    if (wifi_audio_is_enabled()) wifi_audio_set_enabled(false);
     if (atomic_exchange(&s_enabled, true)) return;
 
     atomic_store(&s_state, BT_AUDIO_STATE_ON);

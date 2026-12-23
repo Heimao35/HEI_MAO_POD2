@@ -29,6 +29,14 @@ void ui_motion_settings_close_for_lock(void) {}
 bool ui_bluetooth_settings_is_visible(void) { return false; }
 void ui_bluetooth_settings_create(lv_obj_t *parent) { (void)parent; }
 void ui_bluetooth_settings_close_for_lock(void) {}
+/* Wi-Fi subpage/facade doubles: ui_manager only needs link symbols. */
+bool ui_wifi_settings_is_visible(void) { return false; }
+void ui_wifi_settings_create(lv_obj_t *parent) { (void)parent; }
+void ui_wifi_settings_close_for_lock(void) {}
+bool wifi_audio_is_connected(void) { return false; }
+void ui_settings_refresh_wifi(void) {}
+void ui_settings_refresh_bluetooth(void) {}
+void ui_settings_refresh_version(void) {}
 /* “锁屏和壁纸”子页与壁纸选择页由独立测试覆盖；ui_manager.c 只需要
  * 它们的存在性和收起/可见性符号，手势/锁屏顺序由本测试继续验证。 */
 bool ui_lock_wallpaper_settings_is_visible(void) { return false; }

@@ -16,11 +16,18 @@ static bool status_visible = true;
 static unsigned clock_shown, motion_shown, bt_shown, lock_page_shown;
 static unsigned bt_set_calls;
 static bool bt_enabled;
+static bool wifi_enabled;
+static unsigned wifi_shown;
 
 void ui_statusbar_set_visible(bool visible) { status_visible = visible; }
 void ui_clock_settings_show(void) { ++clock_shown; }
 void ui_motion_settings_show(void) { ++motion_shown; }
 void ui_bluetooth_settings_show(void) { ++bt_shown; }
+void ui_wifi_settings_show(void) { ++wifi_shown; }
+void wifi_audio_set_enabled(bool enabled) { wifi_enabled = enabled; }
+bool wifi_audio_is_enabled(void) { return wifi_enabled; }
+void wifi_audio_scan_start(void) {}
+void wifi_audio_scan_stop(void) {}
 /* 原“锁屏设置”入口改名为“锁屏和壁纸”并进入新子页；页面本体在
  * test_lock_wallpaper.c 中用真实实现验证，这里只检查入口接线。 */
 void ui_lock_wallpaper_settings_show(void) { ++lock_page_shown; }

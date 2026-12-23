@@ -74,6 +74,23 @@ void bt_link_set_volume(uint8_t volume);
 /** 请求 U4 删除指定设备的蓝牙绑定（若已连接则先断开）。 */
 void bt_link_forget(const uint8_t bda[6]);
 
+/* ---- U4 Wi-Fi STA control (same SDIO link / CHIP_PU power owner) ---- */
+
+/** 记录 Wi-Fi 开关意图；蓝牙或 Wi-Fi 任一打开都会保持 U4 上电和 SDIO
+ *  链路，二者都关闭时才断电。与蓝牙互斥由上层 wifi_audio/bt_audio 保证。 */
+void bt_link_set_wifi_enabled(bool enabled);
+
+/** 请求开始/停止 U4 Wi-Fi 扫描。 */
+void bt_link_wifi_scan_start(void);
+void bt_link_wifi_scan_stop(void);
+
+/** 请求连接指定 Wi-Fi（SSID 1..32 字节，密码 0..64 字节）。链路未就绪时
+ *  返回 ESP_ERR_INVALID_STATE；命令经 worker 队列异步发送。 */
+esp_err_t bt_link_wifi_connect(const char *ssid, const char *password);
+
+/** 请求 U4 断开 Wi-Fi 并清除 STA 配置。 */
+void bt_link_wifi_forget(void);
+
 #ifdef __cplusplus
 }
 #endif

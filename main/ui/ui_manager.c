@@ -32,7 +32,9 @@
 #include "ui_clock_settings.h"
 #include "ui_motion_settings.h"
 #include "ui_bluetooth_settings.h"
+#include "ui_wifi_settings.h"
 #include "ui_lock_wallpaper_settings.h"
+#include "wifi_audio.h"
 #include "ui_wallpaper_picker.h"
 #include "wallpaper.h"
 #include "bt_audio.h"
@@ -145,6 +147,7 @@ static void gesture_released_cb(lv_event_t *e)
      * 缩略图滚动，外层管理器不再响应任何手势。 */
     if (ui_clock_settings_is_visible() || ui_motion_settings_is_visible() ||
         ui_bluetooth_settings_is_visible() ||
+        ui_wifi_settings_is_visible() ||
         ui_lock_wallpaper_settings_is_visible() ||
         ui_wallpaper_picker_is_visible() ||
         ui_clock_mode_alarm_edit_visible()) return;
@@ -305,7 +308,15 @@ static void periodic_timer_cb(lv_timer_t *timer)
      * ui_statusbar_update() 才会显示图标；断开或关闭时同样在本周期内
      * 隐藏。读取是原子快照，不访问 SDIO/协议栈。 */
     ui_get_device_state()->bt_connected = bt_audio_is_connected();
+    /* Wi-Fi 状态栏图标只表示已连接并获得 IP；原子快照，不访问 SDIO。 */
+    ui_get_device_state()->wifi_connected = wifi_audio_is_connected();
     ui_statusbar_update();
+    /* 蓝牙/Wi-Fi 开关可能由另一入口互斥改变，设置页可见时同步两个
+     * 入口配色；函数内部在状态未变化时不触碰标签/样式。 */
+    if (ui_settings_is_visible()) {
+        ui_settings_refresh_bluetooth();
+        ui_settings_refresh_wifi();
+    }
     /* U4 的 FW_INFO 可能在本页打开期间到达；只在设置页可见时刷新
      * Vx.x.x(x.x.x)，文本未变化时函数内部不触碰标签。 */
     if (ui_settings_is_visible()) ui_settings_refresh_version();
@@ -418,6 +429,9 @@ void ui_manager_init(void)
      * z-order；显示时再 move_foreground。它上电默认关闭，不读 NVS、
      * 不启动扫描，因此这里只建对象，不影响开机时间。 */
     ui_bluetooth_settings_create(scr);
+    /* Wi-Fi 设置/配网子页与蓝牙子页同级；上电默认关闭，不读 NVS、
+     * 不启动扫描，弹窗/键盘只在首次点击网络时惰性创建。 */
+    ui_wifi_settings_create(scr);
     /* “锁屏和壁纸”子页（防误触/锁屏设置占位/壁纸入口）与上述子页同级，
      * 创建在状态栏之前以保持原有 z-order；壁纸选择页也在此创建，
      * 它只在被打开时 move_foreground，并把状态栏重新置顶。 */
@@ -580,6 +594,8 @@ void ui_manager_lock(void)
     ui_motion_settings_close_for_lock();
     /* 蓝牙子页同样收起并停止扫描；蓝牙连接和音频输出不在锁屏时断开。 */
     ui_bluetooth_settings_close_for_lock();
+    /* Wi-Fi 配网页收起弹窗/键盘并停止扫描；已建立的 Wi-Fi 连接保持。 */
+    ui_wifi_settings_close_for_lock();
     /* 壁纸选择页先于它所属的“锁屏和壁纸”子页收起：取消缩略图/全屏
      * 解码并恢复图片查看器回调，避免锁屏 MJPEG 与图片 JPEG 同时解码。 */
     ui_wallpaper_picker_close_for_lock();

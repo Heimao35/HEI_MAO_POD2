@@ -70,6 +70,17 @@ enum {
     LINK_CMD_FW_END         = 13, /* no args: esp_ota_end() */
     LINK_CMD_FW_COMMIT      = 14, /* no args: esp_ota_set_boot_partition() */
     LINK_CMD_FW_ABORT       = 15, /* no args: esp_ota_abort() */
+    /* Wi-Fi STA control on the U4 radio (added without changing v2 encoding;
+     * old peers ignore the new opcodes). Wi-Fi and Classic BT are mutually
+     * exclusive at application level: WIFI_ENABLE stops BT discovery/A2DP
+     * before starting Wi-Fi, WIFI_DISABLE stops/deinitializes Wi-Fi. */
+    LINK_CMD_WIFI_ENABLE    = 16, /* no args */
+    LINK_CMD_WIFI_DISABLE   = 17, /* no args */
+    LINK_CMD_WIFI_SCAN_START= 18, /* no args */
+    LINK_CMD_WIFI_SCAN_STOP = 19, /* no args */
+    LINK_CMD_WIFI_CONNECT   = 20, /* u8 ssid_len, u8 pass_len,
+                                     ssid[ssid_len], pass[pass_len] */
+    LINK_CMD_WIFI_FORGET    = 21, /* no args: disconnect + clear STA config */
 };
 
 /* Events (U4 -> P4). */
@@ -87,6 +98,12 @@ enum {
                                     char version[32] (NUL padded) */
     LINK_EVT_FW_ACK         = 10, /* u8 opcode, u8 status,
                                      u32 next_offset (LE) */
+    /* Wi-Fi U4 -> P4 events. */
+    LINK_EVT_WIFI_STATE     = 11, /* u8 state (LINK_WIFI_*), u8 reason */
+    LINK_EVT_WIFI_SCAN_RESULT = 12, /* u8 ssid_len, char ssid[32],
+                                       i8 rssi, u8 authmode */
+    LINK_EVT_WIFI_CONNECTED = 13, /* u8 ssid_len, char ssid[32] */
+    LINK_EVT_WIFI_DISCONNECTED = 14, /* u8 reason */
 };
 
 /* LINK_EVT_FW_ACK.status */
@@ -96,6 +113,19 @@ enum {
 
 /* LINK_EVT_FW_INFO.flags */
 #define LINK_FW_FLAG_OTA_CAPABLE   0x01
+#define LINK_FW_FLAG_WIFI_CAPABLE  0x02
+
+/* Wi-Fi protocol limits and state values (LINK_EVT_WIFI_STATE.state). */
+#define LINK_WIFI_SSID_MAX         32U
+#define LINK_WIFI_PASS_MAX         64U
+enum {
+    LINK_WIFI_IDLE = 0,
+    LINK_WIFI_ON,
+    LINK_WIFI_SCANNING,
+    LINK_WIFI_CONNECTING,
+    LINK_WIFI_CONNECTED,
+    LINK_WIFI_ERROR,
+};
 
 /* FW_DATA payload layout: [opcode][u32 offset][data].
  * Keep the chunk size in sync with the P4 host. */

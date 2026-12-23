@@ -2,6 +2,7 @@
 #include "ui/ui_motion_settings.h"
 #include "ui/ui_lock_wallpaper_settings.h"
 #include "bt_audio.h"
+#include "wifi_audio.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include <string.h>
@@ -43,6 +44,9 @@ static uint64_t get64(const uint8_t *p)
 }
 static size_t add_field(uint8_t *b, size_t n, uint8_t id, const void *v, uint16_t len)
 {
+    /* 固定 1 KiB 上限：极端长歌名+全部设置同时存在时也不能越过缓冲区。
+     * 调用方对 Wi-Fi/阅读进度等可选字段预先按剩余空间裁剪。 */
+    if (n + 3U + len > SETTINGS_MAX) return n;
     b[n++] = id; put16(b+n, len); n += 2; memcpy(b+n, v, len); return n+len;
 }
 static size_t encode(const player_settings_t *v, uint8_t *b)
@@ -99,10 +103,29 @@ static size_t encode(const player_settings_t *v, uint8_t *b)
      * 显示和 U4 更新比较；旧固件按未知 ID 跳过，版本号不变。 */
     size_t u4_len = strnlen(v->u4_version, sizeof(v->u4_version));
     if (u4_len) n=add_field(b,n,12,v->u4_version,(uint16_t)u4_len);
+    /* 14 为已保存 Wi-Fi：[ssid_len 1][pass_len 1][ssid][pass]。只保存最近
+     * 一次成功连接的网络；未保存时不写字段，旧固件按未知 ID 跳过，版本
+     * 号不变。字段放在阅读进度之后，但编码前先预留空间，保证 1KiB 上限
+     * 内优先保留 Wi-Fi 设置（必要时减少本次写入的阅读进度条数）。 */
+    uint8_t wifi_ssid_len = 0, wifi_pass_len = 0;
+    bool wifi_write = false;
+    if (v->wifi_saved) {
+        wifi_ssid_len = (uint8_t)strnlen(v->wifi_ssid, sizeof(v->wifi_ssid));
+        wifi_pass_len = (uint8_t)strnlen(v->wifi_pass, sizeof(v->wifi_pass));
+        if (wifi_ssid_len > 0 && wifi_ssid_len <= 32 && wifi_pass_len <= 64)
+            wifi_write = true;
+    }
+    size_t wifi_field_bytes = wifi_write ? (3U + 2U + wifi_ssid_len + wifi_pass_len) : 0;
     /* 10 为可选阅读进度表：[count 1][key 8][page 4][pages 4][stamp 4]...。
-     * 只保存最近 16 本；旧固件按未知 ID 跳过，版本号不变。 */
+     * 只保存最近 16 本；旧固件按未知 ID 跳过，版本号不变。空间不足时按
+     * 剩余字节截断条数，避免总 blob 超过 1KiB。 */
     uint8_t ebook_count = v->ebook_count > PLAYER_SETTINGS_EBOOK_MAX
                               ? PLAYER_SETTINGS_EBOOK_MAX : v->ebook_count;
+    size_t ebook_room = SETTINGS_MAX >= n + wifi_field_bytes + 4U
+                            ? SETTINGS_MAX - n - wifi_field_bytes - 4U : 0;
+    size_t ebook_cap = ebook_room / 20U;
+    if (ebook_cap > PLAYER_SETTINGS_EBOOK_MAX) ebook_cap = PLAYER_SETTINGS_EBOOK_MAX;
+    if (ebook_count > ebook_cap) ebook_count = (uint8_t)ebook_cap;
     if (ebook_count) {
         uint8_t table[1 + PLAYER_SETTINGS_EBOOK_MAX * 20];
         size_t tn = 0;
@@ -114,6 +137,15 @@ static size_t encode(const player_settings_t *v, uint8_t *b)
             put32(table+tn, v->ebook[i].stamp); tn += 4;
         }
         n=add_field(b,n,10,table,(uint16_t)tn);
+    }
+    if (wifi_write) {
+        uint8_t wifi_raw[2 + 32 + 64];
+        wifi_raw[0] = wifi_ssid_len;
+        wifi_raw[1] = wifi_pass_len;
+        memcpy(wifi_raw + 2, v->wifi_ssid, wifi_ssid_len);
+        memcpy(wifi_raw + 2 + wifi_ssid_len, v->wifi_pass, wifi_pass_len);
+        n=add_field(b,n,14,wifi_raw,
+                    (uint16_t)(2U + wifi_ssid_len + wifi_pass_len));
     }
     put16(b+6,n); put32(b+8,crc32(b+SETTINGS_HEADER,n-SETTINGS_HEADER));
     return n;
@@ -130,7 +162,7 @@ static esp_err_t decode(const uint8_t *b, size_t n, player_settings_t *v)
         if (n-off<3) return ESP_ERR_INVALID_SIZE;
         uint8_t id=b[off++]; uint16_t len=get16(b+off); off+=2;
         if (len>n-off) return ESP_ERR_INVALID_SIZE;
-        if (id>=1 && id<=13) {
+        if (id>=1 && id<=14) {
             if (seen & (1U<<id)) return ESP_ERR_INVALID_RESPONSE;
             seen |= 1U<<id;
         }
@@ -217,6 +249,23 @@ static esp_err_t decode(const uint8_t *b, size_t n, player_settings_t *v)
                     if (tmp.ebook[j].key==e.key) return ESP_ERR_INVALID_ARG;
                 tmp.ebook[i]=e;
             }
+        } else if (id==14) {
+            /* 已保存 Wi-Fi：[ssid_len][pass_len][ssid][pass]。SSID 1..32、
+             * 密码 0..64，长度必须与 TLV 完全一致且不含内嵌 NUL。 */
+            if (len < 2) return ESP_ERR_INVALID_SIZE;
+            uint8_t sl = b[off], pl = b[off+1];
+            if (sl == 0 || sl > PLAYER_SETTINGS_WIFI_SSID_MAX - 1 ||
+                pl > PLAYER_SETTINGS_WIFI_PASS_MAX - 1 ||
+                len != 2U + (size_t)sl + pl)
+                return ESP_ERR_INVALID_SIZE;
+            if (memchr(b+off+2, 0, sl) ||
+                (pl && memchr(b+off+2+sl, 0, pl)))
+                return ESP_ERR_INVALID_SIZE;
+            tmp.wifi_saved = true;
+            memcpy(tmp.wifi_ssid, b+off+2, sl);
+            tmp.wifi_ssid[sl] = 0;
+            memcpy(tmp.wifi_pass, b+off+2+sl, pl);
+            tmp.wifi_pass[pl] = 0;
         }
         off+=len;
     }
@@ -313,6 +362,22 @@ void player_settings_get_u4_version(char *version, size_t version_size)
     if (len>=version_size) len=version_size-1;
     memcpy(version,s_ram.u4_version,len); version[len]=0;
 }
+void player_settings_get_wifi(bool *valid, char *ssid, size_t ssid_size,
+                              char *password, size_t pass_size)
+{
+    /* 只读 RAM 快照；不访问 Flash/SDIO/Wi-Fi 协议栈。 */
+    if (valid) *valid=s_ram.wifi_saved;
+    if (ssid && ssid_size) {
+        size_t len=strnlen(s_ram.wifi_ssid,sizeof(s_ram.wifi_ssid));
+        if (len>=ssid_size) len=ssid_size-1;
+        memcpy(ssid,s_ram.wifi_ssid,len); ssid[len]=0;
+    }
+    if (password && pass_size) {
+        size_t len=strnlen(s_ram.wifi_pass,sizeof(s_ram.wifi_pass));
+        if (len>=pass_size) len=pass_size-1;
+        memcpy(password,s_ram.wifi_pass,len); password[len]=0;
+    }
+}
 void player_settings_capture(player_settings_t *out)
 {
     ui_device_state_t *st=ui_get_device_state();
@@ -335,6 +400,15 @@ void player_settings_capture(player_settings_t *out)
     s_ram.bt_paired=bt_audio_get_paired(s_ram.bt_paired_bda,
                                         s_ram.bt_paired_name,
                                         sizeof(s_ram.bt_paired_name));
+    /* Wi-Fi 记录由 wifi_audio 在连接成功后更新；这里同样只取 RAM 快照。 */
+    s_ram.wifi_saved=wifi_audio_get_saved(s_ram.wifi_ssid,
+                                          sizeof(s_ram.wifi_ssid),
+                                          s_ram.wifi_pass,
+                                          sizeof(s_ram.wifi_pass));
+    if (!s_ram.wifi_saved) {
+        s_ram.wifi_ssid[0]=0;
+        s_ram.wifi_pass[0]=0;
+    }
     /* U4 运行版本由链路 worker 在 FW_INFO 事件中更新；这里只取 RAM 快照。 */
     if (!bt_audio_get_u4_version(s_ram.u4_version, sizeof(s_ram.u4_version)))
         s_ram.u4_version[0]=0;
@@ -414,6 +488,9 @@ bool player_settings_equal(const player_settings_t *a, const player_settings_t *
           a->bt_paired==b->bt_paired &&
           !memcmp(a->bt_paired_bda,b->bt_paired_bda,6) &&
           !strcmp(a->bt_paired_name,b->bt_paired_name) &&
+          a->wifi_saved==b->wifi_saved &&
+          !strcmp(a->wifi_ssid,b->wifi_ssid) &&
+          !strcmp(a->wifi_pass,b->wifi_pass) &&
           !strcmp(a->u4_version,b->u4_version) &&
           !strcmp(a->song_folder,b->song_folder) &&
           !strcmp(a->song_audio,b->song_audio) &&
@@ -443,9 +520,18 @@ esp_err_t player_settings_save(const player_settings_t *v)
     if (v->brightness<5 || v->brightness>100 || v->volume>100 ||
         !memchr(v->song_folder,0,MUSIC_NAME_MAX) || !memchr(v->song_audio,0,MUSIC_NAME_MAX) ||
         !memchr(v->bt_paired_name,0,sizeof(v->bt_paired_name)) ||
+        !memchr(v->wifi_ssid,0,sizeof(v->wifi_ssid)) ||
+        !memchr(v->wifi_pass,0,sizeof(v->wifi_pass)) ||
         !memchr(v->u4_version,0,sizeof(v->u4_version)) ||
         v->ebook_count > PLAYER_SETTINGS_EBOOK_MAX)
         return ESP_ERR_INVALID_ARG;
+    if (v->wifi_saved) {
+        size_t sl = strnlen(v->wifi_ssid, sizeof(v->wifi_ssid));
+        size_t pl = strnlen(v->wifi_pass, sizeof(v->wifi_pass));
+        if (sl == 0 || sl > PLAYER_SETTINGS_WIFI_SSID_MAX - 1 ||
+            pl > PLAYER_SETTINGS_WIFI_PASS_MAX - 1)
+            return ESP_ERR_INVALID_ARG;
+    }
     for (unsigned i=0;i<v->ebook_count;++i) {
         const player_settings_ebook_t *e=&v->ebook[i];
         if (!e->key || !e->pages ||

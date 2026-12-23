@@ -31,6 +31,7 @@
 
 #include "bt_audio.h"
 #include "bt_audio_stream.h"
+#include "wifi_audio.h"
 #include "link_protocol.h"
 #include "u4_power.h"
 #include "driver/gpio.h"
@@ -106,11 +107,19 @@ enum {
     BT_LINK_MSG_MEDIA_STOP,
     BT_LINK_MSG_VOLUME,
     BT_LINK_MSG_FORGET,
+    BT_LINK_MSG_WIFI_SCAN_START,
+    BT_LINK_MSG_WIFI_SCAN_STOP,
+    BT_LINK_MSG_WIFI_CONNECT,
+    BT_LINK_MSG_WIFI_FORGET,
 };
 
+#define BT_LINK_CMD_DATA_MAX 100
 typedef struct {
     uint8_t cmd;
-    uint8_t bda[6];
+    uint8_t len;
+    /* BT uses the first 6 bytes as BDA/volume; Wi-Fi CONNECT stores
+     * [ssid_len][pass_len][ssid][pass] (max 2+32+64=98). */
+    uint8_t data[BT_LINK_CMD_DATA_MAX];
 } bt_link_msg_t;
 
 /* ============================ worker 状态 ============================ */
@@ -118,7 +127,8 @@ typedef struct {
 static QueueHandle_t s_queue;
 static TaskHandle_t s_task;
 static atomic_bool s_ready;      /**< 已收到 U4 的 READY 事件 */
-static atomic_bool s_enabled;    /**< 用户开关意图（由 bt_audio 设置） */
+static atomic_bool s_enabled;    /**< 蓝牙用户开关意图（由 bt_audio 设置） */
+static atomic_bool s_wifi_enabled; /**< Wi-Fi 开关意图（由 wifi_audio 设置） */
 static atomic_bool s_u4_ota_active;
 
 static sdmmc_card_t *s_card;
@@ -126,7 +136,10 @@ static sdmmc_host_t s_host;
 static essl_handle_t s_essl;
 static bool s_slot_inited;
 static bool s_hello_confirmed;
-static bool s_applied_enabled;
+static bool s_applied_radio;     /**< 上次应用的 U4 上电/链路请求 */
+static bool s_applied_bt;        /**< 上次应用的蓝牙开关状态 */
+static bool s_wifi_cmd_sent;     /**< 当前链路是否已发送 WIFI_ENABLE */
+static bool s_wifi_scan_req;     /**< P4 已请求 Wi-Fi 扫描 */
 /* 扫描/连接时序：U4 的 CONNECT 处理会 cancel_discovery() 后立即 connect，
  * 询问尚未停止时容易导致 SDP/AVDTP 超时。这里先发 SCAN_STOP，等 U4 的
  * STATE 事件确认已离开 DISCOVERING 后再发 CONNECT；事件丢失时 2 秒兜底。 */
@@ -179,9 +192,9 @@ static DRAM_DMA_ALIGNED_ATTR uint8_t s_rx_chunk[256];
 
 static void send_cmd(uint8_t opcode, const void *arg, size_t arg_len)
 {
-    if (!s_essl || arg_len > 32) return;
+    if (!s_essl || arg_len > BT_LINK_CMD_DATA_MAX) return;
 
-    uint8_t payload[1 + 32];
+    uint8_t payload[1 + BT_LINK_CMD_DATA_MAX];
     payload[0] = opcode;
     if (arg_len) memcpy(payload + 1, arg, arg_len);
 
@@ -218,6 +231,8 @@ static void send_hello(void)
     send_cmd(LINK_CMD_HELLO, NULL, 0);
     s_last_hello_us = esp_timer_get_time();
     s_hello_confirmed = false;
+    /* READY 到达后会按当前模式重新下发 WIFI_ENABLE。 */
+    s_wifi_cmd_sent = false;
 }
 
 /* ============================ 事件解析 ============================ */
@@ -242,9 +257,23 @@ static void handle_event(const uint8_t *payload, size_t len)
         }
         atomic_store(&s_ready, true);
         s_proto_version = version;
-        /* 由 bt_audio 在 ready 回调里决定“自动连接已配对设备”或“补发
+        /* Wi-Fi 模式：先让 U4 关闭蓝牙扫描/连接并启动 Wi-Fi STA，再通知
+         * wifi_audio 自动连接/补发扫描，保证 WIFI_ENABLE 先于后续 Wi-Fi
+         * 命令到达 U4。蓝牙模式不需要额外使能命令。 */
+        bool wifi_on = atomic_load(&s_wifi_enabled);
+        if (wifi_on && !s_wifi_cmd_sent) {
+            send_cmd(LINK_CMD_WIFI_ENABLE, NULL, 0);
+            s_wifi_cmd_sent = true;
+        } else if (!wifi_on) {
+            s_wifi_cmd_sent = false;
+        }
+        s_applied_bt = atomic_load(&s_enabled);
+        /* 由 bt_audio/wifi_audio 在 ready 回调里决定“自动连接”或“补发
          * 扫描”：若这里直接开始搜索，会与紧接着的 CONNECT 命令冲突。 */
         bt_audio_link_set_ready(true);
+        wifi_audio_link_set_ready(true);
+        if (wifi_on && s_wifi_scan_req)
+            send_cmd(LINK_CMD_WIFI_SCAN_START, NULL, 0);
         /* v2 query; never send it to a v1 U4 (it would answer error 4 and
          * be mistaken for a Bluetooth error). The cached version is only
          * for display/U4-update checks. */
@@ -401,6 +430,39 @@ static void handle_event(const uint8_t *payload, size_t len)
             }
         }
         break;
+    case LINK_EVT_WIFI_STATE:
+        if (len >= 3)
+            wifi_audio_link_state(payload[1], payload[2]);
+        break;
+    case LINK_EVT_WIFI_SCAN_RESULT: {
+        /* [event][ssid_len][ssid 32][rssi][authmode] */
+        if (len < 1 + 1 + LINK_WIFI_SSID_MAX + 2) break;
+        const uint8_t *p = payload + 1;
+        uint8_t ssid_len = p[0];
+        if (ssid_len > LINK_WIFI_SSID_MAX) ssid_len = LINK_WIFI_SSID_MAX;
+        char ssid[LINK_WIFI_SSID_MAX + 1];
+        memcpy(ssid, p + 1, ssid_len);
+        ssid[ssid_len] = '\0';
+        int8_t rssi = (int8_t)p[1 + LINK_WIFI_SSID_MAX];
+        uint8_t auth = p[2 + LINK_WIFI_SSID_MAX];
+        wifi_audio_link_scan_add(ssid, ssid_len, rssi, auth);
+        break;
+    }
+    case LINK_EVT_WIFI_CONNECTED: {
+        if (len < 2) break;
+        const uint8_t *p = payload + 1;
+        uint8_t ssid_len = p[0];
+        if (ssid_len > LINK_WIFI_SSID_MAX) ssid_len = LINK_WIFI_SSID_MAX;
+        if (1 + 1 + ssid_len > len) ssid_len = (uint8_t)(len - 2);
+        char ssid[LINK_WIFI_SSID_MAX + 1];
+        memcpy(ssid, p + 1, ssid_len);
+        ssid[ssid_len] = '\0';
+        wifi_audio_link_connected(ssid, ssid_len);
+        break;
+    }
+    case LINK_EVT_WIFI_DISCONNECTED:
+        if (len >= 2) wifi_audio_link_disconnected(payload[1]);
+        break;
     default:
         ESP_LOGW(TAG, "unknown event %u", (unsigned)payload[0]);
         break;
@@ -493,7 +555,11 @@ static void link_close(void)
 {
     atomic_store(&s_ready, false);
     bt_audio_link_set_ready(false);
+    wifi_audio_link_set_ready(false);
     s_hello_confirmed = false;
+    s_wifi_cmd_sent = false;
+    s_wifi_scan_req = false;
+    s_applied_bt = false;
     s_scan_active = false;
     s_bt_state = LINK_BT_IDLE;
     s_connect_pending = false;
@@ -615,6 +681,9 @@ static esp_err_t link_open(void)
     s_last_reg_us = 0;
     s_proto_version = 0;
     s_fw_info_requested = false;
+    s_wifi_cmd_sent = false;
+    s_wifi_scan_req = false;
+    s_applied_bt = atomic_load(&s_enabled);
 
     /* 先读协议版本；U4 的 link_init 在 BT 初始化之前完成，正常情况下
      * 此时应为 1。版本不对不立即关闭链路，交给后续 HELLO/周期检查。 */
@@ -653,7 +722,9 @@ static void poll_registers(int64_t now)
                      (unsigned)version, esp_err_to_name(err));
             atomic_store(&s_ready, false);
             bt_audio_link_set_ready(false);
+            wifi_audio_link_set_ready(false);
             s_hello_confirmed = false;
+            s_wifi_cmd_sent = false;
         }
         /* 把重试基准设为当前时刻：主循环 1 秒后重发 HELLO，避免 0 值
          * 让重发条件永远不成立。 */
@@ -681,6 +752,7 @@ static void poll_registers(int64_t now)
 static void handle_msg(const bt_link_msg_t *msg)
 {
     bool enabled = atomic_load(&s_enabled);
+    bool wifi_on = atomic_load(&s_wifi_enabled);
 
     switch (msg->cmd) {
     case BT_LINK_MSG_SCAN_START:
@@ -703,13 +775,13 @@ static void handle_msg(const bt_link_msg_t *msg)
                 send_cmd(LINK_CMD_SCAN_STOP, NULL, 0);
             s_scan_active = false;
             s_connect_pending = true;
-            memcpy(s_pending_bda, msg->bda, 6);
+            memcpy(s_pending_bda, msg->data, 6);
             s_stop_seen = false;
             int64_t now = esp_timer_get_time();
             s_connect_not_before_us = now + 100000;      /* 100 ms */
             s_connect_deadline_us = now + 2000000;       /* 2 s 兜底 */
         } else if (s_hello_confirmed) {
-            send_cmd(LINK_CMD_CONNECT, msg->bda, 6);
+            send_cmd(LINK_CMD_CONNECT, msg->data, 6);
         }
         break;
     case BT_LINK_MSG_DISCONNECT:
@@ -737,10 +809,10 @@ static void handle_msg(const bt_link_msg_t *msg)
         break;
     case BT_LINK_MSG_FORGET:
         if (s_hello_confirmed)
-            send_cmd(LINK_CMD_FORGET, msg->bda, 6);
+            send_cmd(LINK_CMD_FORGET, msg->data, 6);
         break;
     case BT_LINK_MSG_VOLUME: {
-        uint8_t volume = msg->bda[0] > 127 ? 127 : msg->bda[0];
+        uint8_t volume = msg->data[0] > 127 ? 127 : msg->data[0];
         s_volume_127 = volume;
         /* 没有 A2DP 连接时 AVRCP 音量命令无意义，等连接/推流时补发。 */
         if (enabled && s_hello_confirmed && bt_audio_is_connected()) {
@@ -749,6 +821,26 @@ static void handle_msg(const bt_link_msg_t *msg)
         }
         break;
     }
+    case BT_LINK_MSG_WIFI_SCAN_START:
+        if (!wifi_on) break;
+        s_wifi_scan_req = true;
+        if (s_hello_confirmed && s_wifi_cmd_sent)
+            send_cmd(LINK_CMD_WIFI_SCAN_START, NULL, 0);
+        break;
+    case BT_LINK_MSG_WIFI_SCAN_STOP:
+        s_wifi_scan_req = false;
+        if (s_hello_confirmed && s_wifi_cmd_sent)
+            send_cmd(LINK_CMD_WIFI_SCAN_STOP, NULL, 0);
+        break;
+    case BT_LINK_MSG_WIFI_CONNECT:
+        if (!wifi_on || !s_hello_confirmed || !s_wifi_cmd_sent) break;
+        if (msg->len > BT_LINK_CMD_DATA_MAX) break;
+        send_cmd(LINK_CMD_WIFI_CONNECT, msg->data, msg->len);
+        break;
+    case BT_LINK_MSG_WIFI_FORGET:
+        if (s_hello_confirmed && s_wifi_cmd_sent)
+            send_cmd(LINK_CMD_WIFI_FORGET, NULL, 0);
+        break;
     default:
         break;
     }
@@ -767,6 +859,7 @@ static void apply_disabled(void)
     s_last_pcm_us = 0;
     bt_stream_reset();
     if (!s_hello_confirmed) return;
+    send_cmd(LINK_CMD_SCAN_STOP, NULL, 0);
     send_cmd(LINK_CMD_MEDIA_STOP, NULL, 0);
     send_cmd(LINK_CMD_DISCONNECT, NULL, 0);
 }
@@ -916,22 +1009,25 @@ static void link_task(void *arg)
     s_u4_powered = false;
     s_link_open_after_us = 0;
     s_power_off_at_us = 0;
-    if (!atomic_load(&s_enabled) && !atomic_load(&s_u4_ota_active))
+    if (!atomic_load(&s_enabled) && !atomic_load(&s_wifi_enabled) &&
+        !atomic_load(&s_u4_ota_active))
         u4_power_hold_reset();
 
     for (;;) {
-        bool enabled = atomic_load(&s_enabled);
+        bool bt_on = atomic_load(&s_enabled);
+        bool wifi_on = atomic_load(&s_wifi_enabled);
+        bool radio_on = bt_on || wifi_on;
         int64_t now = esp_timer_get_time();
 
-        if (enabled != s_applied_enabled) {
-            s_applied_enabled = enabled;
-            if (enabled) {
+        if (radio_on != s_applied_radio) {
+            s_applied_radio = radio_on;
+            if (radio_on) {
                 /* 快速 off→on 时取消仍在等待的断电，链路无需重建。 */
                 s_power_off_at_us = 0;
                 if (!s_u4_powered) {
                     u4_power_release();
                     s_u4_powered = true;
-                    /* U4 刚释放 CHIP_PU 时要经历 ROM/应用启动和蓝牙 RF
+                    /* U4 刚释放 CHIP_PU 时要经历 ROM/应用启动和 RF
                      * 初始化，先等它完成启动再探测 SDIO。 */
                     s_link_open_after_us = now + 1500000;
                     s_u4_reset_us = now;
@@ -939,16 +1035,20 @@ static void link_task(void *arg)
                     ESP_LOGI(TAG, "U4 powered on; waiting for boot");
                 }
             } else {
-                /* 先在链路仍可用时通知 U4 停止媒体并断开 A2DP/AVRCP，
-                 * 留 600ms 处理事件；之后关闭 SDIO 并拉低 CHIP_PU。
-                 * 只动 EN，不关闭 ALDO3。 */
+                /* 先在链路仍可用时通知 U4 停止媒体并断开 A2DP/AVRCP、
+                 * 关闭 Wi-Fi，留 600ms 处理事件；之后关闭 SDIO 并拉低
+                 * CHIP_PU。只动 EN，不关闭 ALDO3。 */
                 apply_disabled();
+                if (s_hello_confirmed && s_wifi_cmd_sent)
+                    send_cmd(LINK_CMD_WIFI_DISABLE, NULL, 0);
+                s_wifi_cmd_sent = false;
+                s_wifi_scan_req = false;
                 s_power_off_at_us = now + 600000;
-                ESP_LOGI(TAG, "Bluetooth off; U4 power-off in 600 ms");
+                ESP_LOGI(TAG, "Radio off; U4 power-off in 600 ms");
             }
         }
 
-        if (!enabled) {
+        if (!radio_on) {
             /* 断电等待窗口内链路仍打开，继续处理事件；到期后关闭
              * SDIO 再把 U4 拉回复位。 */
             if (s_power_off_at_us && now >= s_power_off_at_us) {
@@ -969,7 +1069,7 @@ static void link_task(void *arg)
 
         if (!s_essl) {
             /* 关闭状态或 U4 尚未释放时绝不探测 SDIO。 */
-            if (!enabled || !s_u4_powered) {
+            if (!radio_on || !s_u4_powered) {
                 vTaskDelay(pdMS_TO_TICKS(100));
                 continue;
             }
@@ -1004,6 +1104,30 @@ static void link_task(void *arg)
             }
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
+        }
+
+        /* 链路保持打开时的蓝牙/Wi-Fi 模式切换：先下发模式命令，再处理
+         * 用户命令队列，保证 WIFI_DISABLE / WIFI_ENABLE 的顺序早于后续
+         * SCAN_START / CONNECT，避免两套射频同时活动。 */
+        if (s_hello_confirmed) {
+            if (!bt_on && s_applied_bt) {
+                apply_disabled();
+                ESP_LOGI(TAG, "Bluetooth disabled; link kept for Wi-Fi");
+            }
+            if (!wifi_on && s_wifi_cmd_sent) {
+                send_cmd(LINK_CMD_WIFI_DISABLE, NULL, 0);
+                s_wifi_cmd_sent = false;
+                s_wifi_scan_req = false;
+                ESP_LOGI(TAG, "Wi-Fi disabled; radio released for Bluetooth");
+            }
+            if (wifi_on && !s_wifi_cmd_sent) {
+                send_cmd(LINK_CMD_WIFI_ENABLE, NULL, 0);
+                s_wifi_cmd_sent = true;
+                if (s_wifi_scan_req)
+                    send_cmd(LINK_CMD_WIFI_SCAN_START, NULL, 0);
+                ESP_LOGI(TAG, "Wi-Fi enabled; Bluetooth stopped");
+            }
+            s_applied_bt = bt_on;
         }
 
         /* 先处理主机命令，减少打开设置页/点击设备后的延迟。 */
@@ -1077,6 +1201,11 @@ void bt_link_set_enabled(bool enabled)
     atomic_store(&s_enabled, enabled);
 }
 
+void bt_link_set_wifi_enabled(bool enabled)
+{
+    atomic_store(&s_wifi_enabled, enabled);
+}
+
 bool bt_link_is_ready(void)
 {
     return atomic_load(&s_ready);
@@ -1087,16 +1216,22 @@ void bt_link_u4_ota_set_active(bool active)
     atomic_store(&s_u4_ota_active, active);
 }
 
-static bool push_msg(uint8_t cmd, const uint8_t *bda)
+static bool push_msg_ex(uint8_t cmd, const void *arg, uint8_t arg_len)
 {
     if (!s_queue) return false;
-    bt_link_msg_t msg = {.cmd = cmd};
-    if (bda) memcpy(msg.bda, bda, 6);
+    if (arg_len > BT_LINK_CMD_DATA_MAX) return false;
+    bt_link_msg_t msg = {.cmd = cmd, .len = arg_len};
+    if (arg && arg_len) memcpy(msg.data, arg, arg_len);
     if (xQueueSend(s_queue, &msg, 0) != pdTRUE) {
         ESP_LOGW(TAG, "command queue full, cmd %u dropped", (unsigned)cmd);
         return false;
     }
     return true;
+}
+
+static bool push_msg(uint8_t cmd, const uint8_t *bda)
+{
+    return push_msg_ex(cmd, bda, bda ? 6 : 0);
 }
 
 void bt_link_scan_start(void)
@@ -1142,7 +1277,40 @@ void bt_link_forget(const uint8_t bda[6])
 void bt_link_set_volume(uint8_t volume)
 {
     if (!s_queue) return;
-    bt_link_msg_t msg = {.cmd = BT_LINK_MSG_VOLUME};
-    msg.bda[0] = volume > 127 ? 127 : volume;
-    (void)xQueueSend(s_queue, &msg, 0);
+    uint8_t v = volume > 127 ? 127 : volume;
+    (void)push_msg_ex(BT_LINK_MSG_VOLUME, &v, 1);
+}
+
+void bt_link_wifi_scan_start(void)
+{
+    (void)push_msg_ex(BT_LINK_MSG_WIFI_SCAN_START, NULL, 0);
+}
+
+void bt_link_wifi_scan_stop(void)
+{
+    (void)push_msg_ex(BT_LINK_MSG_WIFI_SCAN_STOP, NULL, 0);
+}
+
+esp_err_t bt_link_wifi_connect(const char *ssid, const char *password)
+{
+    if (!ssid) return ESP_ERR_INVALID_ARG;
+    size_t sl = strnlen(ssid, LINK_WIFI_SSID_MAX + 1);
+    size_t pl = password ? strnlen(password, LINK_WIFI_PASS_MAX + 1) : 0;
+    if (sl == 0 || sl > LINK_WIFI_SSID_MAX || pl > LINK_WIFI_PASS_MAX)
+        return ESP_ERR_INVALID_ARG;
+    if (!s_queue) return ESP_ERR_INVALID_STATE;
+    if (!atomic_load(&s_ready)) return ESP_ERR_INVALID_STATE;
+    uint8_t buf[2 + LINK_WIFI_SSID_MAX + LINK_WIFI_PASS_MAX];
+    buf[0] = (uint8_t)sl;
+    buf[1] = (uint8_t)pl;
+    memcpy(buf + 2, ssid, sl);
+    if (pl) memcpy(buf + 2 + sl, password, pl);
+    if (!push_msg_ex(BT_LINK_MSG_WIFI_CONNECT, buf, (uint8_t)(2 + sl + pl)))
+        return ESP_ERR_TIMEOUT;
+    return ESP_OK;
+}
+
+void bt_link_wifi_forget(void)
+{
+    (void)push_msg_ex(BT_LINK_MSG_WIFI_FORGET, NULL, 0);
 }

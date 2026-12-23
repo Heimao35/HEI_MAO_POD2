@@ -14,8 +14,10 @@
 #include "ui_clock_settings.h"
 #include "ui_motion_settings.h"
 #include "ui_bluetooth_settings.h"
+#include "ui_wifi_settings.h"
 #include "ui_lock_wallpaper_settings.h"
 #include "bt_audio.h"
+#include "wifi_audio.h"
 #include <string.h>
 
 static lv_obj_t *s_page = NULL; /**< 设置页面容器 */
@@ -28,15 +30,22 @@ static lv_obj_t *s_bt_button = NULL;
 static lv_obj_t *s_bt_icon = NULL;
 static lv_obj_t *s_bt_caption = NULL;
 static bool s_bt_visual_on = false;
+/* Wi-Fi 入口按钮及配色状态：与蓝牙入口逻辑完全一致，短按切换开关、
+ * 长按进入配网页；开启时同样反白显示，与蓝牙互斥由后端保证。 */
+static lv_obj_t *s_wifi_button = NULL;
+static lv_obj_t *s_wifi_icon = NULL;
+static lv_obj_t *s_wifi_caption = NULL;
+static bool s_wifi_visual_on = false;
 /* 标题右侧的 Vx.x.x(x.x.x) 标签；只显示，不接触摸/手势。 */
 static lv_obj_t *s_version_label = NULL;
 
-/* 蓝牙入口的长按消费标志。
+/* 蓝牙/Wi-Fi 入口的长按消费标志。
  *
  * LVGL 在 LONG_PRESSED 之后，用户松手时仍会向同一对象发送 CLICKED。
- * 如果不做区分，长按进入蓝牙页面的同时还会执行一次短按的开关切换。
+ * 如果不做区分，长按进入子页面的同时还会执行一次短按的开关切换。
  * 每次新的 PRESSED 先把标志清零，保证上一轮残留不影响下一次短按。 */
 static bool s_bt_long_pressed = false;
+static bool s_wifi_long_pressed = false;
 
 /** 设置项信息表 */
 static const struct {
@@ -58,26 +67,27 @@ static const struct {
 #define ITEM_COUNT (sizeof(s_items) / sizeof(s_items[0]))
 
 /**
- * @brief 把蓝牙入口按钮绘制成“开/关”两种颜色状态。
+ * @brief 把入口按钮绘制成“开/关”两种颜色状态（蓝牙/Wi-Fi 共用）。
  *
- * 开：白色圆形底 + 黑色蓝牙图标 + 白色“蓝牙”文字，与蓝牙子页里
- *     白色选中轨道的大开关保持一致；
+ * 开：白色圆形底 + 黑色图标 + 白色文字，与子页里白色选中轨道的大开关
+ *     保持一致；
  * 关：深灰圆底 + 白色图标 + 灰色文字，与其他设置按钮完全一致。
  *
  * 只改变颜色，不改变 100px 圆形按钮的尺寸、两列网格位置、图标字形
  * 或触摸目标；也不新增动画，避免影响原有设置页手势和布局。
  */
-static void bt_button_apply(bool on)
+static void entry_button_apply(lv_obj_t *btn, lv_obj_t *icon,
+                               lv_obj_t *caption, bool on)
 {
-    if (!s_bt_button || !s_bt_icon || !s_bt_caption) return;
+    if (!btn || !icon || !caption) return;
     if (on) {
-        lv_obj_set_style_bg_color(s_bt_button, UI_COLOR_TEXT, 0);
-        lv_obj_set_style_text_color(s_bt_icon, UI_COLOR_ON_ACCENT, 0);
-        lv_obj_set_style_text_color(s_bt_caption, UI_COLOR_TEXT, 0);
+        lv_obj_set_style_bg_color(btn, UI_COLOR_TEXT, 0);
+        lv_obj_set_style_text_color(icon, UI_COLOR_ON_ACCENT, 0);
+        lv_obj_set_style_text_color(caption, UI_COLOR_TEXT, 0);
     } else {
-        lv_obj_set_style_bg_color(s_bt_button, UI_COLOR_CONTROL_BG, 0);
-        lv_obj_set_style_text_color(s_bt_icon, UI_COLOR_TEXT, 0);
-        lv_obj_set_style_text_color(s_bt_caption, UI_COLOR_TEXT_CAPTION, 0);
+        lv_obj_set_style_bg_color(btn, UI_COLOR_CONTROL_BG, 0);
+        lv_obj_set_style_text_color(icon, UI_COLOR_TEXT, 0);
+        lv_obj_set_style_text_color(caption, UI_COLOR_TEXT_CAPTION, 0);
     }
 }
 
@@ -88,7 +98,30 @@ void ui_settings_refresh_bluetooth(void)
     /* 状态未变化时避免重复设置样式，减少无意义的重绘。 */
     if (on == s_bt_visual_on) return;
     s_bt_visual_on = on;
-    bt_button_apply(on);
+    entry_button_apply(s_bt_button, s_bt_icon, s_bt_caption, on);
+}
+
+void ui_settings_refresh_wifi(void)
+{
+    if (!s_wifi_button) return;
+    bool on = wifi_audio_is_enabled();
+    if (on == s_wifi_visual_on) return;
+    s_wifi_visual_on = on;
+    entry_button_apply(s_wifi_button, s_wifi_icon, s_wifi_caption, on);
+}
+
+static void wifi_item_pressed_cb(lv_event_t *e)
+{
+    (void)e;
+    s_wifi_long_pressed = false;
+}
+
+static void wifi_item_long_pressed_cb(lv_event_t *e)
+{
+    unsigned idx = (unsigned)(uintptr_t)lv_event_get_user_data(e);
+    if (idx != 0) return;
+    s_wifi_long_pressed = true;
+    ui_wifi_settings_show();
 }
 
 /**
@@ -132,16 +165,31 @@ static void bt_item_long_pressed_cb(lv_event_t *e)
 static void item_click_cb(lv_event_t *e)
 {
     int idx = (int)(uintptr_t)lv_event_get_user_data(e);
-    if (idx == 1) {
+    if (idx == 0) {
+        if (s_wifi_long_pressed) {
+            s_wifi_long_pressed = false;
+            return;
+        }
+        /* Wi-Fi 入口与蓝牙一致：短按切换开关，打开时后端会自动关闭
+         * 蓝牙并尝试连接已保存网络；长按进入配网页。立即刷新两个入口
+         * 的颜色，体现射频互斥导致的联动关闭。 */
+        bool on = !wifi_audio_is_enabled();
+        wifi_audio_set_enabled(on);
+        if (!on) wifi_audio_scan_stop();
+        ui_settings_refresh_wifi();
+        ui_settings_refresh_bluetooth();
+    }
+    else if (idx == 1) {
         if (s_bt_long_pressed) {
             s_bt_long_pressed = false;
             return;
         }
-        /* 只记录用户意图并更新开关；真正的 U4 链路启停由 bt_audio
-         * 后端异步完成。短按不打开页面，页面内另有同样的开关。
-         * 立即刷新按钮颜色，让用户在网格上就能看出开关已经切换。 */
+        /* 只记录用户意图并更新开关；打开蓝牙时后端自动关闭 Wi-Fi，
+         * 真正的 U4 链路启停由 bt_audio 后端异步完成。短按不打开页面，
+         * 页面内另有同样的开关。立即刷新两个入口颜色体现互斥联动。 */
         bt_audio_set_enabled(!bt_audio_is_enabled());
         ui_settings_refresh_bluetooth();
+        ui_settings_refresh_wifi();
     }
     else if(idx==2) ui_motion_settings_show();
     else if(idx==3) ui_clock_settings_show();
@@ -261,9 +309,15 @@ void ui_settings_create(lv_obj_t *parent)
         lv_obj_add_event_cb(btn, item_click_cb, LV_EVENT_CLICKED,
                             (void *)(uintptr_t)i);
 
-        /* 仅蓝牙入口（索引 1）注册长按：短按切换开关，长按进入设置
-         * 子页。默认长按阈值沿用 LVGL 的 400ms，不修改全局输入参数；
-         * 其他设置项保持原有单击行为。 */
+        /* Wi-Fi（索引 0）与蓝牙（索引 1）入口注册长按：短按切换开关、
+         * 长按进入各自设置/配网页。默认长按阈值沿用 LVGL 的 400ms，
+         * 不修改全局输入参数；其他设置项保持原有单击行为。 */
+        if (i == 0) {
+            lv_obj_add_event_cb(btn, wifi_item_pressed_cb, LV_EVENT_PRESSED,
+                                (void *)(uintptr_t)i);
+            lv_obj_add_event_cb(btn, wifi_item_long_pressed_cb,
+                                LV_EVENT_LONG_PRESSED, (void *)(uintptr_t)i);
+        }
         if (i == 1) {
             lv_obj_add_event_cb(btn, bt_item_pressed_cb, LV_EVENT_PRESSED,
                                 (void *)(uintptr_t)i);
@@ -302,8 +356,9 @@ void ui_settings_create(lv_obj_t *parent)
             lv_obj_set_style_text_color(ico, UI_COLOR_TEXT, 0);
             lv_obj_set_style_text_font(ico, &lv_font_montserrat_26, 0);
             lv_obj_center(ico);
-            /* 蓝牙图标在开启时反色，需要保留指针。其他图标仍由 LVGL
-             * 正常管理，不额外保存。 */
+            /* Wi-Fi/蓝牙图标在开启时反色，需要保留指针。其他图标仍由
+             * LVGL 正常管理，不额外保存。 */
+            if (i == 0) s_wifi_icon = ico;
             if (i == 1) s_bt_icon = ico;
         }
 
@@ -313,16 +368,23 @@ void ui_settings_create(lv_obj_t *parent)
         lv_obj_set_style_text_color(lbl, UI_COLOR_TEXT_CAPTION, 0);
         lv_obj_set_style_text_font(lbl, ui_font_14(), 0);
         lv_obj_align(lbl, LV_ALIGN_BOTTOM_MID, 0, 0);
+        if (i == 0) {
+            s_wifi_button = btn;
+            s_wifi_caption = lbl;
+        }
         if (i == 1) {
             s_bt_button = btn;
             s_bt_caption = lbl;
         }
     }
 
-    /* 按当前蓝牙电源意图初始化入口外观（上电默认关闭）。这里只设置
-     * 颜色，不读取 NVS、不启动链路，也不改变任何按钮位置。 */
+    /* 按当前 Wi-Fi/蓝牙电源意图初始化入口外观（上电默认关闭）。这里
+     * 只设置颜色，不读取 NVS、不启动链路，也不改变任何按钮位置。 */
+    s_wifi_visual_on = wifi_audio_is_enabled();
+    entry_button_apply(s_wifi_button, s_wifi_icon, s_wifi_caption,
+                       s_wifi_visual_on);
     s_bt_visual_on = bt_audio_is_enabled();
-    bt_button_apply(s_bt_visual_on);
+    entry_button_apply(s_bt_button, s_bt_icon, s_bt_caption, s_bt_visual_on);
 
     lv_obj_add_flag(s_page, LV_OBJ_FLAG_HIDDEN);
     s_visible = false;
@@ -356,9 +418,10 @@ void ui_settings_show(void)
 {
     if (!s_page || s_visible) return;
 
-    /* 蓝牙子页的开关可能在设置主页被覆盖期间改变电源意图；展开设置
-     * 主页时先同步入口按钮颜色。只比较 RAM 状态，不访问后端硬件。 */
+    /* 子页开关可能在设置主页被覆盖期间改变电源意图（含蓝牙/Wi-Fi 互斥
+     * 联动）；展开设置主页时同步两个入口按钮颜色，只读 RAM 状态。 */
     ui_settings_refresh_bluetooth();
+    ui_settings_refresh_wifi();
     /* U4 版本可能在本页隐藏期间由链路 worker 更新；展开时同步一次。 */
     ui_settings_refresh_version();
 

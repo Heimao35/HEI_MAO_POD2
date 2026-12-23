@@ -37,6 +37,14 @@ bool bt_audio_get_paired(uint8_t bda[6], char *name, size_t name_size)
     memcpy(name,bt_name_double,n); name[n]=0;
     return true;
 }
+/* Wi-Fi saved network double: the existing settings tests keep it absent. */
+bool wifi_audio_get_saved(char *ssid, size_t ssid_size,
+                          char *password, size_t pass_size)
+{
+    if (ssid && ssid_size) ssid[0] = 0;
+    if (password && pass_size) password[0] = 0;
+    return false;
+}
 esp_err_t nvs_flash_init(void) { return init_result; }
 esp_err_t nvs_open(const char *ns,int mode,nvs_handle_t *h)
 { assert(!opened && !strcmp(ns,"player")); opened=true; writable=mode==NVS_READWRITE; *h=1; ++opens; return ESP_OK; }

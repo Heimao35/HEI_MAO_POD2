@@ -48,7 +48,7 @@ static void handle_info(void)
     if (running && running->subtype >= ESP_PARTITION_SUBTYPE_APP_OTA_MIN)
         slot = (uint8_t)(running->subtype - ESP_PARTITION_SUBTYPE_APP_OTA_MIN);
     const esp_app_desc_t *desc = esp_app_get_description();
-    link_send_fw_info(slot, LINK_FW_FLAG_OTA_CAPABLE,
+    link_send_fw_info(slot, LINK_FW_FLAG_OTA_CAPABLE | LINK_FW_FLAG_WIFI_CAPABLE,
                       desc ? desc->version : "");
 }
 

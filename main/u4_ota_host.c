@@ -9,6 +9,7 @@
 
 #include "link_protocol.h"
 #include "bt_audio.h"
+#include "wifi_audio.h"
 #include "bt_link.h"
 #include "player_settings.h"
 #include "u4_power.h"
@@ -475,8 +476,8 @@ esp_err_t u4_ota_host_update(const char *path, uint32_t size,
                              u4_ota_result_t *out)
 {
     if (!path || !size || !bin_version) return ESP_ERR_INVALID_ARG;
-    if (bt_audio_is_enabled()) {
-        /* Never fight the normal bt_link worker or an active A2DP stream. */
+    if (bt_audio_is_enabled() || wifi_audio_is_enabled()) {
+        /* Never fight the normal bt_link worker or an active A2DP/Wi-Fi link. */
         return ESP_ERR_INVALID_STATE;
     }
 

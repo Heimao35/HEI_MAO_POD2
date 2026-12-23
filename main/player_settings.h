@@ -9,6 +9,9 @@
 #define PLAYER_SETTINGS_BT_NAME_MAX 33
 /* U4 app descriptor 的 version 字段为 32 字节；缓存一个 NUL。 */
 #define PLAYER_SETTINGS_U4_VERSION_MAX 32
+/* 最近一次成功连接的 Wi-Fi：SSID 最多 32 字节、密码最多 64 字节。 */
+#define PLAYER_SETTINGS_WIFI_SSID_MAX 33
+#define PLAYER_SETTINGS_WIFI_PASS_MAX 65
 
 /* 阅读进度采用固定 16 条 LRU 表：key 由书名/TXT 大小/修改时间/排版版本
  * 组成，页码只对同一文件同一排版有效。16×20B 仍使整个设置 blob 保持在
@@ -41,6 +44,11 @@ typedef struct {
     bool bt_paired;
     uint8_t bt_paired_bda[6];
     char bt_paired_name[PLAYER_SETTINGS_BT_NAME_MAX];
+    /* 最近一次成功连接的 Wi-Fi（单个）。只在 U4 报告获得 IP 后更新；
+     * Wi-Fi 开关状态按需求不持久化，上电默认关闭。 */
+    bool wifi_saved;
+    char wifi_ssid[PLAYER_SETTINGS_WIFI_SSID_MAX];
+    char wifi_pass[PLAYER_SETTINGS_WIFI_PASS_MAX];
     /* 最后一次由 U4 FW_INFO 报告的运行版本；只用于设置页显示和
      * U4 更新前的版本比较。空字符串表示尚未成功查询过。 */
     char u4_version[PLAYER_SETTINGS_U4_VERSION_MAX];
@@ -72,6 +80,10 @@ void player_settings_get_anti_touch(bool *anti_touch);
  * 把结果交给 bt_audio_set_paired，供“打开蓝牙自动重连”使用。 */
 void player_settings_get_bluetooth(bool *valid, uint8_t bda[6],
                                    char *name, size_t name_size);
+/* 读取 NVS 快照中的已保存 Wi-Fi；仅访问 RAM。main 在 wifi_audio_init 后
+ * 调用，把结果交给 wifi_audio_set_saved，供打开 Wi-Fi 自动连接。 */
+void player_settings_get_wifi(bool *valid, char *ssid, size_t ssid_size,
+                              char *password, size_t pass_size);
 /* 最近一次 U4 FW_INFO 的版本；仅读 RAM。空字符串表示未知。 */
 void player_settings_get_u4_version(char *version, size_t version_size);
 /* U4 更新任务在主固件重启前立即落盘的小缓存（NVS player/u4ver）。

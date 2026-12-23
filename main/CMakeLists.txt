@@ -1,4 +1,4 @@
-idf_component_register(SRCS "microphone_module.c" "haptic.c" "alarm.c" "pomodoro.c" "module_manager.c" "speaker_module.c" "camera_preview.c" "camera_module.c" "usb_audio.c" "wallpaper.c" "sd_bulk_read.c" "ebook.c" "bt_audio.c" "jpeg_codec.c" "firmware_update.c" "u4_ota_host.c" "main.c"
+idf_component_register(SRCS "wifi_audio.c" "microphone_module.c" "haptic.c" "alarm.c" "pomodoro.c" "module_manager.c" "speaker_module.c" "camera_preview.c" "camera_module.c" "usb_audio.c" "wallpaper.c" "sd_bulk_read.c" "ebook.c" "bt_audio.c" "jpeg_codec.c" "firmware_update.c" "u4_ota_host.c" "main.c"
                               "sd_card.c"
                               "lock_animation.c"
                               "video_mjpeg.c"
@@ -51,6 +51,7 @@ idf_component_register(SRCS "microphone_module.c" "haptic.c" "alarm.c" "pomodoro
                               "ui/ui_clock_settings.c"
                               "ui/ui_motion_settings.c"
                               "ui/ui_bluetooth_settings.c"
+                              "ui/ui_wifi_settings.c"
                               "ui/ui_lock_wallpaper_settings.c"
                               "ui/ui_wallpaper_picker.c"
                               "ui/ui_manager.c"

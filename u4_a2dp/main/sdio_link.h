@@ -48,6 +48,12 @@ void link_send_error(uint8_t code);
 /* v2 OTA events. version is copied into a NUL-padded 32-byte field. */
 void link_send_fw_info(uint8_t running_slot, uint8_t flags, const char *version);
 void link_send_fw_ack(uint8_t opcode, uint8_t status, uint32_t next_offset);
+/* Wi-Fi STA events forwarded to the P4. */
+void link_send_wifi_state(uint8_t state, uint8_t reason);
+void link_send_wifi_scan_result(const char *ssid, uint8_t ssid_len,
+                                int8_t rssi, uint8_t authmode);
+void link_send_wifi_connected(const char *ssid, uint8_t ssid_len);
+void link_send_wifi_disconnected(uint8_t reason);
 
 /* Update the negotiated SBC sample rate; resets the test-tone phase. */
 void link_set_audio_rate(uint32_t rate);

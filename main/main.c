@@ -19,6 +19,7 @@
 #include "volume_keys.h"
 #include "motion_sensor.h"
 #include "bt_audio.h"
+#include "wifi_audio.h"
 #include "bt_link.h"
 #include "u4_power.h"
 
@@ -409,6 +410,16 @@ void app_main(void)
     char u4_version[BT_AUDIO_U4_VERSION_MAX];
     player_settings_get_u4_version(u4_version, sizeof(u4_version));
     bt_audio_set_u4_version(u4_version);
+    /* Wi-Fi 应用层与蓝牙同样默认关闭；已保存网络只恢复到 RAM，用户
+     * 打开 Wi-Fi 且 SDIO 链路就绪后由 wifi_audio 自动连接。 */
+    esp_err_t wifi_ret=wifi_audio_init();
+    if (wifi_ret!=ESP_OK) ESP_LOGW(TAG,"Wi-Fi facade init failed: %s",esp_err_to_name(wifi_ret));
+    bool wifi_saved=false;
+    char wifi_ssid[PLAYER_SETTINGS_WIFI_SSID_MAX]={0};
+    char wifi_pass[PLAYER_SETTINGS_WIFI_PASS_MAX]={0};
+    player_settings_get_wifi(&wifi_saved,wifi_ssid,sizeof(wifi_ssid),
+                             wifi_pass,sizeof(wifi_pass));
+    if (wifi_saved) wifi_audio_set_saved(wifi_ssid,wifi_pass);
 
     /* Show LVGL objects */
     lvgl_port_lock(0);

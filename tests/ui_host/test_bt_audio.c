@@ -57,6 +57,11 @@ void bt_link_forget(const uint8_t bda[6])
     memcpy(forgotten_bda, bda, 6);
 }
 
+/* Wi-Fi facade double: backend mutex exclusion is a no-op here. */
+static bool wifi_double_enabled;
+bool wifi_audio_is_enabled(void) { return wifi_double_enabled; }
+void wifi_audio_set_enabled(bool enabled) { wifi_double_enabled = enabled; }
+
 static const uint8_t bda_a[6] = {0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6};
 static const uint8_t bda_b[6] = {0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6};
 

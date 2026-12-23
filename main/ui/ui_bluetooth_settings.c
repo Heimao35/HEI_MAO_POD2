@@ -123,10 +123,11 @@ static void hidden(lv_anim_t *anim)
     (void)anim;
     lv_obj_add_flag(s_page, LV_OBJ_FLAG_HIDDEN);
     s_visible = false;
-    /* 子页开关可能改变了蓝牙电源意图。退出动画结束后设置主页重新
-     * 露出，此时同步蓝牙入口按钮的反白/深灰外观；只改颜色，不改
-     * 设置主页布局或动画。 */
+    /* 子页开关可能改变蓝牙电源意图，且打开蓝牙会互斥关闭 Wi-Fi。
+     * 退出动画结束后设置主页重新露出，此时同步两个入口按钮的反白/
+     * 深灰外观；只改颜色，不改设置主页布局或动画。 */
     ui_settings_refresh_bluetooth();
+    ui_settings_refresh_wifi();
 }
 
 /**
@@ -645,6 +646,9 @@ static void power_switch_changed_cb(lv_event_t *event)
     bt_audio_set_enabled(on);
     if (on) bt_audio_scan_start();
     else    bt_audio_scan_stop();
+    /* 打开蓝牙会互斥关闭 Wi-Fi，同步设置主页两个入口配色。 */
+    ui_settings_refresh_bluetooth();
+    ui_settings_refresh_wifi();
 
     /* 关闭时后端已清空设备/连接状态；打开且链路就绪时搜索需要时间，
      * 先刷新一次让开关和提示立即响应，后续由定时器继续更新。 */

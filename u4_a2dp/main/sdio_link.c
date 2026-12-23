@@ -21,8 +21,12 @@ static const char *TAG = "u4_link";
 
 #define LINK_RING_BYTES      (16U * 1024U)     /* power of two; ~85 ms at 48 kHz */
 #define LINK_RECV_BUFS       8U
-#define LINK_EVENT_SLOTS     8U
-#define LINK_EVENT_MAX       128U
+/* Wi-Fi scan results are emitted as a burst of up to 16 small events. Use
+ * 16 slots x 64 bytes (same total bytes as the old 8 x 128) so the whole
+ * scan list fits without dropping results. Largest event is BT scan result:
+ * 8 header + 1 code + 6 BDA + 1 RSSI + 4 COD + 1 len + 32 name = 53 bytes. */
+#define LINK_EVENT_SLOTS     16U
+#define LINK_EVENT_MAX       64U
 #define LINK_EVENT_QUEUE     16U
 /* The receive task calls esp_ota_write() for SDIO OTA packets; 6 KiB covers
  * the FatFs-free but still non-trivial flash driver call chain. */
@@ -227,6 +231,40 @@ void link_send_fw_ack(uint8_t opcode, uint8_t status, uint32_t next_offset)
         (uint8_t)((next_offset >> 24) & 0xFF),
     };
     send_event(LINK_EVT_FW_ACK, payload, sizeof(payload));
+}
+
+void link_send_wifi_state(uint8_t state, uint8_t reason)
+{
+    uint8_t payload[2] = {state, reason};
+    send_event(LINK_EVT_WIFI_STATE, payload, sizeof(payload));
+}
+
+void link_send_wifi_scan_result(const char *ssid, uint8_t ssid_len,
+                                int8_t rssi, uint8_t authmode)
+{
+    if (ssid_len > LINK_WIFI_SSID_MAX) ssid_len = LINK_WIFI_SSID_MAX;
+    uint8_t payload[1 + LINK_WIFI_SSID_MAX + 2];
+    memset(payload, 0, sizeof(payload));
+    payload[0] = ssid_len;
+    if (ssid && ssid_len) memcpy(payload + 1, ssid, ssid_len);
+    payload[1 + LINK_WIFI_SSID_MAX] = (uint8_t)rssi;
+    payload[1 + LINK_WIFI_SSID_MAX + 1] = authmode;
+    send_event(LINK_EVT_WIFI_SCAN_RESULT, payload, sizeof(payload));
+}
+
+void link_send_wifi_connected(const char *ssid, uint8_t ssid_len)
+{
+    if (ssid_len > LINK_WIFI_SSID_MAX) ssid_len = LINK_WIFI_SSID_MAX;
+    uint8_t payload[1 + LINK_WIFI_SSID_MAX];
+    memset(payload, 0, sizeof(payload));
+    payload[0] = ssid_len;
+    if (ssid && ssid_len) memcpy(payload + 1, ssid, ssid_len);
+    send_event(LINK_EVT_WIFI_CONNECTED, payload, 1 + ssid_len);
+}
+
+void link_send_wifi_disconnected(uint8_t reason)
+{
+    send_event(LINK_EVT_WIFI_DISCONNECTED, &reason, 1);
 }
 
 void link_update_bt_state(int bt_state, int media_state)

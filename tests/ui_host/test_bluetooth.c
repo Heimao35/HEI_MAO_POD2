@@ -103,6 +103,7 @@ bool bt_audio_get_paired(uint8_t bda[6], char *name, size_t name_size)
  * colors after the exit animation; the settings page is out of scope here. */
 static unsigned settings_refresh_calls;
 void ui_settings_refresh_bluetooth(void) { ++settings_refresh_calls; }
+void ui_settings_refresh_wifi(void) {}
 
 /* ---------------- LVGL harness ---------------- */
 static uint32_t ticks;

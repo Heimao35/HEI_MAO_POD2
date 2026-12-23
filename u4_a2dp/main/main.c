@@ -26,6 +26,7 @@
 #include "esp_avrc_api.h"
 #include "link_protocol.h"
 #include "u4_ota.h"
+#include "u4_wifi.h"
 #include "sdio_link.h"
 
 /* log tags */
@@ -135,7 +136,8 @@ static const char remote_device_name[] = CONFIG_EXAMPLE_PEER_DEVICE_NAME;
 typedef struct {
     uint8_t opcode;
     uint8_t len;
-    uint8_t data[32];
+    /* Largest command is WIFI_CONNECT: 2 length bytes + SSID 32 + pass 64. */
+    uint8_t data[100];
 } app_link_cmd_t;
 
 static bool bda_is_zero(const uint8_t bda[6])
@@ -392,14 +394,22 @@ static void bt_av_hdl_stack_evt(uint16_t event, void *p_param)
 
         s_bt_ready = true;
         /* If the P4 already sent HELLO while Bluetooth was starting, do not
-         * fall back to the standalone auto-connect mode. */
+         * fall back to the standalone auto-connect mode. Also do not start
+         * inquiry automatically: the P4 decides whether Bluetooth or Wi-Fi
+         * owns the radio (mutually exclusive) and sends SCAN_START/CONNECT. */
         if (link_host_present()) s_host_controlled = true;
         link_send_ready(); /* only reaches the P4 after it has said HELLO */
 
-        ESP_LOGI(BT_AV_TAG, "Starting device discovery...");
-        s_a2d_state = APP_AV_STATE_DISCOVERING;
-        esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, 10, 0);
-        notify_link_state();
+        if (s_host_controlled) {
+            s_a2d_state = APP_AV_STATE_UNCONNECTED;
+            ESP_LOGI(BT_AV_TAG, "Host controlled: waiting for P4 commands");
+            notify_link_state();
+        } else {
+            ESP_LOGI(BT_AV_TAG, "Starting device discovery...");
+            s_a2d_state = APP_AV_STATE_DISCOVERING;
+            esp_bt_gap_start_discovery(ESP_BT_INQ_MODE_GENERAL_INQUIRY, 10, 0);
+            notify_link_state();
+        }
 
         /* create and start heart beat timer */
         do {
@@ -994,6 +1004,55 @@ static void bt_av_hdl_link_cmd(uint16_t event, void *p_param)
         }
         /* If a start is still in flight, its ACK path sees s_media_want==false
          * and suspends the stream. */
+        break;
+    case LINK_CMD_WIFI_ENABLE:
+        s_host_controlled = true;
+        s_media_want = false;
+        /* Radio is mutually exclusive: stop any Bluetooth activity before
+         * starting Wi-Fi STA. */
+        if (s_a2d_state == APP_AV_STATE_DISCOVERING) {
+            esp_bt_gap_cancel_discovery();
+        }
+        if (s_a2d_state == APP_AV_STATE_CONNECTED ||
+            s_a2d_state == APP_AV_STATE_CONNECTING) {
+            esp_a2d_source_disconnect(s_peer_bda);
+            s_a2d_state = APP_AV_STATE_DISCONNECTING;
+            notify_link_state();
+        }
+        if (u4_wifi_enable() != ESP_OK) {
+            ESP_LOGE(BT_AV_TAG, "Wi-Fi enable failed");
+        }
+        break;
+    case LINK_CMD_WIFI_DISABLE:
+        u4_wifi_disable();
+        break;
+    case LINK_CMD_WIFI_SCAN_START:
+        (void)u4_wifi_scan_start();
+        break;
+    case LINK_CMD_WIFI_SCAN_STOP:
+        u4_wifi_scan_stop();
+        break;
+    case LINK_CMD_WIFI_CONNECT: {
+        if (cmd->len < 2) {
+            link_send_wifi_state(LINK_WIFI_ERROR, 0x20);
+            break;
+        }
+        uint8_t ssid_len = cmd->data[0];
+        uint8_t pass_len = cmd->data[1];
+        if (ssid_len == 0 || ssid_len > LINK_WIFI_SSID_MAX ||
+            pass_len > LINK_WIFI_PASS_MAX ||
+            (size_t)2 + ssid_len + pass_len != cmd->len) {
+            link_send_wifi_state(LINK_WIFI_ERROR, 0x21);
+            break;
+        }
+        const char *ssid = (const char *)cmd->data + 2;
+        const char *pass = ssid + ssid_len;
+        if (u4_wifi_connect(ssid, ssid_len, pass, pass_len) != ESP_OK)
+            link_send_wifi_state(LINK_WIFI_ERROR, 0x22);
+        break;
+    }
+    case LINK_CMD_WIFI_FORGET:
+        u4_wifi_forget();
         break;
     default:
         link_send_error(4);

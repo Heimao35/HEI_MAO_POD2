@@ -31,6 +31,13 @@ static bool bt_power_double;
 void bt_audio_set_enabled(bool enabled) { bt_power_double=enabled; }
 bool bt_audio_is_enabled(void) { return bt_power_double; }
 void ui_bluetooth_settings_show(void) {}
+/* Wi-Fi 入口只做链接占位；时钟测试不点击无线网络按钮。 */
+static bool wifi_power_double;
+void wifi_audio_set_enabled(bool enabled) { wifi_power_double=enabled; }
+bool wifi_audio_is_enabled(void) { return wifi_power_double; }
+void wifi_audio_scan_start(void) {}
+void wifi_audio_scan_stop(void) {}
+void ui_wifi_settings_show(void) {}
 void pmic_axp2101_notify_service(void) { assert(!in_isr);++notify_count; }
 void pmic_axp2101_notify_service_from_isr(void) { assert(in_isr);++isr_notify_count; }
 TickType_t xTaskGetTickCount(void) { return ticks; }
