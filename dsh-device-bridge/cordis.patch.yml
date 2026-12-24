@@ -1,0 +1,6 @@
+# DSH bundle layer: add the host-side device bridge to the active profile.
+# Ports, the bind address and the data directory are configured through
+# DSH_DEVICE_BRIDGE_* environment variables; see README.md.
+- insert:
+    - id: dsh-device-bridge
+      name: dsh-device-bridge

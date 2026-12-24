@@ -44,6 +44,16 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 add_test(NAME usb_audio_page COMMAND usb_audio_page_tests)
 
+# DSH 监控页面：深色不透明背景、标题/状态/底部停止键、审批弹窗位置与按钮。
+add_executable(dsh_monitor_tests test_dsh_monitor.c)
+target_include_directories(dsh_monitor_tests PRIVATE stubs ../media_host/stubs "${REPO}/main" "${REPO}/main/ui")
+target_link_libraries(dsh_monitor_tests PRIVATE lvgl_host)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(dsh_monitor_tests PRIVATE -O1 -Wall -Wextra -Wno-unused-variable -ffunction-sections -fdata-sections)
+  target_link_options(dsh_monitor_tests PRIVATE -Wl,--gc-sections -static-libgcc)
+endif()
+add_test(NAME dsh_monitor COMMAND dsh_monitor_tests)
+
 # Video page object ordering, preview descriptors, canvas handoff and lifecycle
 # with a simulated backend; no SD/JPEG/audio device is touched.
 add_executable(video_ui_tests test_video_ui.c)

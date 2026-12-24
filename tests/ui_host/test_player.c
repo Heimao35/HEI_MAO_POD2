@@ -108,6 +108,14 @@ void ui_clock_mode_show_page(ui_clock_page_t page) { (void)page; }
 ui_clock_page_t ui_clock_mode_current_page(void) { return UI_CLOCK_PAGE_POMODORO; }
 bool ui_clock_mode_alarm_edit_visible(void) { return false; }
 void ui_clock_mode_close_for_lock(void) {}
+/* DSH 监控页面本轮只做 UI，由独立测试覆盖；ui_manager.c 只需要创建、取页、
+ * 进出模式、锁屏处理和审批弹窗可见性符号。 */
+void ui_dsh_monitor_create(lv_obj_t *p) { (void)p; }
+lv_obj_t *ui_dsh_monitor_get_page(void) { return NULL; }
+void ui_dsh_monitor_on_mode_enter(void) {}
+void ui_dsh_monitor_on_mode_leave(void) {}
+void ui_dsh_monitor_close_for_lock(void) {}
+bool ui_dsh_monitor_is_approval_visible(void) { return false; }
 void ui_notify_bar_create(void) {}
 void ui_lockscreen_create(lv_obj_t *p) { (void)p; }
 void ui_lockscreen_show(void) {}

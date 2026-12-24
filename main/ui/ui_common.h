@@ -204,6 +204,9 @@ typedef enum {
     UI_MODE_USB_AUDIO,    /**< USB 声卡模式（UAC2 扬声器） */
     UI_MODE_CAMERA,       /**< 拍照模式（OV5647 实时预览/单张拍照） */
     UI_MODE_CLOCK,        /**< 时钟模式（默认番茄钟，左滑占位闹钟页） */
+    /* DSH 监控：追加在末尾，保持已有模式下标与切换动画方向不变；
+     * 当前仅 UI 骨架，后续由 DSH 后端提供会话/任务状态与审批数据。 */
+    UI_MODE_DSH,          /**< DSH 监控模式（会话状态/停止本轮/权限审批） */
     UI_MODE_MAX           /**< 模式总数，用于数组大小 */
 } ui_mode_t;
 

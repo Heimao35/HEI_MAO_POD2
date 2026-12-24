@@ -3,8 +3,8 @@
  * @brief UI 管理器实现 —— 页面切换、边缘手势检测、定时刷新
  *
  * 层级关系（从底到顶）：
- *   1. 模式页面（音乐/视频/图片/电子书/USB 声卡/拍照/时钟）—— 同级互斥，
- *      同一时间只显示一个；拍照入口仅在 OV5647 模块检测成功时出现
+ *   1. 模式页面（音乐/视频/图片/电子书/USB 声卡/拍照/时钟/DSH 监控）——
+ *      同级互斥，同一时间只显示一个；拍照入口仅在 OV5647 模块检测成功时出现
  *   2. 锁屏页面 —— 覆盖模式页面
  *   3. 模式切换栏（左侧面板）/ 声光调节栏（右侧面板）
  *   4. 设置页面 —— 全屏覆盖
@@ -25,6 +25,7 @@
 #include "ui_usb_audio.h"
 #include "ui_camera.h"
 #include "ui_clock_mode.h"
+#include "ui_dsh_monitor.h"
 #include "ui_notify_bar.h"
 #include "ui_mode_panel.h"
 #include "ui_adj_panel.h"
@@ -139,6 +140,9 @@ static void gesture_released_cb(lv_event_t *e)
     (void)e;
     /* 关机弹窗是唯一新增模态层；取消后恢复原手势判定和页面动画。 */
     if (ui_power_dialog_is_visible()) return;
+    /* DSH 权限审批弹窗为顶层模态层，打开期间同样拦截全局手势，避免
+     * 边缘模式栏/声光栏或下拉设置意外穿透到遮罩后面。 */
+    if (ui_dsh_monitor_is_approval_visible()) return;
     /* 子页滚轮/开关独占触摸，不让边缘/底部滑动穿透到原设置页或播放器。
      * 姿态感应子页没有滚轮，但同样必须独占，否则在返回动画途中从底部
      * 上滑会把下层的设置主页收起，留下一个悬空的子页。蓝牙子页含可
@@ -398,6 +402,12 @@ void ui_manager_init(void)
     ui_clock_mode_create(scr);
     s_mode_pages[UI_MODE_CLOCK] = ui_clock_mode_get_page();
 
+    /* DSH 监控模式：深色不透明页面（会话标题/任务状态/底部停止键），
+     * 审批弹窗在首次显示时惰性创建于 lv_layer_top。本轮只创建 UI 骨架，
+     * 不启动网络、TLS 或配对流程；后续由 DSH 后端通过页面接口更新。 */
+    ui_dsh_monitor_create(scr);
+    s_mode_pages[UI_MODE_DSH] = ui_dsh_monitor_get_page();
+
     /* 默认只显示音乐页面，其余隐藏 */
     for (int i = 0; i < UI_MODE_MAX; i++) {
         if (i != (int)s_current_mode && s_mode_pages[i]) {
@@ -492,6 +502,8 @@ void ui_manager_switch_mode(ui_mode_t mode)
     if (s_current_mode == UI_MODE_CAMERA) ui_camera_on_mode_leave();
     /* 离开时钟：停止子页切换动画并复位拖动状态；后台番茄钟/提醒继续运行。 */
     if (s_current_mode == UI_MODE_CLOCK) ui_clock_mode_on_mode_leave();
+    /* 离开 DSH 监控：关闭顶层审批弹窗，避免模态残留在其他模式/锁屏上。 */
+    if (s_current_mode == UI_MODE_DSH) ui_dsh_monitor_on_mode_leave();
 
     lv_obj_t *old_page = s_mode_pages[s_current_mode];
     lv_obj_t *new_page = s_mode_pages[mode];
@@ -539,6 +551,8 @@ void ui_manager_switch_mode(ui_mode_t mode)
     if (mode == UI_MODE_CAMERA) ui_camera_on_mode_enter();
     /* 时钟：每次进入都无动画复位到番茄钟页并刷新当前计时/通知状态。 */
     if (mode == UI_MODE_CLOCK) ui_clock_mode_on_mode_enter();
+    /* DSH 监控：保留上次发布的状态；后续后端在此发起连接/刷新。 */
+    if (mode == UI_MODE_DSH) ui_dsh_monitor_on_mode_enter();
     ESP_LOGI(TAG, "Switched to mode %d", (int)mode);
 }
 
@@ -596,6 +610,8 @@ void ui_manager_lock(void)
     ui_bluetooth_settings_close_for_lock();
     /* Wi-Fi 配网页收起弹窗/键盘并停止扫描；已建立的 Wi-Fi 连接保持。 */
     ui_wifi_settings_close_for_lock();
+    /* DSH 监控的审批弹窗位于顶层，锁屏前必须隐藏，避免覆盖锁屏页。 */
+    ui_dsh_monitor_close_for_lock();
     /* 壁纸选择页先于它所属的“锁屏和壁纸”子页收起：取消缩略图/全屏
      * 解码并恢复图片查看器回调，避免锁屏 MJPEG 与图片 JPEG 同时解码。 */
     ui_wallpaper_picker_close_for_lock();

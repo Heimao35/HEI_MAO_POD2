@@ -43,6 +43,7 @@ idf_component_register(SRCS "wifi_audio.c" "microphone_module.c" "haptic.c" "ala
                               "ui/ui_usb_audio.c"
                               "ui/ui_camera.c"
                               "ui/ui_clock_mode.c"
+                              "ui/ui_dsh_monitor.c"
                               "ui/ui_alarm_page.c"
                               "ui/ui_notify_bar.c"
                               "ui/ui_mode_panel.c"

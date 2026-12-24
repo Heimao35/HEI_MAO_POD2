@@ -1,0 +1,138 @@
+import os from 'node:os';
+import path from 'node:path';
+import { DeviceBridge } from './bridge.js';
+
+const PREFIX = '[dsh-device-bridge]';
+
+function createLog() {
+  return {
+    info: (...args) => console.log(PREFIX, ...args),
+    warn: (...args) => console.warn(PREFIX, ...args),
+    error: (...args) => console.error(PREFIX, ...args),
+  };
+}
+
+function readPort(log, name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0 || value > 65535) {
+    log.warn?.(`${name}="${raw}" is not a port; using ${fallback}`);
+    return fallback;
+  }
+  return value;
+}
+
+function resolveDataDir(log) {
+  const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+  const configured = process.env.DSH_DEVICE_BRIDGE_DATA_DIR;
+  if (!configured) return path.join(home, 'device-bridge');
+  try {
+    return path.isAbsolute(configured) ? path.normalize(configured) : path.resolve(home, configured);
+  } catch (error) {
+    log.warn?.(`invalid DSH_DEVICE_BRIDGE_DATA_DIR: ${String(error?.message ?? error)}`);
+    return path.join(home, 'device-bridge');
+  }
+}
+
+/**
+ * DSH Host plugin entry.
+ *
+ * The plugin registers its approval listener immediately, with `prepend`, so
+ * that it runs before DSH's browser approval forwarder. It only takes over a
+ * request while a device is authenticated and the request belongs to the
+ * mirrored root session; otherwise it returns `next()` unchanged.
+ */
+export function apply(ctx) {
+  const log = createLog();
+  const host = process.env.DSH_DEVICE_BRIDGE_HOST?.trim() || '0.0.0.0';
+  const port = readPort(log, 'DSH_DEVICE_BRIDGE_PORT', 47_321);
+  const adminPort = readPort(log, 'DSH_DEVICE_BRIDGE_ADMIN_PORT', 47_322);
+  const dataDir = resolveDataDir(log);
+
+  let bridge;
+  try {
+    bridge = new DeviceBridge({
+      ctx,
+      dataDir,
+      host,
+      port,
+      adminPort,
+      serverName: os.hostname(),
+      log,
+    });
+  } catch (error) {
+    log.error(`failed to initialize: ${String(error?.stack ?? error)}`);
+    return;
+  }
+
+  const register = (name, listener, options) => {
+    try {
+      ctx.on(name, listener, { global: true, ...options });
+    } catch (error) {
+      log.error(`cannot register ${name}: ${String(error?.message ?? error)}`);
+    }
+  };
+
+  // Prepend is load-bearing: this listener must wrap DSH's browser approval
+  // forwarder so that a device-owned request never opens the desktop popup.
+  register('approval/request', (request, next) => bridge.handleApproval(request, next), { prepend: true });
+  register('agent/created', (payload) => bridge.observeAgentCreated(payload));
+  register('agent/status', (payload) => bridge.observeAgentStatus(payload));
+  register('agent/error', (payload) => bridge.observeAgentError(payload));
+  register('agent/disposed', (payload) => bridge.observeAgentDisposed(payload));
+  register('session/event', (session, event) => bridge.observeSessionEvent(session, event));
+  register('session/disposed', (session) => bridge.observeSessionDisposed(session));
+
+  const seed = (agents) => {
+    try {
+      const roots = agents?.roots?.() ?? [];
+      if (Array.isArray(roots)) bridge.seedAgents(roots);
+    } catch (error) {
+      log.warn(`cannot seed live agents: ${String(error?.message ?? error)}`);
+    }
+  };
+  if (typeof ctx.inject === 'function') {
+    try {
+      ctx.inject(['agents'], (scope) => seed(scope.agents));
+    } catch (error) {
+      log.warn(`cannot wait for the agents service: ${String(error?.message ?? error)}`);
+    }
+  } else {
+    seed(ctx.get?.('agents'));
+  }
+
+  // The browser half reports the Session selected in the DSH main view.
+  // DSH's connection service owns the Host/Origin fence and owner-only
+  // authentication for exact Fetch routes, so the handler only validates and
+  // applies the focus value.
+  if (typeof ctx.inject === 'function') {
+    try {
+      ctx.inject(['connection'], (scope) => {
+        try {
+          scope.effect(() => scope.connection.fetch.register({
+            path: '/api/dsh-device-bridge/focus',
+            methods: ['POST'],
+            requestBody: 'buffered',
+            fetch: (request) => bridge.handleFocusRequest(request),
+          }), 'dsh-device-bridge: focus route');
+          log.info('DSH UI focus route ready');
+        } catch (error) {
+          log.error(`cannot register DSH UI focus route: ${String(error?.message ?? error)}`);
+        }
+      });
+    } catch (error) {
+      log.warn(`cannot wait for the connection service: ${String(error?.message ?? error)}`);
+    }
+  }
+
+  try {
+    ctx.effect(() => () => bridge.close(), 'dsh-device-bridge');
+  } catch (error) {
+    log.warn(`cannot attach lifecycle cleanup: ${String(error?.message ?? error)}`);
+  }
+
+  void bridge.start().catch((error) => {
+    log.error(`bridge start failed: ${String(error?.stack ?? error)}`);
+  });
+}
