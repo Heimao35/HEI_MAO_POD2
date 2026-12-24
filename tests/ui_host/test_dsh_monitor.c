@@ -4,6 +4,8 @@
  *   - 页面深色不透明背景、固定 11 行窗口、标题/总体状态/停止键；
  *   - 两页 PSRAM 缓冲、文本角色连续拼接/折行、步骤行与 detail 缩进摘要行；
  *   - 步骤增量更新（状态/耗时/detail 增删/新步骤追加）、本地 running 计时；
+ *   - 用户消息右对齐、步骤/回答左对齐；
+ *   - 右侧停止键默认隐藏、非空闲滑入/空闲滑出动画与加高后的内容区；
  *   - 加载占位、“有新内容”徽标、边界页请求回调与跟随最新页；
  *   - 页缓存换页（插入旧页）时保持阅读锚点；
  *   - 审批弹窗与配对确认弹窗原有行为。
@@ -81,6 +83,14 @@ static int32_t row_x(lv_obj_t *layer, int index)
     return ra.x1 - la.x1;
 }
 
+static void advance_anim(void)
+{
+    lv_timer_handler();
+    lv_tick_inc(UI_ANIM_DURATION_MS + 20);
+    lv_timer_handler();
+    lv_obj_update_layout(lv_screen_active());
+}
+
 static void check_duration(uint32_t ms, const char *expected)
 {
     char buf[24];
@@ -156,10 +166,10 @@ int main(void)
     assert(lv_obj_get_style_text_font(title, 0) == ui_font_18());
     assert(lv_obj_get_style_text_font(status, 0) == ui_font_18());
     assert(lv_obj_get_width(status) == 400 && lv_obj_get_height(status) == 22);
-    assert(lv_obj_get_width(list) == 400 && lv_obj_get_height(list) == 226);
+    assert(lv_obj_get_width(list) == 400 && lv_obj_get_height(list) == 342);
     assert(lv_obj_get_child_count(list) == 1);
     assert(lv_obj_get_width(rows_layer) == 392 &&
-           lv_obj_get_height(rows_layer) == 220);
+           lv_obj_get_height(rows_layer) == 336);
     assert(lv_obj_get_child_count(rows_layer) == DSH_VISIBLE_ROWS);
     for (int i = 0; i < (int)DSH_VISIBLE_ROWS; ++i) {
         lv_obj_t *row = lv_obj_get_child(rows_layer, i);
@@ -186,7 +196,10 @@ int main(void)
 
     lv_obj_remove_flag(page, LV_OBJ_FLAG_HIDDEN);
     lv_obj_update_layout(lv_screen_active());
-    lv_area_t area, stop_area, list_area, rows_area;
+    lv_area_t area, list_area, rows_area;
+    assert(lv_obj_get_style_x(stop, 0) == DSH_STOP_HIDDEN_X);
+    assert(lv_obj_get_style_y(stop, 0) == DSH_STOP_Y);
+    assert(!s_stop_visible);
 
     ui_dsh_monitor_set_action_callback(on_action);
     ui_dsh_monitor_set_view_callback(on_view);
@@ -244,6 +257,16 @@ int main(void)
     assert(row_visible(rows_layer, 0) && row_visible(rows_layer, 9));
     assert(!row_visible(rows_layer, 10));
     assert(!strcmp(row_text(rows_layer, 0), "用户消息"));
+    assert(lv_obj_get_style_text_align(lv_obj_get_child(rows_layer, 0), 0) ==
+           LV_TEXT_ALIGN_RIGHT);
+    assert(lv_obj_get_style_text_align(lv_obj_get_child(rows_layer, 2), 0) ==
+           LV_TEXT_ALIGN_RIGHT);
+    assert(lv_obj_get_style_text_align(lv_obj_get_child(rows_layer, 3), 0) ==
+           LV_TEXT_ALIGN_LEFT);
+    assert(lv_obj_get_style_text_align(lv_obj_get_child(rows_layer, 5), 0) ==
+           LV_TEXT_ALIGN_LEFT);
+    assert(lv_obj_get_style_text_align(lv_obj_get_child(rows_layer, 8), 0) ==
+           LV_TEXT_ALIGN_LEFT);
     assert(row_visible(rows_layer, 1) && !strcmp(row_text(rows_layer, 1), ""));
     assert(!strcmp(row_text(rows_layer, 2), "第二段"));
     assert(!strcmp(row_text(rows_layer, 3), "已完成 思考 2.4s"));
@@ -317,7 +340,8 @@ int main(void)
     assert(s_ui_pages[0]->line_count == 9);
     lv_color_t lc;
     int32_t li = 0;
-    const char *last_p0 = get_line_content(8, &lc, &li);
+    lv_text_align_t la = LV_TEXT_ALIGN_LEFT;
+    const char *last_p0 = get_line_content(8, &lc, &li, &la);
     assert(last_p0 && !strcmp(last_p0, "运行中 思考 0.0s"));
     assert(li == 0);
 
@@ -338,10 +362,10 @@ int main(void)
     assert(lv_obj_has_flag(new_hint, LV_OBJ_FLAG_HIDDEN));
 
     /* ---- 长步骤页滚动/邻居请求/锚点保持/跟随最新 ---- */
-    static ui_dsh_page_item_t scroll_items[3][15];
-    static char scroll_ids[3][15][16];
+    static ui_dsh_page_item_t scroll_items[3][25];
+    static char scroll_ids[3][25][16];
     for (int p = 0; p < 3; ++p) {
-        for (int i = 0; i < 15; ++i) {
+        for (int i = 0; i < 25; ++i) {
             snprintf(scroll_ids[p][i], sizeof(scroll_ids[p][i]), "p%d-i%d", p, i);
             scroll_items[p][i] = step_item(
                 scroll_ids[p][i], "运行命令", UI_DSH_STEP_DONE,
@@ -352,8 +376,8 @@ int main(void)
     ui_dsh_monitor_set_view_info(4, 3);
     rec_clear();
     ui_dsh_page_view_t cache_a[2] = {
-        {.page_index = 2, .revision = 10, .items = scroll_items[1], .item_count = 15},
-        {.page_index = 3, .revision = 11, .items = scroll_items[2], .item_count = 15},
+        {.page_index = 2, .revision = 10, .items = scroll_items[1], .item_count = 25},
+        {.page_index = 3, .revision = 11, .items = scroll_items[2], .item_count = 25},
     };
     ui_dsh_monitor_set_task_status("运行命令");
     ui_dsh_monitor_set_pages(cache_a, 2);
@@ -381,7 +405,7 @@ int main(void)
     }
     ui_dsh_page_view_t cache_b[2] = {
         {.page_index = 1, .revision = 12, .items = page1_items, .item_count = 5},
-        {.page_index = 2, .revision = 10, .items = scroll_items[1], .item_count = 15},
+        {.page_index = 2, .revision = 10, .items = scroll_items[1], .item_count = 25},
     };
     ui_dsh_monitor_set_pages(cache_b, 2);
     lv_obj_update_layout(lv_screen_active());
@@ -404,8 +428,8 @@ int main(void)
 
     /* 滚到最新页（page3）底部 -> following_latest 重新为 true。 */
     ui_dsh_page_view_t cache_c[2] = {
-        {.page_index = 2, .revision = 10, .items = scroll_items[1], .item_count = 15},
-        {.page_index = 3, .revision = 11, .items = scroll_items[2], .item_count = 15},
+        {.page_index = 2, .revision = 10, .items = scroll_items[1], .item_count = 25},
+        {.page_index = 3, .revision = 11, .items = scroll_items[2], .item_count = 25},
     };
     ui_dsh_monitor_set_pages(cache_c, 2);
     lv_obj_update_layout(lv_screen_active());
@@ -427,7 +451,7 @@ int main(void)
     }
     static char answer_text[256];
     int apos = 0;
-    for (int i = 0; i < 15; ++i) {
+    for (int i = 0; i < 16; ++i) {
         int n = snprintf(answer_text + apos, sizeof(answer_text) - apos,
                          "回答第%d行\n", i);
         apos += n;
@@ -444,7 +468,7 @@ int main(void)
     ui_dsh_monitor_set_pages(answer_views, 2);
     lv_obj_update_layout(lv_screen_active());
     assert(s_following_latest);
-    assert(s_ui_pages[1]->has_answer && s_ui_pages[1]->line_count == 15);
+    assert(s_ui_pages[1]->has_answer && s_ui_pages[1]->line_count == 16);
     assert(lv_obj_get_scroll_y(list) ==
            (int32_t)(20 * DSH_ROW_PITCH)); /* 回答页开头对齐视口顶部 */
     assert(!strcmp(row_text(rows_layer, 0), "回答第0行"));
@@ -492,11 +516,29 @@ int main(void)
     assert(lv_obj_has_flag(loading, LV_OBJ_FLAG_HIDDEN));
     lv_obj_get_coords(status, &area);
     assert(area.y1 == 198);
-    lv_obj_get_coords(stop, &stop_area);
     lv_obj_get_coords(list, &list_area);
-    assert(stop_area.x1 + stop_area.x2 == UI_HOR_RES - 1);
-    assert(stop_area.y2 == UI_VER_RES - 1 - 34);
-    assert(list_area.y2 < stop_area.y1);
+    assert(list_area.y1 == 104 && list_area.y2 == 445);
+    assert(list_area.y2 < UI_VER_RES);
+
+    /* ---- 停止键：右侧中部、默认隐藏、非空闲滑入/空闲滑出（渐慢曲线） ---- */
+    lv_obj_update_layout(lv_screen_active());
+    assert(!s_stop_visible);
+    assert(lv_obj_get_x(stop) == DSH_STOP_HIDDEN_X);
+    assert(lv_obj_get_y(stop) == DSH_STOP_Y);
+    ui_dsh_monitor_set_stop_visible(true);
+    assert(s_stop_visible);
+    assert(lv_anim_count_running() > 0);
+    advance_anim();
+    assert(lv_obj_get_x(stop) == DSH_STOP_SHOWN_X);
+    assert(lv_obj_get_y(stop) == DSH_STOP_Y);
+    ui_dsh_monitor_set_stop_visible(false);
+    assert(!s_stop_visible);
+    assert(lv_anim_count_running() > 0);
+    advance_anim();
+    assert(lv_obj_get_x(stop) == DSH_STOP_HIDDEN_X);
+    ui_dsh_monitor_set_stop_visible(true);
+    advance_anim();
+    assert(lv_obj_get_x(stop) == DSH_STOP_SHOWN_X);
 
     lv_obj_send_event(stop, LV_EVENT_CLICKED, NULL);
     assert(stop_count == 1 && last_action == UI_DSH_ACTION_STOP);
@@ -533,7 +575,6 @@ int main(void)
     lv_obj_get_coords(card, &area);
     assert(area.x1 + area.x2 == UI_HOR_RES - 1);
     assert(area.y2 == UI_VER_RES - 1 - 20);
-    assert(area.y1 <= stop_area.y1 && area.y2 >= stop_area.y2);
     assert(lv_obj_get_child_count(card) == 4);
     lv_obj_t *ap_title = lv_obj_get_child(card, 0);
     lv_obj_t *ap_scroll = lv_obj_get_child(card, 1);

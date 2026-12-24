@@ -2354,11 +2354,13 @@ static unsigned collect_cached_slots(int out[DSH_PAGE_SLOTS])
 }
 
 static void compute_ui(char *title, size_t title_size, char *status,
-                       size_t status_size, bool *stop_enabled)
+                       size_t status_size, bool *stop_enabled,
+                       bool *stop_visible)
 {
     snprintf(title, title_size, "%s", "未连接");
     snprintf(status, status_size, "%s", "等待连接");
     *stop_enabled = false;
+    *stop_visible = false;
     if (!s_wifi_connected) {
         snprintf(status, status_size, "%s",
                  wifi_audio_is_enabled() ? "请先连接Wi-Fi"
@@ -2409,6 +2411,8 @@ static void compute_ui(char *title, size_t title_size, char *status,
     }
     *stop_enabled = s_model->running && s_model->has_binding &&
                     !s_stop_pending;
+    /* 停止键只在非空闲（runState=running）时出现；空闲/离线滑出隐藏。 */
+    *stop_visible = s_model->running;
 }
 
 static void apply_ui(void)
@@ -2419,7 +2423,9 @@ static void apply_ui(void)
     char title[DSH_TITLE_MAX + 1];
     char status[128];
     bool stop_enabled = false;
-    compute_ui(title, sizeof(title), status, sizeof(status), &stop_enabled);
+    bool stop_visible = false;
+    compute_ui(title, sizeof(title), status, sizeof(status), &stop_enabled,
+               &stop_visible);
 
     if (!lvgl_port_lock(50)) return; /* retry next loop */
 
@@ -2533,6 +2539,8 @@ static void apply_ui(void)
         ui_dsh_monitor_set_stop_enabled(stop_enabled);
         s_applied_stop_enabled = stop_enabled;
     }
+    /* 每次 UI 刷新都同步一次；UI 幂等处理，可修复熄屏暂停后冻结的滑入/滑出。 */
+    ui_dsh_monitor_set_stop_visible(stop_visible);
 
     /* 配对确认弹窗：仅在后端 pending 且页面在前台/亮屏时显示。 */
     bool show_pair = s_pair_pending && s_ui_visible;

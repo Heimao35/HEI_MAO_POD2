@@ -8,14 +8,17 @@
  * - 顶部显示会话标题（18px 全字库，超长用省略号）；
  * - 总体状态行：没有转录内容时居中显示等待/连接提示，有内容时固定在
  *   标题下方，显示当前总体状态（思考中/工具步骤名/正在停止/空闲等）；
+ * - 用户消息文本行在滚动区内靠右对齐，步骤与最终回答靠左对齐；
  * - 中部滚动转录区（协议 v5 分页）：最多缓存两页中的条目。文本条目
  *   （user/answer）按顺序连续拼接并按 18px 字库宽度折行，相邻同角色
  *   片段之间不插空行；步骤显示“状态 步骤名 耗时”，有 detail 时第一行
  *   末尾加冒号、第二行缩进 12px 显示摘要。每页文本/步骤展开为固定行高
- *   的虚拟行缓冲，但只创建 11 个固定可见行标签；滚动、本地计时和增量
+ *   的虚拟行缓冲，但只创建 17 个固定可见行标签；滚动、本地计时和增量
  *   步骤更新都只刷新窗口，LVGL 对象数量固定。滚动到已加载边界时通过
  *   回调请求相邻页；“有新内容”徽标显示在滚动区内。
- * - 底部中央是 84px 白色圆形停止键，内部为 28x22 黑色圆角矩形；
+ * - 停止键是 84px 白色圆形（内部 28x22 黑色圆角矩形），固定在屏幕右侧
+ *   中部并覆盖在加高后的滚动区上方；仅非空闲时从右侧滑入、空闲时向右
+ *   滑出，动画曲线为渐慢曲线；
  * - 审批弹窗在首次显示时惰性创建于 lv_layer_top：全屏 60% 黑色遮罩 +
  *   底部 382px 宽深色圆角卡片，配色/圆角/边框/按键样式与关机、配网等
  *   弹窗一致。卡片贴近屏幕下沿，会覆盖停止键；弹窗打开时由
@@ -48,19 +51,21 @@
 #define DSH_STATUS_Y            82
 #define DSH_STATUS_EMPTY_Y      198
 
-/* 中部转录滚动区：11 个固定可见行标签，每行 22px（与 18px 字库行高一致）；
- * 视口内容区高度 220px，可容纳 10 个完整行，第 11 行用于平滑滚动的部分行。 */
+/* 中部转录滚动区：加高后视口内容区 336px（15 个完整行 + 滚动余量），
+ * 使用 17 个固定可见行标签（每行 22px，与 18px 字库行高一致）覆盖平滑
+ * 滚动的部分行；只刷新这个固定窗口，不按页内行数创建 LVGL 对象。 */
 #define DSH_LIST_Y              104
 #define DSH_LIST_X              ((UI_HOR_RES - DSH_LIST_WIDTH) / 2)
 #define DSH_LIST_WIDTH          400
-#define DSH_LIST_HEIGHT         226
+/* 停止键移出底部后，内容区加高到底部留 14px，可见固定行数 17。 */
+#define DSH_LIST_HEIGHT         342
 #define DSH_LIST_PAD_TOP        3
 #define DSH_LIST_PAD_BOTTOM     3
 #define DSH_LIST_PAD_RIGHT      8
 #define DSH_ROW_WIDTH           (DSH_LIST_WIDTH - DSH_LIST_PAD_RIGHT)
 #define DSH_ROW_HEIGHT          22
 #define DSH_ROW_PITCH           22
-#define DSH_VISIBLE_ROWS        11
+#define DSH_VISIBLE_ROWS        17
 #define DSH_ROWS_LAYER_Y        (DSH_LIST_Y + DSH_LIST_PAD_TOP)
 #define DSH_ROWS_LAYER_H        (DSH_LIST_HEIGHT - DSH_LIST_PAD_TOP - \
                                  DSH_LIST_PAD_BOTTOM)
@@ -78,9 +83,13 @@
 #define DSH_ROW_TEXT_MAX        512
 #define DSH_DETAIL_INDENT       12
 
-/* 底部停止键：圆形白底 84px，底部留 34px；内部黑色圆角矩形 28x22。 */
+/* 右侧中部停止键：圆形白底 84px，屏幕右侧留 18px，垂直居中；
+ * 隐藏位置在屏幕右边界外，滑入/滑出均使用渐慢曲线。 */
 #define DSH_STOP_SIZE           84
-#define DSH_STOP_BOTTOM         34
+#define DSH_STOP_RIGHT_MARGIN   18
+#define DSH_STOP_Y              ((UI_VER_RES - DSH_STOP_SIZE) / 2)
+#define DSH_STOP_SHOWN_X        (UI_HOR_RES - DSH_STOP_SIZE - DSH_STOP_RIGHT_MARGIN)
+#define DSH_STOP_HIDDEN_X       (UI_HOR_RES)
 #define DSH_STOP_ICON_WIDTH     28
 #define DSH_STOP_ICON_HEIGHT    22
 #define DSH_STOP_ICON_RADIUS    6
@@ -108,14 +117,15 @@ static lv_obj_t *s_title;      /**< 顶部会话标题 */
 static lv_obj_t *s_status;     /**< 总体状态行（空转录居中，有内容固定在顶部） */
 static lv_obj_t *s_list;       /**< 中部纵向滚动容器（只承载滚动/滚动条） */
 static lv_obj_t *s_tray;       /**< s_list 内的透明撑高对象，决定虚拟总行高 */
-static lv_obj_t *s_rows_layer; /**< 固定视口内裁剪的 11 行标签层 */
+static lv_obj_t *s_rows_layer; /**< 固定视口内裁剪的 17 行标签层 */
 static lv_obj_t *s_rows[DSH_VISIBLE_ROWS]; /**< 固定数量可见行标签 */
 static lv_obj_t *s_loading_label; /**< 滚动区内“正在加载...”占位（无页面时） */
 static lv_obj_t *s_new_hint;      /**< 滚动区内“有新内容”浮层徽标 */
 static lv_timer_t *s_tick_timer;  /**< running 行 200ms 本地刷新 */
-static lv_obj_t *s_stop_btn;   /**< 底部圆形停止键 */
+static lv_obj_t *s_stop_btn;   /**< 右侧中部圆形停止键 */
 static lv_obj_t *s_stop_icon;  /**< 停止键内的黑色圆角矩形 */
 static bool s_stop_enabled = true; /**< 后端按 running+binding 启用停止键 */
+static bool s_stop_visible;        /**< 非空闲时显示（右侧滑入/滑出） */
 
 /* ---- v5 两页固定行缓冲 ---- */
 enum {
@@ -464,11 +474,12 @@ static bool build_page_from_view(ui_page_slot_t *slot,
 /* 全局虚拟行号 -> 文本/格式化步骤行；同时给出颜色与左缩进。
  * 文本与步骤摘要直接指向页固定缓冲；步骤首行使用静态格式化缓冲。 */
 static const char *get_line_content(size_t line, lv_color_t *color,
-                                    int32_t *indent)
+                                    int32_t *indent, lv_text_align_t *align)
 {
-    if (!color || !indent) return NULL;
+    if (!color || !indent || !align) return NULL;
     *color = UI_COLOR_TEXT;
     *indent = 0;
+    *align = LV_TEXT_ALIGN_LEFT;
     size_t pos = line;
     for (size_t p = 0; p < s_ui_page_count; ++p) {
         ui_page_t *pg = s_ui_pages[p];
@@ -479,6 +490,9 @@ static const char *get_line_content(size_t line, lv_color_t *color,
         }
         const ui_line_t *ln = &pg->lines[pos];
         if (ln->type == UI_LINE_TEXT) {
+            /* 直接用户消息整块靠右对齐；最终回答保持左对齐。 */
+            if (ln->role == UI_DSH_TEXT_ROLE_USER)
+                *align = LV_TEXT_ALIGN_RIGHT;
             if (ln->ref >= pg->pack_len) return "";
             return pg->pack + ln->ref;
         }
@@ -521,8 +535,9 @@ static void refresh_visible_rows(void)
         size_t line = first + i;
         lv_color_t color;
         int32_t indent = 0;
+        lv_text_align_t align = LV_TEXT_ALIGN_LEFT;
         const char *text = line < total
-                               ? get_line_content(line, &color, &indent)
+                               ? get_line_content(line, &color, &indent, &align)
                                : NULL;
         if (!text) {
             if (!lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN))
@@ -533,6 +548,8 @@ static void refresh_visible_rows(void)
         if (lv_obj_get_width(row) != width) lv_obj_set_width(row, width);
         set_label_if_changed(row, text);
         lv_obj_set_style_text_color(row, color, 0);
+        if (lv_obj_get_style_text_align(row, 0) != align)
+            lv_obj_set_style_text_align(row, align, 0);
         lv_obj_set_pos(row, indent, (int32_t)i * DSH_ROW_PITCH - frac);
         if (lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN))
             lv_obj_remove_flag(row, LV_OBJ_FLAG_HIDDEN);
@@ -625,11 +642,16 @@ static void tick_timer_cb(lv_timer_t *timer)
 
 /* ============================ 停止键 ============================ */
 
+static void stop_anim_x_cb(void *obj, int32_t v)
+{
+    lv_obj_set_x((lv_obj_t *)obj, v);
+}
+
 static void stop_clicked_cb(lv_event_t *event)
 {
     (void)event;
-    /* 仅 running 且有 binding 时后端才启用；禁用状态直接忽略点击。 */
-    if (!s_stop_enabled) return;
+    /* 仅 running 且有 binding 时后端才启用；隐藏/禁用状态忽略点击。 */
+    if (!s_stop_enabled || !s_stop_visible) return;
     /* 只通知后端；后端负责发送 stop 并更新状态/禁用按钮。按钮本身在按下
      * 时由 LVGL PRESSED 状态提供浅灰反馈，并由全局输入钩子播放点击震动。 */
     if (s_action_cb) s_action_cb(UI_DSH_ACTION_STOP);
@@ -937,7 +959,7 @@ void ui_dsh_monitor_create(lv_obj_t *parent)
                                     LV_OBJ_FLAG_EVENT_BUBBLE |
                                     LV_OBJ_FLAG_GESTURE_BUBBLE);
 
-    /* 固定 11 行标签层：位于滚动区上方、不接收触摸（触摸穿透到 s_list），
+    /* 固定 17 行标签层：位于滚动区上方、不接收触摸（触摸穿透到 s_list），
      * 仅通过刷新文本/偏移显示当前窗口。 */
     s_rows_layer = lv_obj_create(s_page);
     lv_obj_remove_style_all(s_rows_layer);
@@ -1005,7 +1027,7 @@ void ui_dsh_monitor_create(lv_obj_t *parent)
     }
     s_tick_timer = lv_timer_create(tick_timer_cb, 200, NULL);
 
-    /* ---- 底部中央：圆形白底停止键 + 黑色圆角矩形 ---- */
+    /* ---- 右侧中部：圆形白底停止键 + 黑色圆角矩形（初始在屏幕右侧外） ---- */
     s_stop_btn = lv_obj_create(s_page);
     lv_obj_remove_style_all(s_stop_btn);
     lv_obj_set_size(s_stop_btn, DSH_STOP_SIZE, DSH_STOP_SIZE);
@@ -1023,7 +1045,8 @@ void ui_dsh_monitor_create(lv_obj_t *parent)
     lv_obj_add_flag(s_stop_btn, LV_OBJ_FLAG_CLICKABLE);
     /* 自定义 lv_obj 按钮：纳入全局点击触觉反馈。 */
     ui_haptic_button_mark(s_stop_btn);
-    lv_obj_align(s_stop_btn, LV_ALIGN_BOTTOM_MID, 0, -DSH_STOP_BOTTOM);
+    /* 初始停在屏幕右边界外；显示/隐藏由 set_stop_visible 动画驱动。 */
+    lv_obj_set_pos(s_stop_btn, DSH_STOP_HIDDEN_X, DSH_STOP_Y);
     lv_obj_add_event_cb(s_stop_btn, stop_clicked_cb, LV_EVENT_CLICKED, NULL);
 
     s_stop_icon = lv_obj_create(s_stop_btn);
@@ -1048,6 +1071,7 @@ void ui_dsh_monitor_on_mode_enter(void)
 {
     /* 进入页面时恢复当前可见窗口的绘制；实际内容由 DSH 后端 reset 刷新。 */
     refresh_visible_rows();
+    ui_dsh_monitor_set_stop_visible(s_stop_visible);
 }
 
 void ui_dsh_monitor_on_mode_leave(void)
@@ -1404,6 +1428,33 @@ void ui_dsh_monitor_set_stop_enabled(bool enabled)
     s_stop_enabled = enabled;
     if (enabled) lv_obj_remove_state(s_stop_btn, LV_STATE_DISABLED);
     else lv_obj_add_state(s_stop_btn, LV_STATE_DISABLED);
+}
+
+void ui_dsh_monitor_set_stop_visible(bool visible)
+{
+    if (!s_stop_btn) return;
+    int32_t target_x = visible ? DSH_STOP_SHOWN_X : DSH_STOP_HIDDEN_X;
+    if (visible == s_stop_visible) {
+        /* 幂等调用：若动画因熄屏/暂停被冻结，恢复后直接对齐到目标位置。 */
+        if (!lv_anim_get(s_stop_btn, stop_anim_x_cb) &&
+            lv_obj_get_style_x(s_stop_btn, 0) != target_x) {
+            lv_obj_set_x(s_stop_btn, target_x);
+        }
+        return;
+    }
+    s_stop_visible = visible;
+    int32_t start_x = lv_obj_get_style_x(s_stop_btn, 0);
+    lv_anim_delete(s_stop_btn, stop_anim_x_cb);
+    if (start_x == target_x) return;
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_stop_btn);
+    lv_anim_set_values(&a, start_x, target_x);
+    lv_anim_set_duration(&a, UI_ANIM_DURATION_MS);
+    /* 滑入和滑出都采用项目统一的渐慢曲线。 */
+    lv_anim_set_path_cb(&a, UI_ANIM_PATH);
+    lv_anim_set_exec_cb(&a, stop_anim_x_cb);
+    lv_anim_start(&a);
 }
 
 void ui_dsh_monitor_show_approval(const ui_dsh_approval_t *info)
