@@ -13,13 +13,15 @@ async function waitFor(predicate, timeoutMs = 2000) {
   throw new Error('timed out');
 }
 
-async function startFakeDevice() {
+async function startFakeDevice({ unpairMode = 'ok' } = {}) {
   const messages = [];
   const connections = [];
+  const behavior = { unpairMode };
   const server = net.createServer((socket) => {
     const parser = new FrameParser();
     const conn = {
       socket,
+      messages: [],
       send(message) {
         socket.write(encodeMessage(message));
       },
@@ -27,6 +29,7 @@ async function startFakeDevice() {
     connections.push(conn);
     socket.on('data', (chunk) => {
       for (const message of parser.push(chunk)) {
+        conn.messages.push(message);
         messages.push(message);
         if (message.type === 'pair') {
           conn.send({
@@ -45,6 +48,15 @@ async function startFakeDevice() {
           });
         } else if (message.type === 'ping') {
           conn.send({ v: PROTOCOL_VERSION, type: 'pong', t: message.t });
+        } else if (message.type === 'unpair') {
+          if (behavior.unpairMode === 'ok') {
+            conn.send({ v: PROTOCOL_VERSION, type: 'unpair_result', ok: true });
+          } else if (behavior.unpairMode === 'auth_failed') {
+            conn.send({ v: PROTOCOL_VERSION, type: 'unpair_result', ok: false, reason: 'auth_failed' });
+          } else if (behavior.unpairMode === 'unsupported') {
+            conn.send({ v: PROTOCOL_VERSION, type: 'error', code: 'unsupported_type', message: 'unpair is not supported' });
+          }
+          // unpairMode === 'timeout' deliberately sends no response.
         }
       }
     });
@@ -54,6 +66,7 @@ async function startFakeDevice() {
     port: server.address().port,
     messages,
     connections,
+    behavior,
     async close() {
       for (const conn of connections) {
         try { conn.socket.destroy(); } catch { /* ignore */ }
@@ -67,6 +80,7 @@ test('DeviceClient pairs, sends frames, receives device actions and keeps heartb
   const fake = await startFakeDevice();
   const approvals = [];
   const stops = [];
+  const pageRequests = [];
   const closed = [];
   const client = new DeviceClient({
     log: { info() {}, warn() {} },
@@ -76,6 +90,7 @@ test('DeviceClient pairs, sends frames, receives device actions and keeps heartb
     hooks: {
       onApproval: (message) => approvals.push(message),
       onStop: (message) => stops.push(message),
+      onPageRequest: (message) => pageRequests.push(message),
       onClosed: (reason) => closed.push(reason),
     },
   });
@@ -105,9 +120,11 @@ test('DeviceClient pairs, sends frames, receives device actions and keeps heartb
     const connection = fake.connections[0];
     connection.send({ v: PROTOCOL_VERSION, type: 'approval', id: 'ap_1', decision: 'allow' });
     connection.send({ v: PROTOCOL_VERSION, type: 'stop', binding: 'binding-1', requestId: 'stop-1' });
-    await waitFor(() => approvals.length === 1 && stops.length === 1);
+    connection.send({ v: PROTOCOL_VERSION, type: 'page_request', binding: 'binding-1', turn: 3, page: 0 });
+    await waitFor(() => approvals.length === 1 && stops.length === 1 && pageRequests.length === 1);
     assert.equal(approvals[0].id, 'ap_1');
     assert.equal(stops[0].binding, 'binding-1');
+    assert.deepEqual(pageRequests[0], { v: PROTOCOL_VERSION, type: 'page_request', binding: 'binding-1', turn: 3, page: 0 });
 
     await waitFor(() => fake.messages.some((message) => message.type === 'ping'), 1000);
     await new Promise((resolve) => setTimeout(resolve, 200));
@@ -154,6 +171,76 @@ test('DeviceClient authenticates existing pairings and reports rejected tokens',
   } finally {
     good.close('cleanup');
     bad.close('cleanup');
+    await fake.close();
+  }
+});
+
+test('DeviceClient supports remote unpair on an active connection and on a fresh connection', async () => {
+  const fake = await startFakeDevice();
+  const active = new DeviceClient({
+    log: { info() {}, warn() {} },
+    pcName: 'Test PC',
+    heartbeatIntervalMs: 1000,
+    heartbeatTimeoutMs: 5000,
+  });
+  const temporary = new DeviceClient({
+    log: { info() {}, warn() {} },
+    pcName: 'Test PC',
+  });
+  try {
+    await active.open({ host: '127.0.0.1', port: fake.port, mode: 'auth', token: 'auth-good', timeoutMs: 500 });
+    const activeResult = await active.requestUnpair({ token: 'auth-good', timeoutMs: 500 });
+    assert.equal(activeResult.ok, true);
+    await waitFor(() => fake.messages.some((message) => message.type === 'unpair'));
+
+    const freshResult = await temporary.open({
+      host: '127.0.0.1',
+      port: fake.port,
+      mode: 'unpair',
+      token: 'fresh-token',
+      timeoutMs: 500,
+    });
+    assert.equal(freshResult.ok, true);
+    const freshConnection = fake.connections.at(-1);
+    assert.equal(freshConnection.messages[0].type, 'unpair');
+    assert.equal(freshConnection.messages.some((message) => message.type === 'auth' || message.type === 'pair'), false);
+    assert.equal(temporary.isConnected(), false);
+  } finally {
+    active.close('cleanup');
+    temporary.close('cleanup');
+    await fake.close();
+  }
+});
+
+test('DeviceClient keeps unpair failures distinguishable from success', async () => {
+  const fake = await startFakeDevice({ unpairMode: 'auth_failed' });
+  const first = new DeviceClient({ log: { info() {}, warn() {} }, pcName: 'Test PC' });
+  const second = new DeviceClient({ log: { info() {}, warn() {} }, pcName: 'Test PC' });
+  const third = new DeviceClient({ log: { info() {}, warn() {} }, pcName: 'Test PC' });
+  try {
+    for (const client of [first, second, third]) {
+      await client.open({ host: '127.0.0.1', port: fake.port, mode: 'auth', token: 'auth-good', timeoutMs: 500 });
+    }
+    await assert.rejects(
+      () => first.requestUnpair({ token: 'auth-good', timeoutMs: 500 }),
+      (error) => error instanceof DeviceLinkError && error.code === 'auth_failed',
+    );
+
+    fake.behavior.unpairMode = 'timeout';
+    await assert.rejects(
+      () => second.requestUnpair({ token: 'auth-good', timeoutMs: 80 }),
+      (error) => error instanceof DeviceLinkError && error.code === 'unpair_timeout',
+    );
+
+    fake.behavior.unpairMode = 'unsupported';
+    await assert.rejects(
+      () => third.requestUnpair({ token: 'auth-good', timeoutMs: 500 }),
+      (error) => error instanceof DeviceLinkError && error.code === 'unsupported_type',
+    );
+  } finally {
+    first.close('cleanup');
+    second.close('cleanup');
+    third.close('cleanup');
     await fake.close();
   }
 });

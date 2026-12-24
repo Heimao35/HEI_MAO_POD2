@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { DeviceBridge } from './bridge.js';
+import { CONSOLE_ROUTES, handleConsoleRequest } from './console-api.js';
 
 const PREFIX = '[dsh-device-bridge]';
 
@@ -43,9 +44,10 @@ function resolveDataDir(log) {
  * request while a device is authenticated and the request belongs to the
  * mirrored root session; otherwise it returns `next()` unchanged.
  *
- * Protocol v3: this PC is the TCP client. It discovers devices on UDP, opens
+ * Protocol v5: this PC is the TCP client. It discovers devices on UDP, opens
  * the device's TCP listener, asks the device to confirm a new pairing, and
- * reconnects automatically with the saved token.
+ * reconnects automatically with the saved token. The current turn is exposed as
+ * bounded pages; the device pulls pages with page_request.
  */
 export function apply(ctx) {
   const log = createLog();
@@ -113,6 +115,18 @@ export function apply(ctx) {
     try {
       ctx.inject(['connection'], (scope) => {
         try {
+          for (const route of CONSOLE_ROUTES) {
+            try {
+              scope.effect(() => scope.connection.fetch.register({
+                path: route.path,
+                methods: route.methods,
+                requestBody: 'buffered',
+                fetch: (request) => handleConsoleRequest(bridge, route.action, request),
+              }), `dsh-device-bridge: console route ${route.action}`);
+            } catch (error) {
+              log.error(`cannot register DSH console route ${route.action}: ${String(error?.message ?? error)}`);
+            }
+          }
           scope.effect(() => scope.connection.fetch.register({
             path: '/api/dsh-device-bridge/focus',
             methods: ['POST'],
@@ -120,6 +134,7 @@ export function apply(ctx) {
             fetch: (request) => bridge.handleFocusRequest(request),
           }), 'dsh-device-bridge: focus route');
           log.info('DSH UI focus route ready');
+          log.info('DSH device console routes ready');
         } catch (error) {
           log.error(`cannot register DSH UI focus route: ${String(error?.message ?? error)}`);
         }

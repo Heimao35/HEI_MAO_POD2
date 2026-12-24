@@ -4,6 +4,7 @@ import { FrameParser, ProtocolError, encodeMessage, MAX_FRAME_PAYLOAD, PROTOCOL_
 const DEFAULT_CONNECT_TIMEOUT_MS = 5_000;
 const DEFAULT_AUTH_TIMEOUT_MS = 10_000;
 const DEFAULT_PAIR_TIMEOUT_MS = 90_000;
+const DEFAULT_UNPAIR_TIMEOUT_MS = 8_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 45_000;
 
@@ -16,7 +17,7 @@ export class DeviceLinkError extends Error {
 }
 
 /**
- * PC-side TCP client for protocol v3.
+ * PC-side TCP client for protocol v5.
  *
  * The device is the TCP listener. Each connection starts with either a pairing
  * request (unpaired device, user confirmation on the device) or an auth request
@@ -29,6 +30,7 @@ export class DeviceClient {
     connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
     authTimeoutMs = DEFAULT_AUTH_TIMEOUT_MS,
     pairTimeoutMs = DEFAULT_PAIR_TIMEOUT_MS,
+    unpairTimeoutMs = DEFAULT_UNPAIR_TIMEOUT_MS,
     heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
     heartbeatTimeoutMs = DEFAULT_HEARTBEAT_TIMEOUT_MS,
     hooks = {},
@@ -38,6 +40,7 @@ export class DeviceClient {
     this.connectTimeoutMs = connectTimeoutMs;
     this.authTimeoutMs = authTimeoutMs;
     this.pairTimeoutMs = pairTimeoutMs;
+    this.unpairTimeoutMs = unpairTimeoutMs;
     this.heartbeatIntervalMs = heartbeatIntervalMs;
     this.heartbeatTimeoutMs = heartbeatTimeoutMs;
     this.hooks = hooks;
@@ -60,6 +63,7 @@ export class DeviceClient {
     this.heartbeatTimer = null;
     this.connectWaiter = null;
     this.handshake = null;
+    this.unpairRequest = null;
   }
 
   isConnected() {
@@ -68,11 +72,15 @@ export class DeviceClient {
 
   /**
    * Connect and perform the initial handshake.
-   * Returns the device's pair_result/auth_result frame on success.
+   * Returns the device's pair_result/auth_result/unpair_result frame on success.
+   * Mode `unpair` is the remote-unpair extension and does not
+   * authenticate the connection.
    */
   async open({ host, port, mode, token, pcName = this.pcName, timeoutMs }) {
     if (this.socket) throw new DeviceLinkError('already_open', 'client is already open');
-    if (mode !== 'pair' && mode !== 'auth') throw new DeviceLinkError('invalid_mode', 'mode must be pair or auth');
+    if (mode !== 'pair' && mode !== 'auth' && mode !== 'unpair') {
+      throw new DeviceLinkError('invalid_mode', 'mode must be pair, auth or unpair');
+    }
     if (typeof host !== 'string' || host.length === 0) throw new DeviceLinkError('invalid_host', 'host is missing');
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new DeviceLinkError('invalid_port', 'port is invalid');
     if (typeof token !== 'string' || token.length === 0) throw new DeviceLinkError('invalid_token', 'token is missing');
@@ -122,7 +130,7 @@ export class DeviceClient {
       throw new DeviceLinkError('connect_failed', 'connection closed before the handshake');
     }
 
-    const expected = mode === 'pair' ? 'pair_result' : 'auth_result';
+    const expected = mode === 'pair' ? 'pair_result' : mode === 'auth' ? 'auth_result' : 'unpair_result';
     const handshakeWaiter = Promise.withResolvers();
     this.handshake = {
       expected,
@@ -131,15 +139,18 @@ export class DeviceClient {
     };
     const handshakeTimeout = Number.isFinite(timeoutMs)
       ? timeoutMs
-      : mode === 'pair' ? this.pairTimeoutMs : this.authTimeoutMs;
+      : mode === 'pair' ? this.pairTimeoutMs : mode === 'auth' ? this.authTimeoutMs : this.unpairTimeoutMs;
+    const timeoutCode = mode === 'pair' ? 'pair_timeout' : mode === 'auth' ? 'auth_timeout' : 'unpair_timeout';
     this.handshakeTimer = setTimeout(() => {
-      this.failHandshake(new DeviceLinkError(mode === 'pair' ? 'pair_timeout' : 'auth_timeout', 'device did not answer the handshake in time'));
+      this.failHandshake(new DeviceLinkError(timeoutCode, 'device did not answer the handshake in time'));
     }, handshakeTimeout);
     this.handshakeTimer.unref?.();
 
     const request = mode === 'pair'
       ? { v: PROTOCOL_VERSION, type: 'pair', token, pcName }
-      : { v: PROTOCOL_VERSION, type: 'auth', token, pcName };
+      : mode === 'auth'
+        ? { v: PROTOCOL_VERSION, type: 'auth', token, pcName }
+        : { v: PROTOCOL_VERSION, type: 'unpair', token };
     if (!this.write(request)) {
       this.failHandshake(new DeviceLinkError('send_failed', 'could not send the handshake frame'));
     }
@@ -151,18 +162,54 @@ export class DeviceClient {
       this.close('handshake_failed');
       throw error;
     }
-    if (this.closed || !this.connected) {
+    // The device is allowed to close the socket immediately after sending
+    // unpair_result; the result frame itself is still authoritative. Pair/auth
+    // handshakes, by contrast, must remain connected for the view stream.
+    if (mode !== 'unpair' && (this.closed || !this.connected)) {
       this.close('handshake_failed');
       throw new DeviceLinkError('connection_closed', 'connection closed during the handshake');
     }
 
     this.clearHandshakeTimer();
-    this.authenticated = true;
-    this.opened = true;
     this.clearConnectTimer();
     this.lastSeenAt = Date.now();
+    if (mode === 'unpair') {
+      // A temporary unpair connection has no authenticated display session;
+      // the caller reads the result, removes its local record and closes it.
+      this.authenticated = false;
+      return result;
+    }
+    this.authenticated = true;
+    this.opened = true;
     this.startHeartbeat();
     return result;
+  }
+
+  /**
+   * Send unpair on an already authenticated connection, usually the active
+   * display connection. The device may close the socket after responding.
+   */
+  requestUnpair({ token, timeoutMs = this.unpairTimeoutMs } = {}) {
+    if (!this.isConnected()) {
+      return Promise.reject(new DeviceLinkError('not_connected', 'device is not connected'));
+    }
+    if (typeof token !== 'string' || token.length === 0) {
+      return Promise.reject(new DeviceLinkError('invalid_token', 'token is missing'));
+    }
+    if (this.unpairRequest) {
+      return Promise.reject(new DeviceLinkError('unpair_in_progress', 'an unpair request is already pending'));
+    }
+    const waiter = Promise.withResolvers();
+    const request = { waiter, timer: null };
+    this.unpairRequest = request;
+    request.timer = setTimeout(() => {
+      this.settleUnpair(new DeviceLinkError('unpair_timeout', 'device did not answer the unpair request in time'));
+    }, timeoutMs);
+    request.timer.unref?.();
+    if (!this.write({ v: PROTOCOL_VERSION, type: 'unpair', token })) {
+      this.settleUnpair(new DeviceLinkError('send_failed', 'could not send the unpair frame'));
+    }
+    return waiter.promise;
   }
 
   close(reason = 'client_closed') {
@@ -173,6 +220,7 @@ export class DeviceClient {
     if (this.closed && this.socket.destroyed) return;
     this.intentionalClose = true;
     this.closeReason = reason;
+    this.settleUnpair(new DeviceLinkError('connection_closed', 'connection closed while waiting for unpair_result'));
     this.clearTimers();
     try { this.socket.destroy(); } catch { /* ignore */ }
   }
@@ -253,7 +301,7 @@ export class DeviceClient {
       if (message.ok !== true) {
         const reason = typeof message.reason === 'string' && message.reason
           ? message.reason
-          : (this.handshake.mode === 'pair' ? 'pair_denied' : 'auth_failed');
+          : (this.handshake.mode === 'pair' ? 'pair_denied' : this.handshake.mode === 'auth' ? 'auth_failed' : 'unpair_failed');
         this.failHandshake(new DeviceLinkError(reason, reason));
         return;
       }
@@ -266,7 +314,30 @@ export class DeviceClient {
       return;
     }
 
+    if (this.unpairRequest) {
+      if (message.type === 'unpair_result') {
+        if (message.ok === true) {
+          this.settleUnpair(null, message);
+        } else {
+          const reason = typeof message.reason === 'string' && message.reason ? message.reason : 'unpair_failed';
+          this.settleUnpair(new DeviceLinkError(reason, reason));
+        }
+        return;
+      }
+      if (message.type === 'error') {
+        this.settleUnpair(new DeviceLinkError(
+          String(message.code ?? 'device_error'),
+          String(message.message ?? 'device reported an error'),
+        ));
+        return;
+      }
+    }
+
     if (message.type === 'pong') return;
+    if (message.type === 'page_request') {
+      this.callHook('onPageRequest', message);
+      return;
+    }
     if (message.type === 'approval') {
       this.callHook('onApproval', message);
       return;
@@ -298,6 +369,18 @@ export class DeviceClient {
     handshake.waiter.reject(error);
   }
 
+  settleUnpair(error, message) {
+    const request = this.unpairRequest;
+    if (!request) return;
+    this.unpairRequest = null;
+    if (request.timer) {
+      clearTimeout(request.timer);
+      request.timer = null;
+    }
+    if (error) request.waiter.reject(error);
+    else request.waiter.resolve(message);
+  }
+
   onSocketError(error) {
     this.lastSocketError = error;
     if (!this.connected) {
@@ -324,6 +407,7 @@ export class DeviceClient {
     this.connectWaiter = null;
     connectWaiter?.reject(new DeviceLinkError('connect_failed', 'connection closed before it was established'));
     this.failHandshake(new DeviceLinkError('connection_closed', 'connection closed during handshake'));
+    this.settleUnpair(new DeviceLinkError('connection_closed', 'connection closed while waiting for unpair_result'));
     if (wasOpened && !wasIntentional) this.log.info?.('device connection closed');
     if (wasOpened) this.callHook('onClosed', reason);
   }
@@ -369,6 +453,10 @@ export class DeviceClient {
     this.clearConnectTimer();
     this.clearHandshakeTimer();
     this.clearHeartbeat();
+    if (this.unpairRequest?.timer) {
+      clearTimeout(this.unpairRequest.timer);
+      this.unpairRequest.timer = null;
+    }
   }
 
   callHook(name, ...args) {

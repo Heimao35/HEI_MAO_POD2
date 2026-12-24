@@ -57,6 +57,7 @@ h1 { font-size: 22px; margin: 0 0 4px; font-weight: 600; }
 button { background: #e8eaed; color: #111317; border: 0; border-radius: 8px; padding: 9px 13px; font-weight: 600; cursor: pointer; margin: 8px 8px 0 0; }
 button:disabled { opacity: .4; cursor: default; }
 button.danger { background: #f2b8b5; }
+button.plain { background: transparent; color: #e8eaed; border: 1px solid #3a404b; }
 button.small { padding: 6px 10px; margin: 8px 0 0; font-size: 12px; }
 .error { color: #ffb4ab; min-height: 20px; margin-top: 12px; line-height: 1.5; }
 .muted { color: #8f98a6; line-height: 1.5; }
@@ -79,7 +80,9 @@ button.small { padding: 6px 10px; margin: 8px 0 0; font-size: 12px; }
     <section class="card">
       <h2>已配对设备</h2>
       <div id="device"></div>
-      <button id="revoke" class="danger" disabled>删除本机配对</button>
+      <button id="unpair" class="danger" disabled>解除配对</button>
+      <button id="revoke" class="plain" disabled>仅删除本机记录</button>
+      <div class="hint">远程解除配对需要设备已连接 Wi-Fi、处于 DSH 监控模式，并且屏幕点亮、未锁屏。电脑会向设备发送 unpair；只有设备返回成功后才删除本机配对记录。设备离线时解除会失败，本机记录会保留。若使用“仅删除本机记录”，设备仍保留旧 token，之后新配对会被设备以 already_paired 拒绝，需要先在设备上解除配对或清空 NVS。</div>
     </section>
     <section class="card">
       <h2>搜索设备</h2>
@@ -104,6 +107,7 @@ const adminToken = ${JSON.stringify(token)};
 const $ = (id) => document.getElementById(id);
 let lastState = null;
 let searching = false;
+let unpairing = false;
 let autoSearchDone = false;
 function row(label, value) {
   const wrap = document.createElement('div');
@@ -142,13 +146,19 @@ function renderDevice(device) {
     $('device').append(row('状态', statusLabel(device.status)));
     $('device').append(row('配对时间', formatTime(device.info.pairedAt)));
     if (device.needsRepair) {
-      $('device').append(row('处理', '请先在设备上解除配对，再删除本机配对并重新配对'));
+      $('device').append(row('处理', '请先在设备上解除配对，再重新配对'));
+    }
+    if (lastState?.unpairInProgress) {
+      $('device').append(row('解除配对', '正在等待设备确认……'));
     }
   } else {
     $('device').append(row('状态', '尚未配对'));
-    $('device').append(row('提示', '设备进入 DSH 监控模式后，点击“搜索设备”'));
+    $('device').append(row('提示', '设备进入 DSH 监控模式并保持亮屏后，点击“搜索设备”'));
   }
-  $('revoke').disabled = !device.paired || !!lastState?.pairingInProgress;
+  const busy = !!lastState?.pairingInProgress || !!lastState?.unpairInProgress || unpairing;
+  $('unpair').disabled = !device.paired || busy;
+  $('unpair').textContent = (unpairing || !!lastState?.unpairInProgress) ? '解除中…' : '解除配对';
+  $('revoke').disabled = !device.paired || busy;
 }
 function renderDeviceList(state) {
   $('discovery').replaceChildren();
@@ -167,8 +177,8 @@ function renderDeviceList(state) {
     const empty = document.createElement('div');
     empty.className = 'muted';
     empty.textContent = state.device.paired
-      ? '未发现已配对设备。请确认设备已连接 Wi-Fi 并进入 DSH 监控模式。'
-      : '没有发现设备。请确认设备已连接 Wi-Fi 并进入 DSH 监控模式，然后点击“搜索设备”。';
+      ? '未发现已配对设备。请确认设备已连接 Wi-Fi、进入 DSH 监控模式并保持屏幕点亮未锁屏。'
+      : '没有发现设备。请确认设备已连接 Wi-Fi、进入 DSH 监控模式并保持屏幕点亮未锁屏，然后点击“搜索设备”。';
     $('devices').append(empty);
     return;
   }
@@ -207,7 +217,7 @@ function renderDeviceList(state) {
     if (!device.paired && !device.pairingOpen) {
       const note = document.createElement('div');
       note.className = 'device-note';
-      note.textContent = '设备当前未显示可配对确认（可能不在 DSH 监控页面或已经熄屏）。';
+      note.textContent = '设备当前未显示可配对确认（可能不在 DSH 监控页面、已经熄屏或锁屏）。';
       item.append(note);
     } else if (device.pairingOpen && state.pairingInProgress) {
       const note = document.createElement('div');
@@ -255,17 +265,20 @@ function render(state) {
   $('computer').append(row('局域网地址', state.network.addresses.length ? state.network.addresses.join(', ') : '未发现非回环 IPv4 地址'));
   $('computer').append(row('发现端口', 'UDP ' + state.network.discoveryPort));
   $('computer').append(row('连接方式', '电脑主动连接设备；本机不监听设备端口'));
-  $('search').disabled = searching || !!state.pairingInProgress;
+  const networkBusy = !!state.pairingInProgress || !!state.unpairInProgress || unpairing;
+  $('search').disabled = searching || networkBusy;
   $('search').textContent = searching ? '搜索中…' : '搜索设备';
-  $('probe').disabled = searching || !!state.pairingInProgress;
-  $('manual-host').disabled = searching || !!state.pairingInProgress;
+  $('probe').disabled = searching || networkBusy;
+  $('manual-host').disabled = searching || networkBusy;
 
   const notes = [];
   if (state.device.error) notes.push('设备连接：' + state.device.error);
-  if (state.device.needsRepair) notes.push('本机配对已失效：请先在设备上解除配对，再删除本机配对并重新配对。');
+  if (state.device.needsRepair) notes.push('本机配对已失效：请先在设备上解除配对，再重新配对。');
   if (state.lastPairError) notes.push('上次配对失败：' + state.lastPairError);
+  if (state.lastUnpairError) notes.push('上次解除配对失败：' + state.lastUnpairError);
   if (state.discovery.error) notes.push('搜索失败：' + state.discovery.error);
   if (state.pairingInProgress) notes.push('请在设备屏幕上点击“同意”完成配对。');
+  if (state.unpairInProgress || unpairing) notes.push('正在向设备确认解除配对……');
   if (searching) notes.push('正在搜索局域网设备……');
   $('message').textContent = notes.join(' ');
 }
@@ -317,8 +330,23 @@ $('probe').addEventListener('click', () => {
   }
   search(host);
 });
+$('unpair').addEventListener('click', async () => {
+  if (unpairing) return;
+  if (!confirm('解除配对前请确认：设备已连接 Wi-Fi、处于 DSH 监控模式，并且屏幕点亮、未锁屏。电脑会向设备发送 unpair；只有设备确认成功后才删除本机配对记录。继续？')) return;
+  unpairing = true;
+  if (lastState) render(lastState);
+  try {
+    const state = await api('api/unpair', { method: 'POST', body: '{}' });
+    unpairing = false;
+    render(state);
+  } catch (error) {
+    unpairing = false;
+    if (lastState) render(lastState);
+    $('message').textContent = '解除配对失败：' + String(error.message || error);
+  }
+});
 $('revoke').addEventListener('click', async () => {
-  if (!confirm('删除本机配对不会自动解除设备端的配对。之后需要先在设备上解除配对，才能重新配对。继续？')) return;
+  if (!confirm('此操作只删除本机配对记录，不会通知设备。设备仍会保留旧 token；之后新配对会被设备以 already_paired 拒绝，并需要在设备上解除配对或清空 NVS 后才能重新配对。继续？')) return;
   try {
     const state = await api('api/revoke', { method: 'POST', body: '{}' });
     render(state);
@@ -328,7 +356,7 @@ $('revoke').addEventListener('click', async () => {
 });
 (async () => {
   const state = await refresh();
-  if (!autoSearchDone && state && !state.device.paired && !state.pairingInProgress) {
+  if (!autoSearchDone && state && !state.device.paired && !state.pairingInProgress && !state.unpairInProgress) {
     autoSearchDone = true;
     await search();
   }
@@ -524,6 +552,15 @@ export class AdminServer {
         }
         return;
       }
+      if (subpath === 'api/unpair' && request.method === 'POST') {
+        try {
+          await this.bridge.unpairDevice();
+          json(response, 200, this.state());
+        } catch (error) {
+          this.handleBridgeError(response, error);
+        }
+        return;
+      }
       if (subpath === 'api/revoke' && request.method === 'POST') {
         try {
           this.bridge.revokeDevice();
@@ -542,7 +579,25 @@ export class AdminServer {
 
   handleBridgeError(response, error) {
     const code = typeof error?.code === 'string' ? error.code : 'request_failed';
-    const status = code === 'device_not_found' ? 404 : (code === 'closed' ? 503 : 409);
+    const statusByCode = {
+      closed: 503,
+      device_not_found: 404,
+      unpair_timeout: 504,
+      connect_timeout: 504,
+      connect_failed: 502,
+      connection_closed: 502,
+      unsupported_type: 501,
+      unsupported_protocol: 501,
+      auth_required: 501,
+      internal: 502,
+      protocol_error: 502,
+      invalid_frame_length: 502,
+      invalid_json: 502,
+      invalid_message: 502,
+      unexpected_message: 502,
+      send_failed: 502,
+    };
+    const status = statusByCode[code] ?? 409;
     json(response, status, { error: code, message: String(error?.message ?? error) });
   }
 

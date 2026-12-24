@@ -32,10 +32,11 @@ function safeErrorMessage(error, max = 400) {
 /**
  * Host-side orchestration for one paired display device.
  *
- * Protocol v3 keeps the device as the TCP listener (the thin display side)
+ * Protocol v5 keeps the device as the TCP listener (the thin display side)
  * while this PC plugin discovers devices over UDP, opens the TCP connection,
- * optionally pairs after the device's on-screen confirmation, and sends the
- * normal DSH view stream. The PC plugin never listens on the LAN TCP port.
+ * optionally pairs after the device's on-screen confirmation, and serves the
+ * newest DSH turn as bounded transcript pages. The PC plugin never listens on
+ * the LAN TCP port.
  */
 export class DeviceBridge {
   constructor({
@@ -53,13 +54,14 @@ export class DeviceBridge {
     searchTimeoutMs = 1_500,
     pairTimeoutMs = 90_000,
     authTimeoutMs = 10_000,
+    unpairTimeoutMs = 8_000,
     heartbeatIntervalMs = 15_000,
     heartbeatTimeoutMs = 45_000,
   }) {
     this.ctx = ctx;
     this.dataDir = dataDir;
     this.log = log;
-    this.pcName = cleanDeviceName(pcName) ?? 'DSH Desktop';
+    this.pcName = oneLine(pcName, 64) || 'DSH Desktop';
     this.closed = false;
     this.started = false;
     this.startPromise = null;
@@ -70,6 +72,7 @@ export class DeviceBridge {
     this.searchTimeoutMs = searchTimeoutMs;
     this.pairTimeoutMs = pairTimeoutMs;
     this.authTimeoutMs = authTimeoutMs;
+    this.unpairTimeoutMs = unpairTimeoutMs;
     this.heartbeatIntervalMs = heartbeatIntervalMs;
     this.heartbeatTimeoutMs = heartbeatTimeoutMs;
     this.outSeq = 0;
@@ -78,11 +81,13 @@ export class DeviceBridge {
     this.currentClient = null;
     this.pendingClient = null;
     this.pairingInProgress = null;
+    this.unpairInProgress = null;
     this.pairingGeneration = 0;
     this.discovered = [];
     this.lastDiscoveryAt = null;
     this.discoveryError = null;
     this.lastPairError = null;
+    this.lastUnpairError = null;
     this.connectionError = null;
     this.needsRepair = false;
     this.reconnectTimer = null;
@@ -103,7 +108,7 @@ export class DeviceBridge {
       hooks: {},
     });
     this.broker = new ApprovalBroker({
-      isDeviceReady: () => this.isDeviceConnected(),
+      isDeviceReady: () => this.isDeviceConnected() && !this.unpairInProgress,
       isCurrentSession: (sessionId) => this.mirror.isCurrent(sessionId),
       buildPrompt: (request, sessionId) => this.buildApprovalPrompt(request, sessionId),
       sendPrompt: (prompt) => this.sendPrompt(prompt),
@@ -116,6 +121,12 @@ export class DeviceBridge {
       },
       onReset: () => {
         this.sendCurrentView();
+      },
+      onTurnReset: () => {
+        this.sendCurrentView();
+      },
+      onViewMeta: (meta) => {
+        this.sendViewMeta(meta);
       },
       onOps: (ops) => {
         this.sendOps(ops);
@@ -168,13 +179,14 @@ export class DeviceBridge {
     if (this.startPromise) {
       try { await this.startPromise; } catch { /* startup failure already logged */ }
     }
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.clearReconnectTimer();
     if (this.pairingInProgress) {
       try { this.pairingInProgress.client?.close('bridge_closed'); } catch { /* ignore */ }
       this.pairingInProgress = null;
+    }
+    if (this.unpairInProgress) {
+      try { this.unpairInProgress.client?.close('bridge_closed'); } catch { /* ignore */ }
+      this.unpairInProgress = null;
     }
     try { this.pendingClient?.close('bridge_closed'); } catch { /* ignore */ }
     this.pendingClient = null;
@@ -285,9 +297,16 @@ export class DeviceBridge {
     return Boolean(this.currentClient?.isConnected?.());
   }
 
+  clearReconnectTimer() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
   scheduleReconnect(delay = this.reconnectIntervalMs) {
     if (this.closed || !this.autoReconnect || !this.pairing.device
-      || this.currentClient || this.pairingInProgress || this.needsRepair
+      || this.currentClient || this.pairingInProgress || this.unpairInProgress || this.needsRepair
       || this.reconnectTimer || this.reconnectBusy) return;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
@@ -296,7 +315,12 @@ export class DeviceBridge {
     this.reconnectTimer.unref?.();
   }
 
-  async searchDevices({ timeoutMs = this.searchTimeoutMs, host } = {}) {
+  /**
+   * Run one UDP discovery scan and update the local discovered-device list.
+   * This helper has no pairing side effects so remote unpair can use it while
+   * retaining the local pairing record until the device confirms.
+   */
+  async scanDevices({ timeoutMs = this.searchTimeoutMs, host } = {}) {
     if (this.closed) return [];
     try {
       const extraTargets = typeof host === 'string' && host.length > 0
@@ -307,25 +331,31 @@ export class DeviceBridge {
       this.discovered = devices;
       this.lastDiscoveryAt = Date.now();
       this.discoveryError = null;
-      const record = this.pairing.publicDevice();
-      if (record) {
-        const mine = devices.find((device) => device.deviceId === record.id);
-        if (mine) {
-          this.pairing.updateEndpoint(mine.host, mine.tcpPort);
-          this.pairing.updateDeviceName(mine.deviceName);
-          if (!mine.paired) {
-            this.needsRepair = true;
-            if (this.connectionStatus === 'searching') this.connectionStatus = 'needs_repair';
-            this.connectionError = '设备已经解除配对；请删除本机配对记录后重新搜索并配对';
-          }
-        }
-      }
-      return this.discovered;
+      return devices;
     } catch (error) {
       this.discoveryError = safeErrorMessage(error);
       this.log.warn?.(`device discovery failed: ${String(error?.message ?? error)}`);
       return this.discovered;
     }
+  }
+
+  async searchDevices({ timeoutMs = this.searchTimeoutMs, host } = {}) {
+    const devices = await this.scanDevices({ timeoutMs, host });
+    if (this.closed) return devices;
+    const record = this.pairing.publicDevice();
+    if (record) {
+      const mine = devices.find((device) => device.deviceId === record.id);
+      if (mine) {
+        this.pairing.updateEndpoint(mine.host, mine.tcpPort);
+        this.pairing.updateDeviceName(mine.deviceName);
+        if (!mine.paired) {
+          this.needsRepair = true;
+          if (this.connectionStatus === 'searching') this.connectionStatus = 'needs_repair';
+          this.connectionError = '设备已经解除配对；请删除本机配对记录后重新搜索并配对';
+        }
+      }
+    }
+    return devices;
   }
 
   clientOptions(clientRef) {
@@ -334,11 +364,13 @@ export class DeviceBridge {
       pcName: this.pcName,
       authTimeoutMs: this.authTimeoutMs,
       pairTimeoutMs: this.pairTimeoutMs,
+      unpairTimeoutMs: this.unpairTimeoutMs,
       heartbeatIntervalMs: this.heartbeatIntervalMs,
       heartbeatTimeoutMs: this.heartbeatTimeoutMs,
       hooks: {
         onApproval: (message) => this.handleDeviceApproval(clientRef(), message),
         onStop: (message) => this.handleDeviceStop(clientRef(), message),
+        onPageRequest: (message) => this.handleDevicePageRequest(clientRef(), message),
         onClosed: (reason) => this.handleClientClosed(clientRef(), reason),
         onError: (error) => this.log.warn?.(`device reported ${String(error?.code ?? 'error')}: ${String(error?.message ?? error)}`),
       },
@@ -351,8 +383,17 @@ export class DeviceBridge {
     return client;
   }
 
+  createTemporaryClient() {
+    return this.clientFactory({
+      log: this.log,
+      pcName: this.pcName,
+      unpairTimeoutMs: this.unpairTimeoutMs,
+      hooks: {},
+    });
+  }
+
   async reconnectOnce() {
-    if (this.closed || this.reconnectBusy || !this.autoReconnect) return;
+    if (this.closed || this.reconnectBusy || !this.autoReconnect || this.unpairInProgress) return;
     const generation = this.pairingGeneration;
     const initial = this.pairing.publicDevice();
     if (!initial || this.currentClient || this.pairingInProgress || this.needsRepair) return;
@@ -384,7 +425,7 @@ export class DeviceBridge {
         timeoutMs: this.authTimeoutMs,
       });
       this.pendingClient = null;
-      if (this.closed || generation !== this.pairingGeneration || !this.pairing.device) {
+      if (this.closed || generation !== this.pairingGeneration || !this.pairing.device || this.unpairInProgress) {
         client.close('pairing_changed');
         return;
       }
@@ -420,6 +461,7 @@ export class DeviceBridge {
     if (this.closed) throw new BridgeError('closed', 'bridge is closed');
     if (this.pairing.device) throw new BridgeError('already_paired', 'this PC already has a paired device; remove the local pairing first');
     if (this.pairingInProgress) throw new BridgeError('pairing_in_progress', 'a pairing request is already in progress');
+    if (this.unpairInProgress) throw new BridgeError('unpair_in_progress', 'an unpair request is in progress');
     if (typeof deviceId !== 'string' || deviceId.length === 0) throw new BridgeError('invalid_device_id', 'deviceId is missing');
     const target = this.discovered.find((device) => device.deviceId === deviceId);
     if (!target) throw new BridgeError('device_not_found', 'the device is no longer in the search results');
@@ -438,6 +480,7 @@ export class DeviceBridge {
     this.connectionStatus = 'pairing';
     this.connectionError = null;
     this.lastPairError = null;
+    this.lastUnpairError = null;
     this.needsRepair = false;
     void this.performPairing(job);
     return this.publicPairingJob(job);
@@ -493,6 +536,7 @@ export class DeviceBridge {
       this.needsRepair = false;
       this.connectionError = null;
       this.lastPairError = null;
+      this.lastUnpairError = null;
       this.log.info?.(`device paired: ${name}`);
       this.attachClient(client, {
         deviceId: job.deviceId,
@@ -524,6 +568,7 @@ export class DeviceBridge {
     this.connectionStatus = 'connected';
     this.connectionError = null;
     this.lastPairError = null;
+    this.lastUnpairError = null;
     this.needsRepair = false;
     this.outSeq = 0;
     this.log.info?.(`device connected: ${target.deviceName} (${target.host}:${target.tcpPort})`);
@@ -562,16 +607,154 @@ export class DeviceBridge {
     });
   }
 
+  async findUnpairTarget(record, host) {
+    const devices = await this.scanDevices({
+      timeoutMs: this.searchTimeoutMs,
+      host: typeof host === 'string' && host.length > 0 ? host : record.host,
+    });
+    const found = devices.find((device) => device.deviceId === record.id);
+    if (found) {
+      this.pairing.updateEndpoint(found.host, found.tcpPort);
+      this.pairing.updateDeviceName(found.deviceName);
+      return { host: found.host, tcpPort: found.tcpPort };
+    }
+    // UDP broadcasts may be filtered even while the device's TCP listener is
+    // reachable. The saved endpoint is explicitly allowed for the temporary
+    // unpair connection.
+    return { host: record.host, tcpPort: record.port };
+  }
+
+  describeUnpairFailure(error) {
+    const code = typeof error?.code === 'string' && error.code ? error.code : 'unpair_failed';
+    const messages = {
+      auth_failed: '设备拒绝了本机保存的配对 token，未解除配对。',
+      invalid_request: '设备返回 invalid_request（解除配对请求无效），未解除配对。',
+      internal: '设备内部错误，未解除配对。',
+      unsupported_type: '设备固件不支持 unpair 扩展，本机配对未删除；请更新设备固件。',
+      unsupported_protocol: '设备协议版本不支持 unpair，本机配对未删除。',
+      auth_required: '设备要求先进行 pair/auth；当前设备固件可能不支持临时连接上的 unpair，请更新设备固件。',
+      unpair_timeout: '等待设备确认解除配对超时；请确认设备已进入 DSH 监控模式并保持屏幕点亮未锁屏。',
+      connect_failed: '无法连接设备；请确认设备已连接 Wi-Fi、处于 DSH 监控模式并保持屏幕点亮未锁屏。',
+      connect_timeout: '连接设备超时；请确认设备已连接 Wi-Fi、处于 DSH 监控模式并保持屏幕点亮未锁屏。',
+      connection_closed: '设备在返回解除配对结果前关闭了连接，本机配对未删除。',
+      device_not_found: '未发现已配对设备；请先让设备进入 DSH 监控模式并保持亮屏，必要时先用“按 IP 搜索”。',
+      unexpected_message: '设备返回了不符合预期的响应，可能是不支持 unpair 的旧固件；本机配对未删除。',
+      send_failed: '电脑无法发送解除配对请求。',
+      not_connected: '当前没有可用的设备连接。',
+      protocol_error: '设备返回的帧无法解析，本机配对未删除。',
+      invalid_frame_length: '设备返回了非法帧长度，本机配对未删除。',
+      invalid_json: '设备返回了无效 JSON，本机配对未删除。',
+      invalid_message: '设备返回了无效消息，本机配对未删除。',
+      not_paired: '本机没有已配对设备。',
+      pairing_in_progress: '正在配对，不能同时解除配对。',
+      unpair_in_progress: '解除配对请求已经在进行中。',
+      closed: '插件正在关闭。',
+    };
+    const message = messages[code]
+      ?? `远程解除配对失败（${code}）${error?.message ? `：${safeErrorMessage(error)}` : ''}`;
+    return { code, message };
+  }
+
+  finishRemoteUnpair(deviceId) {
+    this.pairing.revoke();
+    this.pairingGeneration += 1;
+    this.needsRepair = false;
+    this.lastPairError = null;
+    this.lastUnpairError = null;
+    this.connectionError = null;
+    this.connectionStatus = 'unpaired';
+    this.outSeq = 0;
+    this.clearReconnectTimer();
+    const current = this.currentClient;
+    this.currentClient = null;
+    if (current) {
+      try { current.close('unpaired'); } catch { /* ignore */ }
+    }
+    if (this.pendingClient) {
+      try { this.pendingClient.close('unpaired'); } catch { /* ignore */ }
+      this.pendingClient = null;
+    }
+    if (deviceId) this.discovered = this.discovered.filter((device) => device.deviceId !== deviceId);
+    if (!this.closed) void this.broker.delegateAll('device_unpaired');
+  }
+
+  /**
+   * Send unpair to the device, either on the active authenticated connection
+   * or on a fresh connection that sends unpair without pair/auth first. The
+   * local pairing record is removed only after a successful unpair_result.
+   */
+  async unpairDevice({ timeoutMs = this.unpairTimeoutMs, host } = {}) {
+    if (this.closed) throw new BridgeError('closed', 'bridge is closed');
+    if (this.unpairInProgress) throw new BridgeError('unpair_in_progress', 'an unpair request is already in progress');
+    if (this.pairingInProgress) throw new BridgeError('pairing_in_progress', 'cannot unpair while a pairing request is in progress');
+    const record = this.pairing.publicDevice();
+    const token = this.pairing.getToken();
+    if (!record || !token) throw new BridgeError('not_paired', 'this PC has no paired device');
+
+    const job = { startedAt: Date.now(), client: null };
+    this.unpairInProgress = job;
+    this.lastUnpairError = null;
+    this.pairingGeneration += 1;
+    this.clearReconnectTimer();
+    const active = this.currentClient?.isConnected?.() ? this.currentClient : null;
+    if (!active && this.pendingClient) {
+      try { this.pendingClient.close('unpair_started'); } catch { /* ignore */ }
+      this.pendingClient = null;
+    }
+
+    try {
+      if (active) {
+        await active.requestUnpair({ token, timeoutMs });
+      } else {
+        const target = await this.findUnpairTarget(record, host);
+        const client = this.createTemporaryClient();
+        job.client = client;
+        try {
+          await client.open({
+            host: target.host,
+            port: target.tcpPort,
+            mode: 'unpair',
+            token,
+            timeoutMs,
+          });
+        } finally {
+          try { client.close('unpair_complete'); } catch { /* ignore */ }
+          if (job.client === client) job.client = null;
+        }
+      }
+      this.finishRemoteUnpair(record.id);
+      this.log.info?.('remote unpair succeeded; local pairing removed');
+      return { ok: true };
+    } catch (error) {
+      const failure = this.describeUnpairFailure(error);
+      this.lastUnpairError = failure.message;
+      this.log.warn?.(`remote unpair failed (${failure.code}): ${failure.message}`);
+      throw new BridgeError(failure.code, failure.message);
+    } finally {
+      if (job.client) {
+        try { job.client.close('unpair_complete'); } catch { /* ignore */ }
+        job.client = null;
+      }
+      if (this.unpairInProgress === job) this.unpairInProgress = null;
+      if (!this.closed && this.pairing.device) this.scheduleReconnect();
+    }
+  }
+
   revokeDevice() {
     if (this.pairingInProgress) {
       throw new BridgeError('pairing_in_progress', 'cannot remove local pairing while a pairing request is in progress');
+    }
+    if (this.unpairInProgress) {
+      throw new BridgeError('unpair_in_progress', 'cannot remove local pairing while an unpair request is in progress');
     }
     this.pairing.revoke();
     this.pairingGeneration += 1;
     this.needsRepair = false;
     this.lastPairError = null;
+    this.lastUnpairError = null;
     this.connectionError = null;
     this.connectionStatus = 'unpaired';
+    this.clearReconnectTimer();
     if (this.pendingClient) {
       try { this.pendingClient.close('pairing_revoked'); } catch { /* ignore */ }
       this.pendingClient = null;
@@ -598,13 +781,140 @@ export class DeviceBridge {
       session: view.session,
       binding: view.binding,
       runState: view.runState,
+      turn: view.turn,
+      pageCount: view.pageCount,
+      latestPage: view.latestPage,
       approval,
       serverTime: Date.now(),
     };
-    if (!client.send(reset)) return;
-    if (view.items.length > 0) {
-      this.sendOps(view.items.map((item) => ({ op: 'upsert_item', item })));
+    client.send(reset);
+  }
+
+  /**
+   * Notify the device that page structure changed. Page contents are pulled via
+   * page_request, so this small message never repeats a full page. Step state
+   * changes continue to travel as compact update ops.
+   */
+  sendViewMeta(meta) {
+    const client = this.currentClient;
+    if (this.closed || !client?.isConnected()) return false;
+    if (!meta || !Number.isSafeInteger(meta.turn) || typeof meta.binding !== 'string') return false;
+    if (!Number.isSafeInteger(meta.pageCount) || meta.pageCount < 0) return false;
+    const changedPages = Array.isArray(meta.changedPages)
+      ? meta.changedPages.filter((page) => Number.isSafeInteger(page) && page >= 0 && page < meta.pageCount)
+      : [];
+    return client.send({
+      v: PROTOCOL_VERSION,
+      type: 'view_meta',
+      binding: meta.binding,
+      turn: meta.turn,
+      pageCount: meta.pageCount,
+      latestPage: meta.pageCount > 0 ? meta.pageCount - 1 : null,
+      changedPages,
+    });
+  }
+
+  handleDevicePageRequest(client, message) {
+    if (!client || client !== this.currentClient || !client.isConnected?.()) return;
+    const binding = typeof message.binding === 'string' ? message.binding : null;
+    const turn = Number.isSafeInteger(message.turn) ? message.turn : null;
+    const page = Number.isSafeInteger(message.page) && message.page >= 0 ? message.page : null;
+    const view = this.mirror.getView();
+    if (!binding || turn === null || page === null) {
+      this.sendPageError(client, {
+        binding: view.binding,
+        turn: view.turn,
+        page: Number.isSafeInteger(message.page) ? message.page : null,
+        code: 'invalid_request',
+      });
+      return;
     }
+    const result = this.mirror.getCurrentPage({ binding, turn, page });
+    if (!result.ok) {
+      this.sendPageError(client, {
+        binding: result.binding ?? view.binding,
+        turn: result.turn ?? view.turn,
+        page,
+        code: result.code,
+      });
+      return;
+    }
+    const sent = this.sendPage(client, page, result);
+    if (!sent) {
+      this.sendPageError(client, {
+        binding: result.binding,
+        turn: result.turn,
+        page,
+        code: 'send_failed',
+      });
+    }
+  }
+
+  sendPageError(client, { binding, turn, page, code }) {
+    return client.send({
+      v: PROTOCOL_VERSION,
+      type: 'page_error',
+      binding: binding ?? null,
+      turn: turn ?? null,
+      page: page ?? null,
+      code,
+    });
+  }
+
+  /**
+   * Send one page as begin/items/end frames. Pages can exceed the 8192-byte
+   * frame limit, so items are batched and the device assembles the page before
+   * atomically replacing its cached copy.
+   */
+  sendPage(client, page, result) {
+    const common = {
+      v: PROTOCOL_VERSION,
+      binding: result.binding,
+      turn: result.turn,
+      page,
+    };
+    if (!client.send({
+      v: PROTOCOL_VERSION,
+      type: 'page_begin',
+      binding: result.binding,
+      turn: result.turn,
+      page,
+      pageCount: result.pageCount,
+      latestPage: result.latestPage,
+    })) return false;
+
+    const itemBase = { ...common, type: 'page_items' };
+    const fits = (items) => {
+      try {
+        return encodeMessage({ ...itemBase, items }).length - 4 <= MAX_FRAME_PAYLOAD;
+      } catch {
+        return false;
+      }
+    };
+    let batch = [];
+    for (const item of result.items) {
+      if (fits([...batch, item])) {
+        batch.push(item);
+        continue;
+      }
+      if (batch.length > 0) {
+        if (!client.send({ ...itemBase, items: batch })) return false;
+        batch = [];
+      }
+      if (!fits([item])) {
+        this.log.warn?.('cannot send oversized transcript page item');
+        return false;
+      }
+      batch = [item];
+    }
+    if (batch.length > 0 && !client.send({ ...itemBase, items: batch })) return false;
+    return client.send({
+      v: PROTOCOL_VERSION,
+      type: 'page_end',
+      binding: result.binding,
+      turn: result.turn,
+      page,
+    });
   }
 
   nextSeq() {
@@ -880,7 +1190,9 @@ export class DeviceBridge {
         error: this.discoveryError,
       },
       pairingInProgress: this.publicPairingJob(this.pairingInProgress),
+      unpairInProgress: Boolean(this.unpairInProgress),
       lastPairError: this.lastPairError,
+      lastUnpairError: this.lastUnpairError,
       autoReconnect: this.autoReconnect,
       pcName: this.pcName,
     };

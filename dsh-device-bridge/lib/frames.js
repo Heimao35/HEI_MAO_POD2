@@ -7,7 +7,7 @@
  * authentication.
  */
 
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 5;
 export const MAX_FRAME_PAYLOAD = 8192;
 
 export class ProtocolError extends Error {

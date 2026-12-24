@@ -1,18 +1,20 @@
 /**
  * @file ui_dsh_monitor.h
- * @brief “DSH 监控”模式页面：会话标题、逐行任务状态列表、停止本轮与权限审批弹窗。
+ * @brief “DSH 监控”模式页面：会话标题、总体状态、步骤/最终回答滚动区、停止键与审批弹窗。
  *
  * 页面布局（460x460，深色不透明背景，不渲染壁纸）：
  *   - 顶部：当前会话标题（单行，超长省略）；
- *   - 中部：可上下滚动的状态列表。首行是当前总体状态（等待连接、正在
- *     停止、思考中、运行命令等），后面按时间线顺序逐行显示全部项目，
- *     每行包含项目状态/标题/正文/失败结果摘要；
+ *   - 总体状态行：等待连接/正在停止/空闲/思考中/工具步骤名等；没有转录内容时
+ *     居中显示，有内容时固定在标题下方；
+ *   - 中部滚动转录区：当前最新一轮的步骤行（“状态 步骤名 耗时”）以及该轮
+ *     正常完成后追加的最终回答（纯文本按宽度折行）。固定只创建 11 个可见
+ *     行标签，滚动时刷新窗口内容；running 行用本地单调时钟每 200ms 刷新。
  *   - 底部中央：圆形白底停止按钮，内部为较小黑色圆角矩形；
  *   - 审批弹窗：lv_layer_top 模态层，卡片贴近屏幕下方，样式与关机/配网
  *     弹窗一致，显示工具/命令摘要/原因/目录以及“允许本次/拒绝”两个按键。
  *
- * 本文件负责 UI 骨架与交互回调。网络、配对和协议解析由 DSH 后端模块
- * 通过下面的 setter/show/hide/callback 接口驱动。
+ * 本文件负责 UI 骨架、行缓冲/折行/滚动与交互回调。网络、配对和协议解析由
+ * DSH 后端模块通过下面的 setter/show/hide/callback 接口驱动。
  * 除 ui_manager 的创建/模式生命周期钩子（在 LVGL 锁内调用）外，所有
  * setter/show/hide 接口也必须在持有 LVGL 锁时调用；回调在 LVGL 任务中
  * 执行，后端只能投递命令，不能在其中阻塞等待网络或做 JSON/Flash 操作。
@@ -75,30 +77,54 @@ void ui_dsh_monitor_set_action_callback(ui_dsh_action_cb_t cb);
 /** 更新顶部会话标题；NULL 或空字符串显示“未连接”。 */
 void ui_dsh_monitor_set_session_title(const char *title);
 
-/** 更新状态列表首行的总体状态文本；NULL 或空字符串显示“等待连接”。 */
+/** 更新总体状态行；NULL 或空字符串显示“等待连接”。 */
 void ui_dsh_monitor_set_task_status(const char *status);
 
+/** 步骤状态（与协议 state 字段一一对应，显示映射固定）。 */
+typedef enum {
+    UI_DSH_STEP_RUNNING = 0,
+    UI_DSH_STEP_DONE,
+    UI_DSH_STEP_FAILED,
+    UI_DSH_STEP_CANCELLED,
+} ui_dsh_step_state_t;
+
 /**
- * @brief 更新中部逐行状态列表（时间线项目），支持上下滚动。
+ * @brief 一个步骤行（对应协议 v4 step 对象；不包含命令正文/工具结果）。
  *
- * 列表首行始终保留 set_task_status() 的总体状态，其后每个项目一行：
- * command 显示运行中/已完成/失败/已取消 + 工具名/命令摘要（失败时附结果），
- * user/assistant/notice 显示“标题：正文”。每行单行省略，宽度固定；条目
- * 超过可视高度时可上下滑动。新条目到达且列表原本位于底部时自动跟随最新
- * 一行；用户上滑查看历史时保留当前位置。count=0 或 items=NULL 时清空
- * 项目行，只显示总体状态。字段指针在函数返回前会被 LVGL 复制，调用方
- * 无需保留；单次最多显示 40 项（与协议时间线上限一致）。
+ * label 已经由电脑端转换成中文，UI 原样显示；指针内容在函数返回前被复制。
+ * duration_ms：running 时是电脑发送时的已执行时间种子（之后由 UI 本地
+ * 单调时钟递增）；done/failed/cancelled 是最终耗时。
  */
 typedef struct {
-    const char *kind;   /**< user / assistant / command / notice */
-    const char *title;  /**< 显示标签（用户、DSH、工具名等） */
-    const char *text;   /**< 主体文本（可为空） */
-    const char *state;  /**< 仅 command：running/done/failed/cancelled */
-    const char *result; /**< 仅失败 command 的简短结果（可为空） */
-} ui_dsh_item_t;
+    const char *label;
+    ui_dsh_step_state_t state;
+    uint32_t duration_ms;
+} ui_dsh_step_t;
 
-void ui_dsh_monitor_set_status_items(const ui_dsh_item_t *items,
-                                     size_t count);
+/**
+ * @brief 发布当前最新一轮的步骤快照（最多 256 行）及被裁掉的较早步骤数。
+ *
+ * 新步骤按给定顺序逐行显示为“状态 步骤名 耗时”；running 行由 UI 每 200ms
+ * 本地刷新可见行耗时，不要求后端周期调用。omitted_steps>0 时在步骤顶部
+ * 显示“已省略 N 个较早步骤”。项目超过可视高度时可上下滚动；列表原本在
+ * 底部时自动跟随最新步骤，用户上滑查看历史时保持当前位置。清空步骤请传
+ * count=0（或 steps=NULL），重置滚动位置由 set_final_answer(NULL,0,false)
+ * 与清空步骤共同完成。
+ */
+void ui_dsh_monitor_set_turn_steps(const ui_dsh_step_t *steps, size_t count,
+                                   uint32_t omitted_steps);
+
+/**
+ * @brief 发布当前轮已经完整接收的最终回答（纯文本，追加在步骤之后）。
+ *
+ * 只应在 final_answer_begin/chunk/end 全部校验通过后调用；UI 只在此时
+ * 一次性按字体宽度折行并生成最终回答行。text=NULL 或 len=0 表示清空最终
+ * 回答（reset/断线时调用）。len 固定上限 16 KiB；truncated=true 时在答案
+ * 末尾追加“内容过长，已截断”。如果用户位于列表底部，新答案出现时自动滚
+ * 到“最终回答”标题开头；用户已上翻时保持原位置。保留原始换行与空白。
+ */
+void ui_dsh_monitor_set_final_answer(const char *text, size_t len,
+                                     bool truncated);
 
 /** 启用/禁用底部停止键（仅 runState=running 且有 binding 时启用）。 */
 void ui_dsh_monitor_set_stop_enabled(bool enabled);

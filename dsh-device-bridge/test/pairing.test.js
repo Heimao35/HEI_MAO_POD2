@@ -62,7 +62,7 @@ test('PC pairing record is persisted with endpoint, token and name and can be re
   }
 });
 
-test('legacy pairing files are set aside because v1 hashes cannot authenticate a v3 device', () => {
+test('legacy pairing files are set aside because v1 hashes cannot authenticate a v4 device', () => {
   const { dir, file } = temporaryFile();
   try {
     fs.writeFileSync(file, JSON.stringify({

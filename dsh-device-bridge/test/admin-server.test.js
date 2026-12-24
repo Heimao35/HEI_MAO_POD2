@@ -2,11 +2,24 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AdminServer } from '../lib/admin-server.js';
 
-test('admin UI is loopback-only and drives discovery, pairing and local revocation', async () => {
+async function waitFor(predicate, timeoutMs = 1000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error('timed out');
+}
+
+test('admin UI drives discovery, pairing, remote unpair and local fallback', async () => {
   let paired = false;
   let connecting = false;
   let discovered = [];
   let lastSearchArgs = null;
+  let unpairInProgress = false;
+  let unpairFail = false;
+  let unpairGate = null;
+  let lastUnpairError = null;
   const device = {
     deviceId: 'dev-1',
     deviceName: 'Pod',
@@ -26,11 +39,27 @@ test('admin UI is loopback-only and drives discovery, pairing and local revocati
     startPairing(deviceId) {
       if (deviceId !== 'dev-1') throw Object.assign(new Error('unknown device'), { code: 'device_not_found' });
       connecting = true;
+      lastUnpairError = null;
       return { deviceId, deviceName: 'Pod', host: device.host, tcpPort: device.tcpPort, startedAt: Date.now() };
+    },
+    async unpairDevice() {
+      unpairInProgress = true;
+      lastUnpairError = null;
+      try {
+        if (unpairFail) {
+          lastUnpairError = '设备拒绝了本机保存的配对 token，未解除配对。';
+          throw Object.assign(new Error(lastUnpairError), { code: 'auth_failed' });
+        }
+        if (unpairGate) await unpairGate;
+        paired = false;
+      } finally {
+        unpairInProgress = false;
+      }
     },
     revokeDevice() {
       if (connecting) throw Object.assign(new Error('pairing is pending'), { code: 'pairing_in_progress' });
       paired = false;
+      lastUnpairError = null;
     },
     adminState() {
       return {
@@ -48,7 +77,9 @@ test('admin UI is loopback-only and drives discovery, pairing and local revocati
         discovered,
         discovery: { lastScanAt: null, error: null },
         pairingInProgress: connecting ? { deviceId: 'dev-1', deviceName: 'Pod', host: device.host, tcpPort: device.tcpPort, startedAt: Date.now() } : null,
+        unpairInProgress,
         lastPairError: null,
+        lastUnpairError,
         autoReconnect: true,
         pcName: 'Test PC',
       };
@@ -64,6 +95,9 @@ test('admin UI is loopback-only and drives discovery, pairing and local revocati
     assert.match(pageText, /DSH Device Bridge/);
     assert.match(pageText, /未加密连接/);
     assert.match(pageText, /搜索设备/);
+    assert.match(pageText, /解除配对/);
+    assert.match(pageText, /仅删除本机记录/);
+    assert.match(pageText, /already_paired/);
     const script = pageText.match(/<script>([\s\S]*)<\/script>/);
     assert.ok(script, 'inline admin script is present');
     assert.doesNotThrow(() => new Function(script[1]));
@@ -73,9 +107,12 @@ test('admin UI is loopback-only and drives discovery, pairing and local revocati
     assert.equal(state.network.discoveryPort, 47320);
     assert.equal(Array.isArray(state.network.addresses), true);
     assert.equal('port' in state.network, false);
+    assert.equal(state.unpairInProgress, false);
 
     const forbidden = await fetch(new URL('api/discover', url), { method: 'POST', body: '{}' });
     assert.equal(forbidden.status, 403);
+    const forbiddenUnpair = await fetch(new URL('api/unpair', url), { method: 'POST', body: '{}' });
+    assert.equal(forbiddenUnpair.status, 403);
 
     const headers = { 'content-type': 'application/json', 'x-admin-token': 'test-admin-token' };
     const found = await fetch(new URL('api/discover', url), { method: 'POST', headers, body: '{}' });
@@ -114,6 +151,35 @@ test('admin UI is loopback-only and drives discovery, pairing and local revocati
     paired = true;
     const stateAfter = await (await fetch(new URL('api/state', url))).json();
     assert.equal(stateAfter.device.paired, true);
+
+    unpairFail = true;
+    const failedUnpair = await fetch(new URL('api/unpair', url), { method: 'POST', headers, body: '{}' });
+    assert.equal(failedUnpair.status, 409);
+    assert.equal((await failedUnpair.json()).error, 'auth_failed');
+    assert.equal((await (await fetch(new URL('api/state', url))).json()).device.paired, true);
+
+    unpairFail = false;
+    let releaseGate;
+    unpairGate = new Promise((resolve) => { releaseGate = resolve; });
+    const pendingUnpair = fetch(new URL('api/unpair', url), { method: 'POST', headers, body: '{}' });
+    await waitFor(() => unpairInProgress === true);
+    const progress = await (await fetch(new URL('api/state', url))).json();
+    assert.equal(progress.unpairInProgress, true);
+    releaseGate();
+    const unpairResponse = await pendingUnpair;
+    assert.equal(unpairResponse.status, 200);
+    assert.equal((await unpairResponse.json()).device.paired, false);
+
+    // Pair again, then exercise the explicitly-warned local-only fallback.
+    await fetch(new URL('api/discover', url), { method: 'POST', headers, body: '{}' });
+    const pairAgain = await fetch(new URL('api/pair', url), {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ deviceId: 'dev-1' }),
+    });
+    assert.equal(pairAgain.status, 202);
+    connecting = false;
+    paired = true;
     const revoked = await fetch(new URL('api/revoke', url), { method: 'POST', headers, body: '{}' });
     assert.equal(revoked.status, 200);
     assert.equal((await revoked.json()).device.paired, false);

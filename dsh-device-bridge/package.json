@@ -1,7 +1,7 @@
 {
   "name": "dsh-device-bridge",
-  "version": "0.4.0",
-  "description": "Simple unencrypted LAN bridge where the PC discovers and connects to a listening display device, mirroring the DSH-focused session with on-device pairing, one-time approval and current-turn cancellation.",
+  "version": "0.7.0",
+  "description": "Simple unencrypted LAN bridge where the PC discovers, pairs, reconnects and remotely unpairs a listening display device, serving the newest DSH turn as bounded Chinese transcript pages with user prompt, command summaries and the full final answer, plus an in-DSH device console and on-device pairing, approval and stop controls.",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -15,6 +15,7 @@
     "lib",
     "cordis.patch.yml",
     "README.md",
+    "DEVICE_V5_REQUIREMENTS.md",
     "LICENSE"
   ],
   "dsh": {
@@ -26,7 +27,10 @@
       "platform": "web",
       "inject": [
         "@deepseek-ai/dsh-api-session-controller",
-        "@deepseek-ai/dsh-client-ui-layout"
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-sidebar"
       ],
       "immediately": true
     }

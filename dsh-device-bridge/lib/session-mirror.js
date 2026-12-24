@@ -4,20 +4,19 @@ import {
   describeToolCall,
   directUserMessage,
   messageText,
-  resultTextForItem,
   titleFromSession,
+  toolCommandSummary,
   toolResultCallId,
   toolResultIsError,
   turnEndReasonKind,
 } from './timeline.js';
+import { COMMAND_LABEL, THINK_LABEL, toolStepLabel } from './step-labels.js';
+import { buildTranscriptPages } from './transcript-pages.js';
 import { boundedText, errorText, oneLine, sanitizeText } from './text.js';
 
-const ITEM_TEXT_MAX = 900;
-const ITEM_TITLE_MAX = 96;
-const ITEM_RESULT_MAX = 256;
 const SESSION_TITLE_MAX = 160;
-const DEFAULT_MAX_ITEMS = 40;
-const MAX_TOOL_RECORDS = 96;
+const STEP_ID_MAX_BYTES = 96;
+const MAX_TOOL_RECORDS = 128;
 
 function sessionIdOf(agent) {
   return agent?.session?.id ?? agent?.id ?? null;
@@ -27,48 +26,110 @@ function safeSeq(session) {
   return Number.isSafeInteger(session?.seq) ? session.seq : 0;
 }
 
-function contentHasAttachment(content) {
-  return Array.isArray(content) && content.some((block) => block
-    && typeof block === 'object'
-    && (block.type === 'image' || block.type === 'image_url' || block.type === 'file'));
+function eventTime(event) {
+  const time = event?.time;
+  return Number.isFinite(time) && time > 0 ? Math.floor(time) : Date.now();
 }
 
-function toolItemId(callId) {
-  const raw = `tool:${callId}`;
-  if (Buffer.byteLength(raw, 'utf8') <= 96) return raw;
-  return `tool:${createHash('sha256').update(String(callId), 'utf8').digest('hex').slice(0, 32)}`;
+function eventTurnNumber(event) {
+  const turn = event?.data?.turn;
+  return Number.isSafeInteger(turn) ? turn : null;
+}
+
+function eventStepKey(event) {
+  const step = event?.data?.step;
+  if (Number.isSafeInteger(step)) return String(step);
+  if (event?.seq != null) return `seq:${event.seq}`;
+  return `time:${eventTime(event)}`;
+}
+
+function boundedStepId(prefix, raw) {
+  const value = String(raw ?? '');
+  const candidate = `${prefix}:${value}`;
+  if (Buffer.byteLength(candidate, 'utf8') <= STEP_ID_MAX_BYTES) return candidate;
+  return `${prefix}:${createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 32)}`;
+}
+
+function toolStepId(callId) {
+  return boundedStepId('tool', callId);
+}
+
+function thinkStepId(turn, stepKey) {
+  return boundedStepId('think', `${turn}:${stepKey}`);
+}
+
+function makeTurn(turn) {
+  return {
+    id: turn,
+    steps: [],
+    stepById: new Map(),
+    thinkByStep: new Map(),
+    lastAssistantText: '',
+    lastAssistantHasMessage: false,
+    finalAnswer: null,
+    ended: false,
+    promptTexts: [],
+    promptIds: new Set(),
+    pageCount: 0,
+    stepPages: new Map(),
+  };
+}
+
+function stepDto(step, now = Date.now()) {
+  let durationMs = Number.isFinite(step.durationMs) ? step.durationMs : 0;
+  if (step.state === 'running' && Number.isFinite(step.startedAt)) {
+    durationMs = now - step.startedAt;
+  }
+  const dto = {
+    id: step.id,
+    label: step.label,
+    state: step.state,
+    durationMs: Math.max(0, Math.round(durationMs)),
+  };
+  if (typeof step.detail === 'string' && step.detail) dto.detail = step.detail;
+  return dto;
+}
+
+function messageIdOf(message) {
+  return typeof message?.id === 'string' && message.id.length > 0 ? message.id : null;
 }
 
 /**
  * In-memory view of live root DSH sessions.
  *
- * The mirror does not persist session content. It keeps a bounded timeline per
- * root session and only the currently selected session is published to the
- * bridge. When the DSH Client half reports a focused session, that selection
- * is authoritative: prompts, background activity and agent status never move
- * the view away from it. Before the first focus report (for example in a
- * headless DSH process), selection falls back to the root session that most
- * recently received a human prompt.
+ * Only the currently focused session is published to the bridge. Each session
+ * keeps its newest turn: the turn is the unit displayed on the device, and a
+ * new `turn/start` (or a newer turn number on an event) discards the previous
+ * turn's transcript. The complete current turn is kept in memory on the PC and
+ * exposed as bounded pages (protocol v5): direct user prompts, all thinking and
+ * tool step rows, and the full final answer. Intermediate assistant text, raw
+ * command arguments and tool results are never sent to the device. Command steps
+ * may carry one short human `description` line.
+ *
+ * The approval broker still needs tool argument context. That context stays in
+ * `toolCalls` and is deliberately not part of the device transcript.
  */
 export class SessionMirror {
   constructor({
-    maxItems = DEFAULT_MAX_ITEMS,
     getTitle = () => null,
     log = () => {},
     hooks = {},
   } = {}) {
-    this.maxItems = maxItems;
     this.getTitle = getTitle;
     this.log = log;
     this.hooks = hooks;
     this.sessions = new Map();
     this.currentId = null;
     this.binding = null;
-    this.noticeCounter = 0;
+    this.turnSequence = 0;
     // undefined means no UI focus report yet (fallback selection applies);
     // null means the UI reports that no session is focused.
     this.focusSessionId = undefined;
   }
+
+  // ------------------------------------------------------------------
+  // Focus and session selection
+  // ------------------------------------------------------------------
 
   /**
    * Apply one DSH-focused session report. A string selects that root session
@@ -128,9 +189,9 @@ export class SessionMirror {
         cwd: cwdFromSession(session),
         lastActivityAt: Date.now(),
         lastSeq: safeSeq(session),
-        items: [],
-        itemById: new Map(),
         toolCalls: new Map(),
+        pendingPrompts: [],
+        currentTurn: makeTurn(null),
       };
       this.sessions.set(id, record);
     } else {
@@ -222,18 +283,182 @@ export class SessionMirror {
   getView() {
     const record = this.getCurrentRecord();
     if (!record) {
-      return { session: null, binding: null, runState: 'idle', items: [] };
+      return {
+        session: null,
+        binding: null,
+        runState: 'idle',
+        turn: null,
+        pageCount: 0,
+        latestPage: null,
+        steps: [],
+        finalAnswer: null,
+      };
     }
+    const turn = record.currentTurn;
+    this.rebuildTurnPages(turn);
     return {
       session: { title: record.title },
       binding: this.binding,
       runState: record.running ? 'running' : 'idle',
-      items: record.items.map((item) => ({ ...item })),
+      turn: turn.id,
+      pageCount: turn.pageCount,
+      latestPage: turn.pageCount > 0 ? turn.pageCount - 1 : null,
+      steps: turn.steps.map((step) => this.stepDtoForTurn(turn, step)),
+      finalAnswer: turn.finalAnswer ? { ...turn.finalAnswer } : null,
+    };
+  }
+
+  /** Recompute the bounded page layout and step-to-page lookup for one turn. */
+  rebuildTurnPages(turn) {
+    const built = buildTranscriptPages({
+      prompts: turn.promptTexts,
+      steps: turn.steps.map((step) => stepDto(step)),
+      finalAnswer: turn.finalAnswer?.text ?? null,
+    });
+    turn.pageCount = built.pages.length;
+    turn.stepPages = built.stepPages;
+    return built;
+  }
+
+  /** Step DTO plus the page index the step currently belongs to. */
+  stepDtoForTurn(turn, step) {
+    const dto = stepDto(step);
+    const page = turn.stepPages.get(step.id);
+    if (page !== undefined) dto.page = page;
+    return dto;
+  }
+
+  /**
+   * Return one page for a device page_request. Binding and turn are checked
+   * here so an old request cannot read a newer session/turn's content.
+   */
+  getCurrentPage({ binding, turn, page } = {}) {
+    const record = this.getCurrentRecord();
+    if (!record) return { ok: false, code: 'no_session' };
+    const currentTurn = record.currentTurn;
+    if (binding !== this.binding || turn !== currentTurn.id) {
+      return {
+        ok: false,
+        code: 'stale_view',
+        binding: this.binding,
+        turn: currentTurn.id,
+        pageCount: currentTurn.pageCount,
+      };
+    }
+    const built = this.rebuildTurnPages(currentTurn);
+    if (!Number.isInteger(page) || page < 0 || page >= built.pages.length) {
+      return {
+        ok: false,
+        code: 'invalid_page',
+        binding: this.binding,
+        turn: currentTurn.id,
+        pageCount: built.pages.length,
+      };
+    }
+    return {
+      ok: true,
+      binding: this.binding,
+      turn: currentTurn.id,
+      pageCount: built.pages.length,
+      latestPage: built.pages.length - 1,
+      items: built.pages[page],
     };
   }
 
   // ------------------------------------------------------------------
-  // Event handlers
+  // Turn and step lifecycle
+  // ------------------------------------------------------------------
+
+  startTurn(record, turn) {
+    const pending = record.pendingPrompts.splice(0);
+    const next = makeTurn(turn);
+    for (const prompt of pending) {
+      if (!prompt || typeof prompt.text !== 'string' || !prompt.text) continue;
+      next.promptTexts.push(prompt.text);
+      if (prompt.id) next.promptIds.add(prompt.id);
+    }
+    record.currentTurn = next;
+    this.rebuildTurnPages(next);
+    if (this.currentId === record.id) this.callHook('onTurnReset');
+  }
+
+  /**
+   * Resolve which turn an event belongs to.
+   *
+   * DSH turn numbers increase within a session. A newer turn number is allowed
+   * to start a turn even if its `turn/start` event was missed; events for an
+   * older turn are stale and must not repaint the transcript. Events without a
+   * turn number use the current turn.
+   */
+  ensureTurn(record, event) {
+    const turn = eventTurnNumber(event);
+    if (turn === null) return true;
+    const current = record.currentTurn;
+    if (current.id === null) {
+      this.startTurn(record, turn);
+      return true;
+    }
+    if (turn === current.id) return true;
+    if (turn < current.id) return false;
+    this.startTurn(record, turn);
+    return true;
+  }
+
+  handleTurnStart(record, event) {
+    const current = record.currentTurn;
+    const turn = eventTurnNumber(event);
+    if (turn !== null) {
+      if (current.id !== null && turn <= current.id) return;
+      this.startTurn(record, turn);
+      return;
+    }
+    if (current.id !== null) {
+      this.startTurn(record, current.id + 1);
+      return;
+    }
+    this.turnSequence += 1;
+    this.startTurn(record, this.turnSequence);
+  }
+
+  addStep(record, step) {
+    const turn = record.currentTurn;
+    if (turn.stepById.has(step.id)) return turn.stepById.get(step.id);
+    const oldPageCount = turn.pageCount;
+    turn.steps.push(step);
+    turn.stepById.set(step.id, step);
+    this.rebuildTurnPages(turn);
+    this.emitOps([{ op: 'upsert_step', step: this.stepDtoForTurn(turn, step) }]);
+    if (turn.pageCount > oldPageCount) {
+      const changedPages = [];
+      for (let page = oldPageCount; page < turn.pageCount; page += 1) changedPages.push(page);
+      this.emitPageMeta(record, turn, changedPages);
+    }
+    return step;
+  }
+
+  updateStep(record, stepId, patch) {
+    const turn = record.currentTurn;
+    const step = turn.stepById.get(stepId);
+    if (!step) return null;
+    Object.assign(step, patch);
+    this.rebuildTurnPages(turn);
+    this.emitOps([{ op: 'upsert_step', step: this.stepDtoForTurn(turn, step) }]);
+    return step;
+  }
+
+  emitPageMeta(record, turn, changedPages) {
+    if (this.currentId !== record.id || !changedPages || changedPages.length === 0) return;
+    this.callHook('onViewMeta', {
+      binding: this.binding,
+      turn: turn.id,
+      pageCount: turn.pageCount,
+      latestPage: turn.pageCount > 0 ? turn.pageCount - 1 : null,
+      changedPages,
+    });
+  }
+
+  // ------------------------------------------------------------------
+  // DSH event intake
   // ------------------------------------------------------------------
 
   handleAgentCreated(agent) {
@@ -259,14 +484,9 @@ export class SessionMirror {
     const id = sessionIdOf(agent);
     const record = id ? this.sessions.get(id) : null;
     if (!record) return;
+    record.lastActivityAt = Date.now();
     const text = errorText(error);
-    if (!text) return;
-    this.addItem(record, {
-      id: this.nextNoticeId(record),
-      kind: 'notice',
-      title: '错误',
-      text: boundedText(text, ITEM_TEXT_MAX).text,
-    });
+    if (text) this.log.warn?.(`DSH agent error (${id}): ${text}`);
   }
 
   handleAgentDisposed(agent) {
@@ -286,8 +506,14 @@ export class SessionMirror {
     if (Number.isSafeInteger(event.seq)) record.lastSeq = event.seq;
 
     switch (event.type) {
-      case 'user/message':
-        this.handleUserMessage(record, event);
+      case 'turn/start':
+        this.handleTurnStart(record, event);
+        break;
+      case 'step/start':
+        this.handleStepStart(record, event);
+        break;
+      case 'step/end':
+        this.handleStepEnd(record, event);
         break;
       case 'assistant/message':
         this.handleAssistantMessage(record, event);
@@ -304,41 +530,245 @@ export class SessionMirror {
       case 'session/title':
         this.handleSessionTitle(record, event);
         break;
+      case 'user/message':
+        this.handleUserMessage(record, event);
+        break;
+      case 'agent/inbox/spliced':
+        this.handleInboxSpliced(record, event);
+        break;
       default:
         break;
+    }
+  }
+
+  /**
+   * Queue one direct user prompt for the next consuming turn.
+   *
+   * `agent/inbox/spliced` announces the prompt before `turn/start`, so the
+   * prompt is available when the turn begins. The same message is later emitted
+   * as `user/message`; id/text deduplication keeps it from being shown twice.
+   */
+  queuePendingPrompt(record, message) {
+    const text = sanitizeText(messageText(message));
+    if (!text) return false;
+    const id = messageIdOf(message);
+    const pending = record.pendingPrompts;
+    const duplicate = pending.some((entry) => {
+      if (id && entry.id === id) return true;
+      return entry.text === text && (!entry.id || !id);
+    });
+    if (duplicate) return false;
+    pending.push({ id, text });
+    return true;
+  }
+
+  /** True when this direct message is already present in the active turn. */
+  promptMatchesTurn(turn, id, text) {
+    if (id && turn.promptIds.has(id)) return true;
+    return turn.promptTexts.some((prompt) => prompt === text);
+  }
+
+  /** True when this direct message is already queued for a future turn. */
+  pendingMatchesPrompt(record, id, text) {
+    return record.pendingPrompts.some((entry) => {
+      if (id && entry.id === id) return true;
+      return entry.text === text && (!entry.id || !id);
+    });
+  }
+
+  handleInboxSpliced(record, event) {
+    const data = event.data ?? {};
+    if (data.target !== 'next-turn' || !Array.isArray(data.inserted)) return;
+    for (const inserted of data.inserted) {
+      if (!inserted || inserted.role !== 'user') continue;
+      if (inserted.source?.kind !== 'user') continue;
+      this.queuePendingPrompt(record, inserted);
     }
   }
 
   handleUserMessage(record, event) {
     const direct = directUserMessage(event);
     if (!direct) return;
-    let text = messageText(event.data);
-    if (!text && contentHasAttachment(event.data?.content)) text = '[图片或附件]';
-    if (text) {
-      this.addItem(record, {
-        id: `user:${event.seq ?? this.nextNoticeId(record)}`,
-        kind: 'user',
-        title: '用户',
-        text: boundedText(text, ITEM_TEXT_MAX).text,
-      });
-    }
     if (this.focusSessionId === undefined && this.currentId !== record.id) {
       // No UI focus report has arrived yet; use the old prompt-driven fallback.
-      // The item is already stored on the target session, so the following
-      // reset includes it.
       this.select(record.id, { select: true, initial: false });
     }
+    const message = event.data ?? {};
+    const text = sanitizeText(messageText(message));
+    if (!text) return;
+    const id = messageIdOf(message);
+    const turn = record.currentTurn;
+
+    if (turn.id === null || turn.ended) {
+      // The message starts (or is queued for) a later turn. turn/start will
+      // consume the queued prompt; do not attach it to an already ended turn.
+      this.queuePendingPrompt(record, message);
+      return;
+    }
+    if (this.promptMatchesTurn(turn, id, text)) return;
+    if (this.pendingMatchesPrompt(record, id, text)) return;
+    if (turn.promptTexts.length > 0) {
+      // A running turn already has its opening prompt. Additional user
+      // messages are queued for the next turn instead of changing this round's
+      // page layout while it is being read.
+      this.queuePendingPrompt(record, message);
+      return;
+    }
+
+    // Fallback when inbox/spliced was unavailable: attach the direct prompt to
+    // the active turn. It is usually followed by step/start; rebuild the reset
+    // so the device receives a coherent page snapshot with the prompt on top.
+    turn.promptTexts.push(text);
+    if (id) turn.promptIds.add(id);
+    this.rebuildTurnPages(turn);
+    if (this.currentId === record.id) this.callHook('onTurnReset');
+  }
+
+  handleStepStart(record, event) {
+    if (!this.ensureTurn(record, event)) return;
+    const turn = record.currentTurn;
+    const stepKey = eventStepKey(event);
+    if (turn.thinkByStep.has(stepKey)) return;
+    const step = {
+      id: thinkStepId(turn.id, stepKey),
+      label: THINK_LABEL,
+      state: 'running',
+      durationMs: 0,
+      startedAt: eventTime(event),
+      thinkKey: stepKey,
+    };
+    if (turn.stepById.has(step.id)) return;
+    turn.thinkByStep.set(stepKey, step.id);
+    this.addStep(record, step);
+  }
+
+  handleStepEnd(record, event) {
+    if (!this.ensureTurn(record, event)) return;
+    const turn = record.currentTurn;
+    const stepKey = eventStepKey(event);
+    const stepId = turn.thinkByStep.get(stepKey);
+    if (!stepId) return;
+    const step = turn.stepById.get(stepId);
+    if (step && step.state === 'running') {
+      this.updateStep(record, stepId, {
+        state: 'cancelled',
+        durationMs: Math.max(0, eventTime(event) - step.startedAt),
+      });
+    }
+    turn.thinkByStep.delete(stepKey);
   }
 
   handleAssistantMessage(record, event) {
+    if (!this.ensureTurn(record, event)) return;
+    const turn = record.currentTurn;
     const text = messageText(event.data?.message);
-    if (!text) return;
-    this.addItem(record, {
-      id: `assistant:${event.seq ?? this.nextNoticeId(record)}`,
-      kind: 'assistant',
-      title: 'DSH',
-      text: boundedText(text, ITEM_TEXT_MAX).text,
+    turn.lastAssistantText = text;
+    turn.lastAssistantHasMessage = true;
+
+    // The "思考" row measures model generation until the assistant message is
+    // emitted. Tool calls generated by the same step become separate rows.
+    const stepKey = eventStepKey(event);
+    const stepId = turn.thinkByStep.get(stepKey);
+    if (stepId) {
+      const step = turn.stepById.get(stepId);
+      if (step && step.state === 'running') {
+        this.updateStep(record, stepId, {
+          state: 'done',
+          durationMs: Math.max(0, eventTime(event) - step.startedAt),
+        });
+      }
+      turn.thinkByStep.delete(stepKey);
+    }
+  }
+
+  handleToolCall(record, event) {
+    if (!this.ensureTurn(record, event)) return;
+    const data = event.data ?? {};
+    const callId = data.callId != null ? String(data.callId) : `seq:${event.seq ?? eventTime(event)}`;
+    const toolName = typeof data.name === 'string' && data.name.trim() ? data.name.trim() : '工具';
+    const description = describeToolCall(toolName, data.arguments);
+    const label = toolStepLabel(toolName);
+    const summary = label === COMMAND_LABEL ? toolCommandSummary(data.arguments) : null;
+
+    record.toolCalls.set(callId, {
+      callId,
+      name: toolName,
+      description,
+      running: true,
     });
+    while (record.toolCalls.size > MAX_TOOL_RECORDS) {
+      const oldest = record.toolCalls.keys().next().value;
+      record.toolCalls.delete(oldest);
+    }
+
+    const stepId = toolStepId(callId);
+    if (!record.currentTurn.stepById.has(stepId)) {
+      const step = {
+        id: stepId,
+        label,
+        state: 'running',
+        durationMs: 0,
+        startedAt: eventTime(event),
+      };
+      if (summary) step.detail = summary;
+      this.addStep(record, step);
+    }
+  }
+
+  handleToolResult(record, event) {
+    if (!this.ensureTurn(record, event)) return;
+    const turn = record.currentTurn;
+    const callId = toolResultCallId(event);
+    if (callId == null) return;
+    const key = String(callId);
+    const tool = record.toolCalls.get(key);
+    const failed = toolResultIsError(event);
+    if (tool) tool.running = false;
+
+    const stepId = toolStepId(key);
+    const step = turn.stepById.get(stepId);
+    if (step && step.state === 'running') {
+      this.updateStep(record, stepId, {
+        state: failed ? 'failed' : 'done',
+        durationMs: Math.max(0, eventTime(event) - step.startedAt),
+      });
+    }
+  }
+
+  handleTurnEnd(record, event) {
+    if (!this.ensureTurn(record, event)) return;
+    const turn = record.currentTurn;
+    if (turn.ended) return;
+    const now = eventTime(event);
+    const ended = [];
+    for (const step of turn.steps) {
+      if (step.state === 'running') {
+        step.state = 'cancelled';
+        step.durationMs = Math.max(0, now - step.startedAt);
+        ended.push(step);
+      }
+    }
+    turn.thinkByStep.clear();
+    if (ended.length > 0) {
+      this.rebuildTurnPages(turn);
+      this.emitOps(ended.map((step) => ({ op: 'upsert_step', step: this.stepDtoForTurn(turn, step) })));
+    }
+
+    const kind = turnEndReasonKind(event);
+    if (kind === 'completed' && turn.lastAssistantHasMessage) {
+      const text = sanitizeText(turn.lastAssistantText);
+      if (text) {
+        const oldPageCount = turn.pageCount;
+        turn.finalAnswer = { turn: turn.id, text };
+        this.rebuildTurnPages(turn);
+        if (turn.pageCount > oldPageCount) {
+          const changedPages = [];
+          for (let page = oldPageCount; page < turn.pageCount; page += 1) changedPages.push(page);
+          this.emitPageMeta(record, turn, changedPages);
+        }
+      }
+    }
+    turn.ended = true;
   }
 
   handleSessionTitle(record, event) {
@@ -348,112 +778,9 @@ export class SessionMirror {
     if (this.currentId === record.id) this.emitOps([{ op: 'set_title', title: record.title }]);
   }
 
-  handleToolCall(record, event) {
-    const data = event.data ?? {};
-    const callId = data.callId != null ? String(data.callId) : `seq:${event.seq ?? this.nextNoticeId(record)}`;
-    const toolName = typeof data.name === 'string' && data.name.trim() ? data.name.trim() : '工具';
-    const description = describeToolCall(toolName, data.arguments);
-    const itemId = toolItemId(callId);
-    const item = {
-      id: itemId,
-      kind: 'command',
-      title: boundedText(oneLine(sanitizeText(toolName), ITEM_TITLE_MAX), ITEM_TITLE_MAX).text,
-      text: boundedText(description.text || '（无参数）', ITEM_TEXT_MAX).text,
-      state: 'running',
-    };
-    const existingItem = record.itemById.get(itemId);
-    if (existingItem) Object.assign(existingItem, item);
-    else this.addItem(record, item);
-
-    record.toolCalls.set(callId, {
-      callId,
-      name: toolName,
-      description,
-      itemId,
-      running: true,
-    });
-    while (record.toolCalls.size > MAX_TOOL_RECORDS) {
-      const oldest = record.toolCalls.keys().next().value;
-      record.toolCalls.delete(oldest);
-    }
-    if (this.currentId === record.id && existingItem) this.emitOps([{ op: 'upsert_item', item: { ...existingItem } }]);
-  }
-
-  handleToolResult(record, event) {
-    const callId = toolResultCallId(event);
-    if (callId == null) return;
-    const key = String(callId);
-    const tool = record.toolCalls.get(key);
-    const failed = toolResultIsError(event);
-    const result = resultTextForItem(event, failed);
-    if (tool) {
-      tool.running = false;
-      const item = record.itemById.get(tool.itemId);
-      if (item) {
-        item.state = failed ? 'failed' : 'done';
-        if (result) item.result = boundedText(result, ITEM_RESULT_MAX).text;
-        else delete item.result;
-        if (this.currentId === record.id) this.emitOps([{ op: 'upsert_item', item: { ...item } }]);
-      }
-    }
-  }
-
-  handleTurnEnd(record, event) {
-    const kind = turnEndReasonKind(event);
-    if (kind === 'completed') return;
-    const updated = [];
-    for (const item of record.items) {
-      if (item.kind === 'command' && item.state === 'running') {
-        item.state = 'cancelled';
-        updated.push({ op: 'upsert_item', item: { ...item } });
-      }
-    }
-    if (this.currentId === record.id && updated.length > 0) this.emitOps(updated);
-  }
-
-  // ------------------------------------------------------------------
-  // View maintenance
-  // ------------------------------------------------------------------
-
-  addItem(record, item) {
-    const existing = record.itemById.get(item.id);
-    const ops = [];
-    if (existing) {
-      Object.assign(existing, item);
-      ops.push({ op: 'upsert_item', item: { ...existing } });
-    } else {
-      record.items.push(item);
-      record.itemById.set(item.id, item);
-      if (record.items.length > this.maxItems) {
-        const removed = record.items.shift();
-        if (removed) {
-          record.itemById.delete(removed.id);
-          ops.push({ op: 'remove_item', id: removed.id });
-        }
-      }
-      ops.push({ op: 'upsert_item', item: { ...item } });
-    }
-    if (this.currentId === record.id) this.emitOps(ops);
-    return existing ?? item;
-  }
-
-  addNotice(record, text) {
-    this.addItem(record, {
-      id: this.nextNoticeId(record),
-      kind: 'notice',
-      title: '状态',
-      text: boundedText(text, ITEM_TEXT_MAX).text,
-    });
-  }
-
-  nextNoticeId() {
-    this.noticeCounter += 1;
-    return `notice:${this.noticeCounter}`;
-  }
-
   emitOps(ops) {
     if (!ops || ops.length === 0) return;
-    this.callHook('onOps', ops);
+    if (this.currentId !== null) this.callHook('onOps', ops);
   }
 
   callHook(name, ...args) {

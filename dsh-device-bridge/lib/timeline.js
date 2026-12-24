@@ -4,6 +4,9 @@ import { boundedText, oneLine, sanitizeText, truncateUtf8 } from './text.js';
 export const TOOL_APPROVAL_TEXT_MAX = 1600;
 const APPROVAL_VALUE_MAX = 1024;
 
+/** One-line command description shown under a command step on the device. */
+export const COMMAND_SUMMARY_MAX_BYTES = 200;
+
 export function contentText(content) {
   if (typeof content === 'string') return sanitizeText(content);
   if (!Array.isArray(content)) return '';
@@ -187,6 +190,23 @@ export function describeToolCall(toolName, rawArguments) {
 
 export function directUserMessage(event) {
   return event?.type === 'user/message' && event?.data?.source?.kind === 'user';
+}
+
+/**
+ * Return only the short human description supplied for a command tool call.
+ *
+ * The device transcript shows the command's `description` as an indented second
+ * line. The actual command line, working directory, other arguments and tool
+ * result remain off the device; approval prompts continue to carry the command
+ * as the thing the user is approving. No fallback is generated when the tool
+ * call omitted a description.
+ */
+export function toolCommandSummary(rawArguments, maxBytes = COMMAND_SUMMARY_MAX_BYTES) {
+  const parsed = parseToolArguments(rawArguments);
+  const description = firstString(parsed.value, ['description']);
+  if (description === null) return null;
+  const text = oneLine(sanitizeText(description), maxBytes);
+  return text || null;
 }
 
 export function toolResultCallId(event) {

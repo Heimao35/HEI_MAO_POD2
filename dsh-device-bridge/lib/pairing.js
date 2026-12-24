@@ -56,7 +56,7 @@ function validStoredDevice(device) {
 /**
  * Local PC-side record for the one device this plugin controls.
  *
- * Protocol v3 makes the PC the TCP client and therefore the party that must
+ * Protocol v4 makes the PC the TCP client and therefore the party that must
  * present the pairing token on reconnects. The token is stored in plaintext in
  * this local file on purpose; it is a simple convenience credential, not an
  * encrypted secret. The simple-mode warning in README.md still applies.
@@ -87,7 +87,7 @@ export class PairingStore {
       }
       if (parsed && parsed.version === 1) {
         // v1 belonged to the old device-connects-to-PC shape and only stored a
-        // token hash. It cannot authenticate a v3 device, so preserve it for
+        // token hash. It cannot authenticate a v4 device, so preserve it for
         // diagnosis and require a fresh pairing instead of failing startup.
         const backup = `${this.file}.v1-${this.now()}`;
         try {

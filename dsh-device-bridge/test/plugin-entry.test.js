@@ -4,8 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { apply } from '../lib/index.js';
+import { CONSOLE_ROUTES } from '../lib/console-api.js';
 
-test('host entrypoint registers the approval listener, focus route and PC-side bridge', async () => {
+test('host entrypoint registers approvals, the focus route, the in-DSH console routes and the PC-side bridge', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-device-bridge-entry-'));
   const previous = {
     home: process.env.DSH_HOME,
@@ -68,14 +69,29 @@ test('host entrypoint registers the approval listener, focus route and PC-side b
     assert.equal(approval.options.prepend, true);
     assert.equal(approval.options.global, true);
     assert.ok(events.some((event) => event.name === 'session/event'));
-    assert.equal(routes.length, 1);
-    assert.equal(routes[0].path, '/api/dsh-device-bridge/focus');
-    assert.deepEqual(routes[0].methods, ['POST']);
-    assert.equal(routes[0].requestBody, 'buffered');
-    assert.equal(typeof routes[0].fetch, 'function');
+    assert.equal(routes.length, CONSOLE_ROUTES.length + 1);
+    const focus = routes.find((route) => route.path === '/api/dsh-device-bridge/focus');
+    assert.ok(focus);
+    assert.deepEqual(focus.methods, ['POST']);
+    assert.equal(focus.requestBody, 'buffered');
+    assert.equal(typeof focus.fetch, 'function');
+    for (const expected of CONSOLE_ROUTES) {
+      const route = routes.find((entry) => entry.path === expected.path);
+      assert.ok(route, `missing console route ${expected.path}`);
+      assert.deepEqual(route.methods, expected.methods);
+      assert.equal(route.requestBody, 'buffered');
+      assert.equal(typeof route.fetch, 'function');
+    }
     await new Promise((resolve) => setTimeout(resolve, 150));
     assert.ok(fs.existsSync(path.join(dir, 'device-bridge', 'admin-url.txt')));
     assert.equal(fs.existsSync(path.join(dir, 'device-bridge', 'server-cert.pem')), false);
+
+    const stateRoute = routes.find((route) => route.path === '/api/dsh-device-bridge/console/state');
+    const response = await stateRoute.fetch(new Request('http://127.0.0.1/api/dsh-device-bridge/console/state', { method: 'GET' }));
+    assert.equal(response.status, 200);
+    const state = await response.json();
+    assert.equal(state.device.paired, false);
+    assert.ok(state.network && Number.isInteger(state.network.discoveryPort));
   } finally {
     for (const cleanup of cleanups) await cleanup();
     console.log = originalLog;

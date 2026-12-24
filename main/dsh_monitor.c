@@ -1,14 +1,15 @@
 /**
  * @file dsh_monitor.c
- * @brief DSH 监控后端（协议 v3 状态机 + U4 网络转发对接 + 现有 UI 驱动）。
+ * @brief DSH 监控后端（协议 v4 状态机 + U4 网络转发对接 + 现有 UI 驱动）。
  *
  * 数据流：
  *   U4 UDP/TCP 网络 <-> SDIO 分片 <-> bt_link worker <-> PSRAM 事件槽
  *   -> dsh worker(本文件) -> ui_dsh_monitor (LVGL 锁) / bt_link TX 槽。
  *
- * 除配对凭据（token/pcName/来源 IP，存既有 NVS "player" 命名空间的小 key）
- * 外，时间线、命令、审批文本只保存在 PSRAM，断线/退出模式/复位即清空，
- * 不写 Flash。
+ * v4 只维护当前最新一轮：紧凑步骤（id/中文 label/state/duration，最多
+ * 256 行）、省略计数和固定 16 KiB 最终回答缓冲。除配对凭据（token/pcName/
+ * 来源 IP，存既有 NVS "player" 命名空间的小 key）外，步骤、最终回答、
+ * 审批文本只保存在 PSRAM，断线/退出模式/复位即清空，不写 Flash。
  */
 
 #include "dsh_monitor.h"
@@ -48,25 +49,24 @@ static const char *TAG = "dsh_monitor";
 #define DSH_POLL_MS           20U
 #define DSH_UI_POLL_US        (100LL * 1000)
 
+#define DSH_PROTOCOL_VERSION  4
+#define DSH_PROTOCOL_ID       "dsh-device-bridge/4"
 #define DSH_CONN_COUNT        LINK_DSH_CONN_MAX
 #define DSH_FRAME_MAX         8192U
 /* 接收缓冲需容纳“一帧最大值 + 下一块 U4 转发数据”：同一块里可能同时包含
  * 上一帧的尾部与下一帧的开头，不能把暂时的总字节数误判为单帧超长。 */
 #define DSH_RX_BUF_SIZE       (4U + DSH_FRAME_MAX + LINK_DSH_DATA_MAX + 1U)
-#define DSH_ITEMS_MAX         40U
 #define DSH_TITLE_MAX         160U
 #define DSH_BINDING_MAX       96U
-#define DSH_ITEM_ID_MAX       96U
-#define DSH_ITEM_KIND_MAX     16U
-#define DSH_ITEM_TITLE_MAX    96U
-#define DSH_ITEM_TEXT_MAX     900U
-#define DSH_ITEM_STATE_MAX    16U
-#define DSH_ITEM_RESULT_MAX   256U
+#define DSH_STEPS_MAX         256U
+#define DSH_STEP_ID_MAX       96U
+#define DSH_STEP_LABEL_MAX    48U
+#define DSH_FINAL_ANSWER_MAX  16384U
 #define DSH_AP_ID_MAX         96U
 #define DSH_AP_TOOL_MAX       96U
-#define DSH_AP_TEXT_MAX       900U
-#define DSH_AP_REASON_MAX     256U
-#define DSH_AP_CWD_MAX        256U
+#define DSH_AP_TEXT_MAX       2000U
+#define DSH_AP_REASON_MAX     800U
+#define DSH_AP_CWD_MAX        500U
 #define DSH_TOKEN_MAX         PLAYER_SETTINGS_DSH_TOKEN_MAX
 #define DSH_PC_NAME_MAX       PLAYER_SETTINGS_DSH_NAME_MAX
 #define DSH_IP_MAX            PLAYER_SETTINGS_DSH_IP_MAX
@@ -91,14 +91,20 @@ static const char *TAG = "dsh_monitor";
 
 /* ============================ 数据结构 ============================ */
 
+enum {
+    DSH_STEP_RUNNING = 0,
+    DSH_STEP_DONE,
+    DSH_STEP_FAILED,
+    DSH_STEP_CANCELLED,
+};
+
 typedef struct {
-    char id[DSH_ITEM_ID_MAX + 1];
-    char kind[DSH_ITEM_KIND_MAX + 1];
-    char title[DSH_ITEM_TITLE_MAX + 1];
-    char text[DSH_ITEM_TEXT_MAX + 1];
-    char state[DSH_ITEM_STATE_MAX + 1];
-    char result[DSH_ITEM_RESULT_MAX + 1];
-} dsh_item_t;
+    char id[DSH_STEP_ID_MAX + 1];
+    char label[DSH_STEP_LABEL_MAX + 1];
+    uint8_t state;
+    uint32_t duration_ms; /* running: 种子；终态：最终耗时 */
+    int64_t anchor_us;    /* running: now_us - duration_ms*1000 */
+} dsh_step_t;
 
 typedef struct {
     char id[DSH_AP_ID_MAX + 1];
@@ -114,11 +120,21 @@ typedef struct {
     bool has_session;
     bool running;
     bool has_binding;
-    uint8_t item_count;
-    dsh_item_t items[DSH_ITEMS_MAX];
+    bool has_turn;
+    int64_t turn;
+    uint32_t omitted_steps;
+    uint16_t step_count;
+    dsh_step_t steps[DSH_STEPS_MAX];
     bool approval_active;
     bool approval_decision_sent;
     dsh_approval_data_t approval;
+    /* 最终回答：接收/显示状态；正文固定保存在 s_answer_buf。 */
+    bool answer_receiving;
+    bool answer_visible;
+    bool answer_truncated;
+    uint32_t answer_total_bytes;
+    uint32_t answer_sent_bytes;
+    uint32_t answer_len;
 } dsh_model_t;
 
 enum {
@@ -187,9 +203,12 @@ static dsh_model_t *s_model;
 static dsh_conn_t *s_conns;
 static dsh_tx_slot_t *s_tx_slots;
 static dsh_evt_slot_t *s_evt_slots;
-static dsh_item_t *s_scratch_item;
-/* 传给 UI 层的状态行视图；在 LVGL 锁内填充/调用，内容立即被 UI 复制。 */
-static ui_dsh_item_t *s_ui_items;
+/* 最终回答固定 PSRAM 缓冲（临时接收与完整显示共用；上限 16 KiB + NUL）。 */
+static char *s_answer_buf;
+/* 传给 UI 层的步骤快照视图；在 LVGL 锁内填充/调用，内容立即被 UI 复制。 */
+static ui_dsh_step_t *s_ui_steps;
+static bool s_ui_answer_dirty = true;
+static bool s_ui_reset_pending = true;
 
 static atomic_uint s_evt_used;
 static atomic_bool s_evt_overflow;
@@ -267,24 +286,6 @@ static int64_t now_us(void)
     return esp_timer_get_time();
 }
 
-static bool ci_contains(const char *hay, const char *needle)
-{
-    if (!hay || !needle || !*needle) return false;
-    size_t nlen = strlen(needle);
-    for (const char *p = hay; *p; ++p) {
-        size_t i = 0;
-        for (; i < nlen && p[i]; ++i) {
-            unsigned char a = (unsigned char)p[i];
-            unsigned char b = (unsigned char)needle[i];
-            if (a < 128) a = (unsigned char)tolower(a);
-            if (b < 128) b = (unsigned char)tolower(b);
-            if (a != b) break;
-        }
-        if (i == nlen) return true;
-    }
-    return false;
-}
-
 static bool json_get_string(const cJSON *obj, const char *key, char *out,
                             size_t out_size, size_t max_len, bool required)
 {
@@ -315,6 +316,106 @@ static bool json_get_bool(const cJSON *obj, const char *key, bool *out)
     if (!item || !cJSON_IsBool(item)) return false;
     if (out) *out = cJSON_IsTrue(item);
     return true;
+}
+
+/* 非负整数（允许 0..UINT32_MAX，拒绝小数/负数/超界）。 */
+static bool json_get_nonneg_u32(const cJSON *obj, const char *key,
+                                uint32_t *out)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (!item || !cJSON_IsNumber(item)) return false;
+    double d = item->valuedouble;
+    if (!(d >= 0.0) || d > 4294967295.0) return false;
+    uint32_t v = (uint32_t)d;
+    if ((double)v != d) return false;
+    if (out) *out = v;
+    return true;
+}
+
+/* reset.turn / final_answer_*.turn：非负安全整数或 null（仅 reset 允许 null）。 */
+static bool json_get_turn_value(const cJSON *root, const char *key,
+                                bool allow_null, bool *has_turn, int64_t *out)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, key);
+    if (!item) return false;
+    if (cJSON_IsNull(item)) {
+        if (!allow_null) return false;
+        if (has_turn) *has_turn = false;
+        if (out) *out = 0;
+        return true;
+    }
+    if (!cJSON_IsNumber(item)) return false;
+    double d = item->valuedouble;
+    if (!(d >= 0.0) || d > 9007199254740991.0) return false;
+    int64_t v = (int64_t)d;
+    if ((double)v != d) return false;
+    if (has_turn) *has_turn = true;
+    if (out) *out = v;
+    return true;
+}
+
+static bool utf8_valid(const char *s, size_t len)
+{
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i++];
+        if (c < 0x80U) continue;
+        size_t n;
+        uint32_t cp;
+        if ((c & 0xE0U) == 0xC0U) {
+            n = 1;
+            cp = c & 0x1FU;
+        } else if ((c & 0xF0U) == 0xE0U) {
+            n = 2;
+            cp = c & 0x0FU;
+        } else if ((c & 0xF8U) == 0xF0U) {
+            n = 3;
+            cp = c & 0x07U;
+        } else {
+            return false;
+        }
+        if (i + n > len) return false;
+        for (size_t k = 0; k < n; ++k) {
+            unsigned char cc = (unsigned char)s[i++];
+            if ((cc & 0xC0U) != 0x80U) return false;
+            cp = (cp << 6) | (cc & 0x3FU);
+        }
+        if (n == 1U && cp < 0x80U) return false;
+        if (n == 2U && cp < 0x800U) return false;
+        if (n == 3U && (cp < 0x10000U || cp > 0x10FFFFU)) return false;
+        if (cp >= 0xD800U && cp <= 0xDFFFU) return false;
+    }
+    return true;
+}
+
+static bool parse_step_state(const char *state, uint8_t *out)
+{
+    if (!state || !out) return false;
+    if (strcmp(state, "running") == 0) *out = DSH_STEP_RUNNING;
+    else if (strcmp(state, "done") == 0) *out = DSH_STEP_DONE;
+    else if (strcmp(state, "failed") == 0) *out = DSH_STEP_FAILED;
+    else if (strcmp(state, "cancelled") == 0) *out = DSH_STEP_CANCELLED;
+    else return false;
+    return true;
+}
+
+static uint32_t step_elapsed_ms(const dsh_step_t *st, int64_t now)
+{
+    if (!st) return 0;
+    if (st->state != DSH_STEP_RUNNING) return st->duration_ms;
+    int64_t elapsed = (now - st->anchor_us) / 1000LL;
+    if (elapsed < 0) elapsed = 0;
+    if (elapsed > (int64_t)UINT32_MAX) elapsed = UINT32_MAX;
+    return (uint32_t)elapsed;
+}
+
+/* 丢弃正在接收/尚未提交的最终回答；已完整显示的答案不受影响。 */
+static void answer_discard_receiving(void)
+{
+    if (!s_model) return;
+    s_model->answer_receiving = false;
+    s_model->answer_len = 0;
+    if (s_answer_buf) s_answer_buf[0] = '\0';
 }
 
 static dsh_conn_t *conn_by_id(uint8_t conn_id)
@@ -456,6 +557,9 @@ static void dsh_clear_model(void)
 {
     if (!s_model) return;
     memset(s_model, 0, sizeof(*s_model));
+    if (s_answer_buf) s_answer_buf[0] = '\0';
+    s_ui_reset_pending = true;
+    s_ui_answer_dirty = true;
     s_ui_dirty = true;
 }
 
@@ -596,7 +700,7 @@ static bool send_error_json(uint8_t conn_id, const char *code,
              close_after ? " (closing)" : "");
     cJSON *root = cJSON_CreateObject();
     if (!root) return false;
-    cJSON_AddNumberToObject(root, "v", 3);
+    cJSON_AddNumberToObject(root, "v", DSH_PROTOCOL_VERSION);
     cJSON_AddStringToObject(root, "type", "error");
     cJSON_AddStringToObject(root, "code", code ? code : "internal");
     if (message && message[0])
@@ -614,7 +718,7 @@ static bool pair_result_send(uint8_t conn_id, bool ok, const char *reason,
         if (close_after) conn_close_local(conn_id, true);
         return false;
     }
-    cJSON_AddNumberToObject(root, "v", 3);
+    cJSON_AddNumberToObject(root, "v", DSH_PROTOCOL_VERSION);
     cJSON_AddStringToObject(root, "type", "pair_result");
     cJSON_AddBoolToObject(root, "ok", ok);
     if (ok) {
@@ -636,7 +740,7 @@ static void auth_result_send(uint8_t conn_id, bool ok, const char *reason,
         if (close_after) conn_close_local(conn_id, true);
         return;
     }
-    cJSON_AddNumberToObject(root, "v", 3);
+    cJSON_AddNumberToObject(root, "v", DSH_PROTOCOL_VERSION);
     cJSON_AddStringToObject(root, "type", "auth_result");
     cJSON_AddBoolToObject(root, "ok", ok);
     if (!ok && reason) cJSON_AddStringToObject(root, "reason", reason);
@@ -652,7 +756,7 @@ static void unpair_result_send(uint8_t conn_id, bool ok, const char *reason,
         if (close_after) conn_close_local(conn_id, true);
         return;
     }
-    cJSON_AddNumberToObject(root, "v", 3);
+    cJSON_AddNumberToObject(root, "v", DSH_PROTOCOL_VERSION);
     cJSON_AddStringToObject(root, "type", "unpair_result");
     cJSON_AddBoolToObject(root, "ok", ok);
     if (!ok && reason) cJSON_AddStringToObject(root, "reason", reason);
@@ -666,7 +770,7 @@ static void send_pong(uint8_t conn_id, const cJSON *root)
 {
     cJSON *out = cJSON_CreateObject();
     if (!out) return;
-    cJSON_AddNumberToObject(out, "v", 3);
+    cJSON_AddNumberToObject(out, "v", DSH_PROTOCOL_VERSION);
     cJSON_AddStringToObject(out, "type", "pong");
     const cJSON *t = cJSON_GetObjectItemCaseSensitive(root, "t");
     if (t && cJSON_IsNumber(t)) cJSON_AddNumberToObject(out, "t", t->valuedouble);
@@ -836,7 +940,7 @@ static void handle_welcome(uint8_t conn_id, dsh_conn_t *c, const cJSON *root)
     char proto[48];
     if (!json_get_string(root, "protocol", proto, sizeof(proto),
                          sizeof(proto) - 1, true) ||
-        strcmp(proto, "dsh-device-bridge/3") != 0) {
+        strcmp(proto, DSH_PROTOCOL_ID) != 0) {
         (void)send_error_json(conn_id, "unsupported_protocol",
                               "protocol mismatch", true);
         return;
@@ -867,6 +971,22 @@ static void handle_reset_msg(uint8_t conn_id, const cJSON *root)
     bool approval_active = false;
     dsh_approval_data_t *approval = NULL;
     dsh_approval_data_t *tmp_ap = NULL;
+    bool has_turn = false;
+    int64_t turn = 0;
+    uint32_t omitted_steps = 0;
+
+    if (!json_get_turn_value(root, "turn", true, &has_turn, &turn)) {
+        (void)send_error_json(conn_id, "invalid_message", "invalid turn", false);
+        return;
+    }
+    const cJSON *om = cJSON_GetObjectItemCaseSensitive(root, "omittedSteps");
+    if (om && !cJSON_IsNull(om)) {
+        if (!json_get_nonneg_u32(root, "omittedSteps", &omitted_steps)) {
+            (void)send_error_json(conn_id, "invalid_message",
+                                  "invalid omittedSteps", false);
+            return;
+        }
+    }
 
     const cJSON *session = cJSON_GetObjectItemCaseSensitive(root, "session");
     if (session && !cJSON_IsNull(session)) {
@@ -913,13 +1033,17 @@ static void handle_reset_msg(uint8_t conn_id, const cJSON *root)
         approval_active = true;
     }
 
+    /* reset 是当前轮的完整重建：清空旧步骤、最终回答临时/显示缓冲、
+     * 省略计数和旧审批，再应用本消息字段。 */
     dsh_clear_model();
     s_model->has_session = has_session;
     if (has_session) memcpy(s_model->title, title, strlen(title) + 1);
     s_model->has_binding = has_binding;
     if (has_binding) memcpy(s_model->binding, binding, strlen(binding) + 1);
     s_model->running = running;
-    s_model->item_count = 0;
+    s_model->has_turn = has_turn;
+    s_model->turn = turn;
+    s_model->omitted_steps = omitted_steps;
     s_model->approval_active = approval_active;
     s_model->approval_decision_sent = false;
     if (approval_active && approval) {
@@ -930,54 +1054,83 @@ static void handle_reset_msg(uint8_t conn_id, const cJSON *root)
     s_stop_ack_until_us = 0;
     dsh_conn_t *c = conn_by_id(conn_id);
     if (c) c->last_rx_us = now_us();
+    s_ui_answer_dirty = true;
     s_ui_dirty = true;
+    ESP_LOGI(TAG, "DSH reset turn=%lld (has=%d) omitted=%u steps cleared",
+             (long long)turn, has_turn ? 1 : 0,
+             (unsigned)omitted_steps);
 }
 
-static bool upsert_item_from_json(const cJSON *item)
+static bool step_from_json(const cJSON *obj, dsh_step_t *out,
+                           uint32_t *duration_ms)
 {
-    if (!cJSON_IsObject(item) || !s_scratch_item) return false;
-    memset(s_scratch_item, 0, sizeof(*s_scratch_item));
-    if (!json_get_string(item, "id", s_scratch_item->id,
-                         sizeof(s_scratch_item->id), DSH_ITEM_ID_MAX, true) ||
-        !s_scratch_item->id[0])
+    if (!cJSON_IsObject(obj) || !out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!json_get_string(obj, "id", out->id, sizeof(out->id),
+                         DSH_STEP_ID_MAX, true) ||
+        !out->id[0])
         return false;
-    if (!json_get_string(item, "kind", s_scratch_item->kind,
-                         sizeof(s_scratch_item->kind), DSH_ITEM_KIND_MAX, false) ||
-        !json_get_string(item, "title", s_scratch_item->title,
-                         sizeof(s_scratch_item->title), DSH_ITEM_TITLE_MAX, false) ||
-        !json_get_string(item, "text", s_scratch_item->text,
-                         sizeof(s_scratch_item->text), DSH_ITEM_TEXT_MAX, false) ||
-        !json_get_string(item, "state", s_scratch_item->state,
-                         sizeof(s_scratch_item->state), DSH_ITEM_STATE_MAX, false) ||
-        !json_get_string(item, "result", s_scratch_item->result,
-                         sizeof(s_scratch_item->result), DSH_ITEM_RESULT_MAX, false))
+    if (!json_get_string(obj, "label", out->label, sizeof(out->label),
+                         DSH_STEP_LABEL_MAX, true) ||
+        !out->label[0])
         return false;
-    for (uint8_t i = 0; i < s_model->item_count; ++i) {
-        if (strcmp(s_model->items[i].id, s_scratch_item->id) == 0) {
-            s_model->items[i] = *s_scratch_item;
-            return true;
-        }
-    }
-    if (s_model->item_count >= DSH_ITEMS_MAX) {
-        /* Keep the latest 40 entries like the PC timeline window. */
-        memmove(&s_model->items[0], &s_model->items[1],
-                (DSH_ITEMS_MAX - 1) * sizeof(s_model->items[0]));
-        s_model->item_count = DSH_ITEMS_MAX - 1;
-    }
-    s_model->items[s_model->item_count++] = *s_scratch_item;
+    char state[16];
+    if (!json_get_string(obj, "state", state, sizeof(state),
+                         sizeof(state) - 1, true) ||
+        !parse_step_state(state, &out->state))
+        return false;
+    if (!json_get_nonneg_u32(obj, "durationMs", duration_ms)) return false;
     return true;
 }
 
-static void remove_item_by_id(const char *id)
+static void upsert_step_state(dsh_step_t *parsed, uint32_t duration_ms)
 {
-    for (uint8_t i = 0; i < s_model->item_count; ++i) {
-        if (strcmp(s_model->items[i].id, id) == 0) {
-            if (i + 1 < s_model->item_count) {
-                memmove(&s_model->items[i], &s_model->items[i + 1],
-                        (size_t)(s_model->item_count - i - 1) *
-                            sizeof(s_model->items[0]));
+    if (!s_model) return;
+    int found = -1;
+    for (uint16_t i = 0; i < s_model->step_count; ++i) {
+        if (strcmp(s_model->steps[i].id, parsed->id) == 0) {
+            found = (int)i;
+            break;
+        }
+    }
+    if (found < 0) {
+        if (s_model->step_count >= DSH_STEPS_MAX) {
+            /* 插件应已用 remove_step/set_omitted_steps 裁剪；这里做兜底，
+             * 始终保留最新 256 行并递增本地省略计数。 */
+            memmove(&s_model->steps[0], &s_model->steps[1],
+                    (DSH_STEPS_MAX - 1U) * sizeof(s_model->steps[0]));
+            s_model->step_count = DSH_STEPS_MAX - 1U;
+            if (s_model->omitted_steps < UINT32_MAX)
+                s_model->omitted_steps++;
+        }
+        found = (int)s_model->step_count;
+        s_model->step_count++;
+    }
+    dsh_step_t *st = &s_model->steps[found];
+    memset(st, 0, sizeof(*st));
+    memcpy(st->id, parsed->id, strlen(parsed->id) + 1);
+    memcpy(st->label, parsed->label, strlen(parsed->label) + 1);
+    st->state = parsed->state;
+    st->duration_ms = duration_ms;
+    if (st->state == DSH_STEP_RUNNING) {
+        /* 本地计时锚点 = 当前单调时间 - 电脑给出的已执行耗时种子。 */
+        st->anchor_us = now_us() - (int64_t)duration_ms * 1000LL;
+    } else {
+        st->anchor_us = 0;
+    }
+}
+
+static void remove_step_by_id(const char *id)
+{
+    if (!s_model || !id) return;
+    for (uint16_t i = 0; i < s_model->step_count; ++i) {
+        if (strcmp(s_model->steps[i].id, id) == 0) {
+            if (i + 1U < s_model->step_count) {
+                memmove(&s_model->steps[i], &s_model->steps[i + 1U],
+                        (size_t)(s_model->step_count - i - 1U) *
+                            sizeof(s_model->steps[0]));
             }
-            s_model->item_count--;
+            s_model->step_count--;
             return;
         }
     }
@@ -1005,22 +1158,35 @@ static void handle_update_msg(uint8_t conn_id, const cJSON *root)
                                   "missing op", false);
             return;
         }
-        if (strcmp(name, "upsert_item") == 0) {
-            const cJSON *item = cJSON_GetObjectItemCaseSensitive(op, "item");
-            if (!upsert_item_from_json(item)) {
+        if (strcmp(name, "upsert_step") == 0) {
+            const cJSON *step_obj =
+                cJSON_GetObjectItemCaseSensitive(op, "step");
+            dsh_step_t parsed;
+            uint32_t duration_ms = 0;
+            if (!step_from_json(step_obj, &parsed, &duration_ms)) {
                 (void)send_error_json(conn_id, "invalid_message",
-                                      "invalid item", false);
+                                      "invalid step", false);
                 return;
             }
-        } else if (strcmp(name, "remove_item") == 0) {
-            char id[DSH_ITEM_ID_MAX + 1];
+            upsert_step_state(&parsed, duration_ms);
+        } else if (strcmp(name, "remove_step") == 0) {
+            char id[DSH_STEP_ID_MAX + 1];
             if (!json_get_string(op, "id", id, sizeof(id),
-                                 DSH_ITEM_ID_MAX, true)) {
+                                 DSH_STEP_ID_MAX, true) ||
+                !id[0]) {
                 (void)send_error_json(conn_id, "invalid_message",
-                                      "invalid remove id", false);
+                                      "invalid remove step id", false);
                 return;
             }
-            remove_item_by_id(id);
+            remove_step_by_id(id);
+        } else if (strcmp(name, "set_omitted_steps") == 0) {
+            uint32_t count = 0;
+            if (!json_get_nonneg_u32(op, "count", &count)) {
+                (void)send_error_json(conn_id, "invalid_message",
+                                      "invalid omitted count", false);
+                return;
+            }
+            s_model->omitted_steps = count;
         } else if (strcmp(name, "set_title") == 0) {
             char title[DSH_TITLE_MAX + 1];
             if (!json_get_string(op, "title", title, sizeof(title),
@@ -1081,6 +1247,119 @@ static void handle_update_msg(uint8_t conn_id, const cJSON *root)
     s_ui_dirty = true;
 }
 
+/* 最终回答消息的 turn 必须等于当前 reset.turn；不匹配的旧轮消息整条丢弃。 */
+static bool final_answer_turn_matches(const cJSON *root, int64_t *turn_out)
+{
+    if (!s_model || !s_model->has_turn) return false;
+    bool has_turn = false;
+    int64_t turn = 0;
+    if (!json_get_turn_value(root, "turn", false, &has_turn, &turn) ||
+        !has_turn)
+        return false;
+    if (turn != s_model->turn) return false;
+    if (turn_out) *turn_out = turn;
+    return true;
+}
+
+static void handle_final_answer_begin(uint8_t conn_id, const cJSON *root)
+{
+    (void)conn_id;
+    int64_t turn = 0;
+    if (!final_answer_turn_matches(root, &turn)) return;
+
+    uint32_t total = 0;
+    uint32_t sent = 0;
+    bool truncated = false;
+    bool meta_ok = json_get_nonneg_u32(root, "totalBytes", &total) &&
+                   json_get_nonneg_u32(root, "sentBytes", &sent) &&
+                   json_get_bool(root, "truncated", &truncated);
+
+    /* 同一当前轮的 begin 总是清空临时缓冲和已显示答案；未收齐前不显示。 */
+    bool had_visible = s_model->answer_visible;
+    s_model->answer_receiving = false;
+    s_model->answer_visible = false;
+    s_model->answer_truncated = false;
+    s_model->answer_total_bytes = 0;
+    s_model->answer_sent_bytes = 0;
+    s_model->answer_len = 0;
+    if (s_answer_buf) s_answer_buf[0] = '\0';
+    if (had_visible) {
+        s_ui_answer_dirty = true;
+        s_ui_dirty = true;
+    }
+
+    if (!meta_ok || sent > DSH_FINAL_ANSWER_MAX || total < sent ||
+        (truncated ? (total <= sent) : (total != sent))) {
+        ESP_LOGW(TAG, "DSH invalid final_answer_begin (turn=%lld)",
+                 (long long)turn);
+        return;
+    }
+    s_model->answer_total_bytes = total;
+    s_model->answer_sent_bytes = sent;
+    s_model->answer_truncated = truncated;
+    s_model->answer_receiving = true;
+    ESP_LOGI(TAG, "DSH final answer begin turn=%lld sent=%u total=%u trunc=%d",
+             (long long)turn, (unsigned)sent, (unsigned)total,
+             truncated ? 1 : 0);
+}
+
+static void handle_final_answer_chunk(uint8_t conn_id, const cJSON *root)
+{
+    (void)conn_id;
+    if (!final_answer_turn_matches(root, NULL)) return;
+    if (!s_model || !s_model->answer_receiving) return;
+    uint32_t offset = 0;
+    const cJSON *text = cJSON_GetObjectItemCaseSensitive(root, "text");
+    if (!json_get_nonneg_u32(root, "offset", &offset) ||
+        !text || !cJSON_IsString(text) || !text->valuestring) {
+        ESP_LOGW(TAG, "DSH final answer chunk invalid; discarded");
+        answer_discard_receiving();
+        return;
+    }
+    size_t n = strlen(text->valuestring);
+    if (n == 0 || n > 512U || offset != s_model->answer_len ||
+        s_model->answer_len > s_model->answer_sent_bytes ||
+        n > (size_t)(s_model->answer_sent_bytes - s_model->answer_len) ||
+        s_model->answer_len + n > DSH_FINAL_ANSWER_MAX ||
+        !utf8_valid(text->valuestring, n) || !s_answer_buf) {
+        ESP_LOGW(TAG, "DSH final answer chunk rejected (offset=%u len=%u); discarded",
+                 (unsigned)offset, (unsigned)n);
+        answer_discard_receiving();
+        return;
+    }
+    memcpy(s_answer_buf + s_model->answer_len, text->valuestring, n);
+    s_model->answer_len += (uint32_t)n;
+    s_answer_buf[s_model->answer_len] = '\0';
+}
+
+static void handle_final_answer_end(uint8_t conn_id, const cJSON *root)
+{
+    (void)conn_id;
+    if (!final_answer_turn_matches(root, NULL)) return;
+    if (!s_model || !s_model->answer_receiving) return;
+    bool ok = s_model->answer_len == s_model->answer_sent_bytes &&
+              s_model->answer_len <= DSH_FINAL_ANSWER_MAX &&
+              s_answer_buf != NULL &&
+              (s_model->answer_truncated
+                   ? (s_model->answer_total_bytes > s_model->answer_sent_bytes)
+                   : (s_model->answer_total_bytes == s_model->answer_sent_bytes)) &&
+              utf8_valid(s_answer_buf, s_model->answer_len);
+    s_model->answer_receiving = false;
+    if (!ok) {
+        s_model->answer_len = 0;
+        if (s_answer_buf) s_answer_buf[0] = '\0';
+        ESP_LOGW(TAG, "DSH final answer validation failed; discarded");
+        return;
+    }
+    if (s_answer_buf) s_answer_buf[s_model->answer_len] = '\0';
+    s_model->answer_visible = s_model->answer_len > 0;
+    s_ui_answer_dirty = true;
+    s_ui_dirty = true;
+    ESP_LOGI(TAG, "DSH final answer committed (%u bytes, truncated=%d)",
+             (unsigned)s_model->answer_len,
+             s_model->answer_truncated ? 1 : 0);
+}
+
 static void handle_pc_error_msg(const cJSON *root)
 {
     char code[48];
@@ -1132,9 +1411,9 @@ static void handle_ack_msg(uint8_t conn_id, const cJSON *root)
 static void process_message(uint8_t conn_id, dsh_conn_t *c, cJSON *root)
 {
     int v = 0;
-    if (!json_get_int(root, "v", &v) || v != 3) {
+    if (!json_get_int(root, "v", &v) || v != DSH_PROTOCOL_VERSION) {
         (void)send_error_json(conn_id, "unsupported_protocol",
-                              "protocol version must be 3", true);
+                              "protocol version must be 4", true);
         return;
     }
     char type[32];
@@ -1178,6 +1457,12 @@ static void process_message(uint8_t conn_id, dsh_conn_t *c, cJSON *root)
         handle_reset_msg(conn_id, root);
     } else if (strcmp(type, "update") == 0) {
         handle_update_msg(conn_id, root);
+    } else if (strcmp(type, "final_answer_begin") == 0) {
+        handle_final_answer_begin(conn_id, root);
+    } else if (strcmp(type, "final_answer_chunk") == 0) {
+        handle_final_answer_chunk(conn_id, root);
+    } else if (strcmp(type, "final_answer_end") == 0) {
+        handle_final_answer_end(conn_id, root);
     } else if (strcmp(type, "error") == 0) {
         handle_pc_error_msg(root);
     } else if (strcmp(type, "ack") == 0) {
@@ -1335,7 +1620,7 @@ static void handle_ui_action(uint8_t action)
                  (unsigned long)++s_stop_counter);
         cJSON *root = cJSON_CreateObject();
         if (!root) return;
-        cJSON_AddNumberToObject(root, "v", 3);
+        cJSON_AddNumberToObject(root, "v", DSH_PROTOCOL_VERSION);
         cJSON_AddStringToObject(root, "type", "stop");
         cJSON_AddStringToObject(root, "binding", s_model->binding);
         cJSON_AddStringToObject(root, "requestId", s_stop_request_id);
@@ -1357,7 +1642,7 @@ static void handle_ui_action(uint8_t action)
             action == UI_DSH_ACTION_ALLOW ? "allow" : "deny";
         cJSON *root = cJSON_CreateObject();
         if (!root) return;
-        cJSON_AddNumberToObject(root, "v", 3);
+        cJSON_AddNumberToObject(root, "v", DSH_PROTOCOL_VERSION);
         cJSON_AddStringToObject(root, "type", "approval");
         cJSON_AddStringToObject(root, "id", s_model->approval.id);
         cJSON_AddStringToObject(root, "decision", decision);
@@ -1526,29 +1811,20 @@ static void compute_ui(char *title, size_t title_size, char *status,
         snprintf(status, status_size, "%s", "空闲");
     } else {
         const char *task = NULL;
-        for (int i = (int)s_model->item_count - 1; i >= 0; --i) {
-            const dsh_item_t *it = &s_model->items[i];
-            if (strcmp(it->kind, "command") == 0 &&
-                strcmp(it->state, "running") == 0) {
-                bool edit = ci_contains(it->title, "edit") ||
-                            ci_contains(it->title, "patch") ||
-                            ci_contains(it->title, "replace") ||
-                            ci_contains(it->title, "modify") ||
-                            ci_contains(it->title, "apply") ||
-                            ci_contains(it->title, "修改") ||
-                            ci_contains(it->title, "编辑") ||
-                            ci_contains(it->text, "edit") ||
-                            ci_contains(it->text, "patch") ||
-                            ci_contains(it->text, "replace");
-                bool write = ci_contains(it->title, "write") ||
-                             ci_contains(it->title, "create") ||
-                             ci_contains(it->title, "save") ||
-                             ci_contains(it->title, "写入");
-                task = edit ? "编辑" : (write ? "写入" : "运行命令");
+        for (int i = (int)s_model->step_count - 1; i >= 0; --i) {
+            const dsh_step_t *st = &s_model->steps[i];
+            if (st->state == DSH_STEP_RUNNING && st->label[0]) {
+                task = st->label;
                 break;
             }
         }
-        snprintf(status, status_size, "%s", task ? task : "思考中");
+        if (!task) {
+            snprintf(status, status_size, "%s", "思考中");
+        } else if (strcmp(task, "思考") == 0) {
+            snprintf(status, status_size, "%s", "思考中");
+        } else {
+            snprintf(status, status_size, "%s", task);
+        }
     }
     *stop_enabled = s_model->running && s_model->has_binding &&
                     !s_stop_pending;
@@ -1573,26 +1849,42 @@ static void apply_ui(void)
         snprintf(s_applied_status, sizeof(s_applied_status), "%s", status);
     }
 
-    /* 中部逐行状态列表：仅在已认证活动连接时显示当前时间线项目；未认证、
-     * Wi-Fi 未连接或断线清空模型时只保留首行总体状态。 */
+    /* 当前轮步骤与最终回答：仅在已认证活动连接时显示。reset/断线清空模型
+     * 时先显式清空 UI 内容与滚动位置，再发布可能已到达的新一轮快照。 */
     bool authed = s_active_conn >= 0 &&
                   conn_is_active((uint8_t)s_active_conn);
-    size_t ui_item_count = 0;
-    if (authed && s_model && s_ui_items) {
-        ui_item_count = s_model->item_count;
-        if (ui_item_count > DSH_ITEMS_MAX) ui_item_count = DSH_ITEMS_MAX;
-        for (size_t i = 0; i < ui_item_count; ++i) {
-            const dsh_item_t *src = &s_model->items[i];
-            ui_dsh_item_t *dst = &s_ui_items[i];
-            dst->kind = src->kind;
-            dst->title = src->title;
-            dst->text = src->text;
-            dst->state = src->state;
-            dst->result = src->result;
+    if (s_ui_reset_pending) {
+        ui_dsh_monitor_set_final_answer(NULL, 0, false);
+        ui_dsh_monitor_set_turn_steps(NULL, 0, 0);
+        s_ui_reset_pending = false;
+    }
+    size_t ui_step_count = 0;
+    if (authed && s_model && s_ui_steps) {
+        ui_step_count = s_model->step_count;
+        if (ui_step_count > DSH_STEPS_MAX) ui_step_count = DSH_STEPS_MAX;
+        int64_t now = now_us();
+        for (size_t i = 0; i < ui_step_count; ++i) {
+            const dsh_step_t *src = &s_model->steps[i];
+            ui_dsh_step_t *dst = &s_ui_steps[i];
+            dst->label = src->label;
+            dst->state = (ui_dsh_step_state_t)src->state;
+            dst->duration_ms = step_elapsed_ms(src, now);
         }
     }
-    ui_dsh_monitor_set_status_items(ui_item_count ? s_ui_items : NULL,
-                                    ui_item_count);
+    ui_dsh_monitor_set_turn_steps(ui_step_count ? s_ui_steps : NULL,
+                                  ui_step_count,
+                                  (authed && s_model)
+                                      ? s_model->omitted_steps : 0U);
+    if (s_ui_answer_dirty) {
+        if (authed && s_model && s_model->answer_visible &&
+            s_answer_buf && s_model->answer_len > 0)
+            ui_dsh_monitor_set_final_answer(s_answer_buf,
+                                            s_model->answer_len,
+                                            s_model->answer_truncated);
+        else
+            ui_dsh_monitor_set_final_answer(NULL, 0, false);
+        s_ui_answer_dirty = false;
+    }
 
     if (!s_applied_ui_valid || s_applied_stop_enabled != stop_enabled) {
         ui_dsh_monitor_set_stop_enabled(stop_enabled);
@@ -1844,23 +2136,23 @@ esp_err_t dsh_monitor_init(void)
     s_conns = heap_caps_calloc(DSH_CONN_COUNT, sizeof(*s_conns), DSH_PSRAM_CAPS);
     s_tx_slots = heap_caps_calloc(DSH_TX_SLOTS, sizeof(*s_tx_slots), DSH_PSRAM_CAPS);
     s_evt_slots = heap_caps_calloc(DSH_EVT_SLOTS, sizeof(*s_evt_slots), DSH_PSRAM_CAPS);
-    s_scratch_item = heap_caps_calloc(1, sizeof(*s_scratch_item), DSH_PSRAM_CAPS);
-    s_ui_items = heap_caps_calloc(DSH_ITEMS_MAX, sizeof(*s_ui_items), DSH_PSRAM_CAPS);
-    if (!s_model || !s_conns || !s_tx_slots || !s_evt_slots || !s_scratch_item ||
-        !s_ui_items) {
+    s_ui_steps = heap_caps_calloc(DSH_STEPS_MAX, sizeof(*s_ui_steps), DSH_PSRAM_CAPS);
+    s_answer_buf = heap_caps_calloc(DSH_FINAL_ANSWER_MAX + 1U, 1, DSH_PSRAM_CAPS);
+    if (!s_model || !s_conns || !s_tx_slots || !s_evt_slots || !s_ui_steps ||
+        !s_answer_buf) {
         ESP_LOGE(TAG, "PSRAM allocation failed");
         if (s_model) heap_caps_free(s_model);
         if (s_conns) heap_caps_free(s_conns);
         if (s_tx_slots) heap_caps_free(s_tx_slots);
         if (s_evt_slots) heap_caps_free(s_evt_slots);
-        if (s_scratch_item) heap_caps_free(s_scratch_item);
-        if (s_ui_items) heap_caps_free(s_ui_items);
+        if (s_ui_steps) heap_caps_free(s_ui_steps);
+        if (s_answer_buf) heap_caps_free(s_answer_buf);
         s_model = NULL;
         s_conns = NULL;
         s_tx_slots = NULL;
         s_evt_slots = NULL;
-        s_scratch_item = NULL;
-        s_ui_items = NULL;
+        s_ui_steps = NULL;
+        s_answer_buf = NULL;
         return ESP_ERR_NO_MEM;
     }
     atomic_init(&s_evt_used, 0);
