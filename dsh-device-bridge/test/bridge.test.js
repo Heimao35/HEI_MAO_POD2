@@ -1,62 +1,140 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import dgram from 'node:dgram';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import net from 'node:net';
 import { DeviceBridge } from '../lib/bridge.js';
+import { DiscoveryClient, PROTOCOL_ID } from '../lib/discovery.js';
 import { encodeMessage, FrameParser, PROTOCOL_VERSION } from '../lib/frames.js';
 
-function makeClient(port) {
-  const parser = new FrameParser();
-  const queue = [];
-  const waiters = [];
-  const socket = net.connect({ host: '127.0.0.1', port });
-  const ready = new Promise((resolve, reject) => {
-    socket.once('connect', resolve);
-    socket.once('error', reject);
-  });
-  socket.on('data', (chunk) => {
-    for (const message of parser.push(chunk)) {
-      const index = waiters.findIndex((waiter) => waiter.predicate(message));
-      if (index >= 0) {
-        const waiter = waiters.splice(index, 1)[0];
-        clearTimeout(waiter.timer);
-        waiter.resolve(message);
-      } else {
-        queue.push(message);
+async function waitFor(predicate, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error('condition was not reached');
+}
+
+async function startFakeDevice() {
+  const state = {
+    deviceId: 'device-1',
+    deviceName: 'HEI MAO POD',
+    paired: false,
+    token: null,
+    pairingOpen: true,
+    tcpPort: null,
+  };
+  const messages = [];
+  const connections = [];
+  const tcp = net.createServer((socket) => {
+    const parser = new FrameParser();
+    const conn = {
+      socket,
+      messages: [],
+      authenticated: false,
+      send(message) {
+        socket.write(encodeMessage(message));
+      },
+    };
+    connections.push(conn);
+    socket.on('data', (chunk) => {
+      for (const message of parser.push(chunk)) {
+        conn.messages.push(message);
+        messages.push(message);
+        if (message.type === 'pair') {
+          state.paired = true;
+          state.token = message.token;
+          state.pairingOpen = false;
+          conn.authenticated = true;
+          conn.send({
+            v: PROTOCOL_VERSION,
+            type: 'pair_result',
+            ok: true,
+            deviceId: state.deviceId,
+            deviceName: state.deviceName,
+          });
+        } else if (message.type === 'auth') {
+          const ok = state.paired && message.token === state.token;
+          conn.authenticated = ok;
+          conn.send({
+            v: PROTOCOL_VERSION,
+            type: 'auth_result',
+            ok,
+            ...(ok ? {} : { reason: 'auth_failed' }),
+          });
+        } else if (message.type === 'ping') {
+          conn.send({ v: PROTOCOL_VERSION, type: 'pong', t: message.t });
+        }
       }
-    }
+    });
+    socket.on('error', () => {});
   });
+  await new Promise((resolve) => tcp.listen(0, '127.0.0.1', resolve));
+  state.tcpPort = tcp.address().port;
+
+  const udp = dgram.createSocket('udp4');
+  udp.on('message', (buffer, rinfo) => {
+    let query;
+    try {
+      query = JSON.parse(buffer.toString('utf8'));
+    } catch {
+      return;
+    }
+    if (query.v !== PROTOCOL_VERSION || query.type !== 'discover') return;
+    const reply = {
+      v: PROTOCOL_VERSION,
+      type: 'announce',
+      protocol: PROTOCOL_ID,
+      nonce: query.nonce,
+      deviceId: state.deviceId,
+      deviceName: state.deviceName,
+      tcpPort: state.tcpPort,
+      paired: state.paired,
+      pairingOpen: state.pairingOpen,
+    };
+    udp.send(Buffer.from(JSON.stringify(reply)), rinfo.port, rinfo.address);
+  });
+  await new Promise((resolve) => udp.bind(0, '127.0.0.1', resolve));
+
   return {
-    ready,
+    state,
+    messages,
+    connections,
+    udpPort: udp.address().port,
+    current() {
+      return connections.at(-1) ?? null;
+    },
     send(message) {
-      socket.write(encodeMessage(message));
+      this.current()?.send(message);
     },
-    waitFor(predicate, timeoutMs = 3000) {
-      const index = queue.findIndex(predicate);
-      if (index >= 0) return Promise.resolve(queue.splice(index, 1)[0]);
-      return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          const position = waiters.findIndex((waiter) => waiter.resolve === resolve);
-          if (position >= 0) waiters.splice(position, 1);
-          reject(new Error('timed out waiting for bridge message'));
-        }, timeoutMs);
-        waiters.push({ predicate, resolve, timer });
-      });
+    dropCurrent() {
+      try { this.current()?.socket.destroy(); } catch { /* ignore */ }
     },
-    close() {
-      socket.destroy();
+    async close() {
+      for (const conn of connections) {
+        try { conn.socket.destroy(); } catch { /* ignore */ }
+      }
+      await new Promise((resolve) => tcp.close(resolve));
+      await new Promise((resolve) => udp.close(resolve));
     },
   };
 }
 
-function updateWithOp(client, predicate) {
-  return client.waitFor((message) => message.type === 'update' && message.ops.some(predicate));
+function updateWithOp(messages, predicate) {
+  return messages.find((message) => message.type === 'update' && message.ops.some(predicate));
 }
 
-test('DeviceBridge pairs, publishes, takes over approval and delegates on disconnect', { timeout: 15_000 }, async () => {
+test('PC bridge discovers, pairs, streams, takes over approval, reconnects and revokes', { timeout: 20_000 }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-device-bridge-integration-'));
+  const fake = await startFakeDevice();
+  const discovery = new DiscoveryClient({
+    targets: [{ host: '127.0.0.1', port: fake.udpPort }],
+    timeoutMs: 300,
+    log: { warn() {} },
+  });
   const agent = {
     id: 'session-1',
     status: 'running',
@@ -77,27 +155,43 @@ test('DeviceBridge pairs, publishes, takes over approval and delegates on discon
   const bridge = new DeviceBridge({
     ctx,
     dataDir: dir,
-    host: '127.0.0.1',
-    port: 0,
+    discovery,
     adminPort: 0,
-    serverName: 'test-pc',
+    pcName: 'Test PC',
     log,
+    reconnectIntervalMs: 20,
+    searchTimeoutMs: 300,
+    pairTimeoutMs: 1_500,
+    authTimeoutMs: 800,
+    heartbeatIntervalMs: 100,
+    heartbeatTimeoutMs: 1_200,
   });
+  let desktopApprovals = 0;
+  const desktopNext = () => {
+    desktopApprovals += 1;
+    return Promise.resolve('desktop');
+  };
   try {
     bridge.seedAgents([agent]);
     await bridge.start();
-    const code = bridge.pairing.pairing;
-    assert.ok(code);
 
-    const client = makeClient(bridge.server.actualPort);
-    await client.ready;
-    client.send({ v: PROTOCOL_VERSION, type: 'pair', deviceId: 'device-1', deviceName: 'Pod', code: code.code });
-    const welcome = await client.waitFor((message) => message.type === 'welcome');
-    assert.ok(welcome.token);
-    const reset = await client.waitFor((message) => message.type === 'reset');
+    const found = await bridge.searchDevices({ timeoutMs: 400 });
+    assert.equal(found.length, 1);
+    assert.equal(found[0].deviceId, 'device-1');
+    assert.equal(found[0].pairingOpen, true);
+    assert.equal(bridge.adminState().discovered[0].canPair, true);
+
+    const job = bridge.startPairing('device-1');
+    assert.equal(job.deviceId, 'device-1');
+    await waitFor(() => bridge.isDeviceConnected());
+    assert.equal(bridge.pairing.publicDevice().id, 'device-1');
+    assert.equal(fake.state.paired, true);
+    assert.ok(bridge.pairing.getToken());
+    await waitFor(() => fake.messages.some((message) => message.type === 'welcome'));
+    await waitFor(() => fake.messages.some((message) => message.type === 'reset'));
+    const reset = fake.messages.filter((message) => message.type === 'reset').at(-1);
     assert.equal(reset.session.title, 'Integration task');
     assert.match(reset.binding, /^[a-f0-9]{32}$/);
-    assert.equal(reset.runState, 'running');
 
     bridge.observeSessionEvent(agent.session, {
       seq: 1,
@@ -109,40 +203,33 @@ test('DeviceBridge pairs, publishes, takes over approval and delegates on discon
       type: 'tool/call',
       data: { callId: 'call-1', name: 'pwsh', arguments: { command: 'npm test', workdir: '/workspace' } },
     });
-    const commandUpdate = await updateWithOp(client, (op) => op.op === 'upsert_item' && op.item?.id === 'tool:call-1');
-    const commandOp = commandUpdate.ops.find((op) => op.op === 'upsert_item' && op.item?.id === 'tool:call-1');
-    assert.equal(commandOp.item.state, 'running');
-    assert.equal(commandOp.item.text, 'npm test');
+    await waitFor(() => updateWithOp(fake.messages, (op) => op.op === 'upsert_item' && op.item?.id === 'tool:call-1'));
+    const commandFrame = updateWithOp(fake.messages, (op) => op.op === 'upsert_item' && op.item?.id === 'tool:call-1');
+    assert.equal(commandFrame.ops.find((op) => op.item?.id === 'tool:call-1').item.text, 'npm test');
 
-    let desktopApprovals = 0;
-    const desktopNext = () => {
-      desktopApprovals += 1;
-      return Promise.resolve('desktop');
-    };
-    const controller = new AbortController();
-    const approval = bridge.handleApproval({
+    const firstApproval = bridge.handleApproval({
       agent,
       toolName: 'pwsh',
       callId: 'call-1',
       reason: 'test approval',
-      signal: controller.signal,
+      signal: new AbortController().signal,
     }, desktopNext);
-    const promptFrame = await updateWithOp(client, (op) => op.op === 'open_approval');
+    await waitFor(() => updateWithOp(fake.messages, (op) => op.op === 'open_approval'));
+    const promptFrame = updateWithOp(fake.messages, (op) => op.op === 'open_approval');
     const prompt = promptFrame.ops.find((op) => op.op === 'open_approval').approval;
     assert.equal(prompt.tool, 'pwsh');
     assert.equal(prompt.text, 'npm test');
     assert.equal(prompt.reason, 'test approval');
     assert.equal(prompt.scope, 'once');
-    assert.equal(desktopApprovals, 0, 'desktop popup chain must not run while the device owns the approval');
-
-    client.send({ v: PROTOCOL_VERSION, type: 'approval', id: prompt.id, decision: 'allow' });
-    assert.equal(await approval, 'allowed-once');
     assert.equal(desktopApprovals, 0);
-    const closeFrame = await updateWithOp(client, (op) => op.op === 'close_approval' && op.id === prompt.id);
-    assert.equal(closeFrame.ops.find((op) => op.op === 'close_approval').outcome, 'allowed');
+    fake.send({ v: PROTOCOL_VERSION, type: 'approval', id: prompt.id, decision: 'allow' });
+    assert.equal(await firstApproval, 'allowed-once');
+    assert.equal(desktopApprovals, 0);
+    await waitFor(() => updateWithOp(fake.messages, (op) => op.op === 'close_approval' && op.id === prompt.id));
 
-    client.send({ v: PROTOCOL_VERSION, type: 'stop', binding: reset.binding, requestId: 'stop-1' });
-    const ack = await client.waitFor((message) => message.type === 'ack' && message.for === 'stop');
+    fake.send({ v: PROTOCOL_VERSION, type: 'stop', binding: reset.binding, requestId: 'stop-1' });
+    await waitFor(() => fake.messages.some((message) => message.type === 'ack' && message.for === 'stop'));
+    const ack = fake.messages.find((message) => message.type === 'ack' && message.for === 'stop');
     assert.equal(ack.ok, true);
     assert.deepEqual(agent.cancelArgs, { cause: { kind: 'user' }, options: { keepInbox: true } });
 
@@ -151,19 +238,36 @@ test('DeviceBridge pairs, publishes, takes over approval and delegates on discon
       type: 'tool/call',
       data: { callId: 'call-2', name: 'pwsh', arguments: { command: 'git status', workdir: '/workspace' } },
     });
-    const second = bridge.handleApproval({
+    const secondApproval = bridge.handleApproval({
       agent,
       toolName: 'pwsh',
       callId: 'call-2',
       reason: 'second approval',
       signal: new AbortController().signal,
     }, desktopNext);
-    await updateWithOp(client, (op) => op.op === 'open_approval');
-    client.close();
-    assert.equal(await second, 'desktop');
-    assert.equal(desktopApprovals, 1, 'a disconnected device must hand pending approval to the normal chain');
+    await waitFor(() => updateWithOp(fake.messages, (op) => op.op === 'open_approval' && op.approval?.text === 'git status'));
+    fake.dropCurrent();
+    assert.equal(await secondApproval, 'desktop');
+    assert.equal(desktopApprovals, 1);
+
+    await waitFor(() => fake.connections.length >= 2);
+    await waitFor(() => bridge.isDeviceConnected());
+    await waitFor(() => fake.connections.at(-1).messages.some((message) => message.type === 'welcome'));
+    assert.equal(fake.state.paired, true);
+
+    const local = bridge.adminState().device;
+    assert.equal(local.connected, true);
+    assert.equal(local.status, 'connected');
+    assert.equal(local.info.id, 'device-1');
+
+    bridge.revokeDevice();
+    assert.equal(bridge.pairing.device, null);
+    await waitFor(() => !bridge.isDeviceConnected());
+    assert.equal(bridge.adminState().device.paired, false);
+    assert.equal(bridge.adminState().device.status, 'unpaired');
   } finally {
     await bridge.close();
+    await fake.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

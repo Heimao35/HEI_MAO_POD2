@@ -1,8 +1,7 @@
-import { randomBytes, randomInt, createHash, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const PAIRING_CODE_TTL_MS = 15 * 60 * 1000;
+export const PAIRING_FILE_VERSION = 2;
 
 export class PairingError extends Error {
   constructor(code, message) {
@@ -12,35 +11,30 @@ export class PairingError extends Error {
   }
 }
 
-export function normalizePairingCode(value) {
-  return String(value ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-}
-
-function generatePairingCode() {
-  // Simple mode: a short numeric code is enough because this link is intended
-  // only for a trusted LAN and is explicitly unencrypted.
-  return String(randomInt(0, 1_000_000)).padStart(6, '0');
-}
-
-function hashToken(token) {
-  return createHash('sha256').update(String(token), 'utf8').digest('hex');
-}
-
-function equalText(left, right) {
-  const a = Buffer.from(String(left), 'utf8');
-  const b = Buffer.from(String(right), 'utf8');
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
-function validDeviceId(value) {
+export function validDeviceId(value) {
   return typeof value === 'string' && /^[A-Za-z0-9._:-]{1,64}$/.test(value);
 }
 
-function cleanDeviceName(value) {
+export function cleanDeviceName(value) {
   if (typeof value !== 'string') return null;
   const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
   if (cleaned.length === 0) return null;
   return Array.from(cleaned).slice(0, 64).join('');
+}
+
+function validToken(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{32,128}$/.test(value);
+}
+
+function validHost(value) {
+  return typeof value === 'string'
+    && value.length > 0
+    && value.length <= 255
+    && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+function validPort(value) {
+  return Number.isInteger(value) && value >= 1 && value <= 65535;
 }
 
 function validStoredDevice(device) {
@@ -50,25 +44,29 @@ function validStoredDevice(device) {
     validDeviceId(device.id) &&
     typeof device.name === 'string' &&
     device.name.length > 0 &&
-    typeof device.tokenHash === 'string' &&
-    /^[a-f0-9]{64}$/.test(device.tokenHash) &&
-    typeof device.pairedAt === 'string'
+    device.name.length <= 64 &&
+    validToken(device.token) &&
+    validHost(device.host) &&
+    validPort(device.port) &&
+    typeof device.pairedAt === 'string' &&
+    !Number.isNaN(Date.parse(device.pairedAt))
   );
 }
 
 /**
- * One-device pairing record and the current one-time pairing code.
+ * Local PC-side record for the one device this plugin controls.
  *
- * The long-lived device token is never written to disk; only its SHA-256 hash
- * is retained. Pairing codes live only in memory and expire.
+ * Protocol v3 makes the PC the TCP client and therefore the party that must
+ * present the pairing token on reconnects. The token is stored in plaintext in
+ * this local file on purpose; it is a simple convenience credential, not an
+ * encrypted secret. The simple-mode warning in README.md still applies.
  */
 export class PairingStore {
-  constructor({ file, log = () => {}, now = () => Date.now() }) {
+  constructor({ file, log = { warn() {} }, now = () => Date.now() }) {
     this.file = file;
     this.log = log;
     this.now = now;
     this.device = null;
-    this.pairing = null;
     this.load();
   }
 
@@ -77,25 +75,38 @@ export class PairingStore {
     try {
       raw = fs.readFileSync(this.file, 'utf8');
     } catch (error) {
-      if (error?.code !== 'ENOENT') this.log.warn(`cannot read pairing file ${this.file}: ${String(error?.message ?? error)}`);
+      if (error?.code !== 'ENOENT') this.log.warn?.(`cannot read pairing file ${this.file}: ${String(error?.message ?? error)}`);
       return;
     }
     try {
       const parsed = JSON.parse(raw);
-      if (parsed && parsed.version === 1 && (parsed.device === null || validStoredDevice(parsed.device))) {
+      if (parsed && parsed.version === PAIRING_FILE_VERSION
+        && (parsed.device === null || validStoredDevice(parsed.device))) {
         this.device = parsed.device;
+        return;
+      }
+      if (parsed && parsed.version === 1) {
+        // v1 belonged to the old device-connects-to-PC shape and only stored a
+        // token hash. It cannot authenticate a v3 device, so preserve it for
+        // diagnosis and require a fresh pairing instead of failing startup.
+        const backup = `${this.file}.v1-${this.now()}`;
+        try {
+          fs.renameSync(this.file, backup);
+          this.log.warn?.(`legacy pairing file moved to ${backup}; pairing is required again`);
+        } catch (renameError) {
+          this.log.warn?.(`legacy pairing file could not be preserved: ${String(renameError?.message ?? renameError)}`);
+        }
+        this.device = null;
         return;
       }
       throw new Error('unsupported pairing file shape');
     } catch (error) {
-      // A damaged record cannot authenticate anything. Keep a copy for
-      // diagnosis and start unpaired; a new pairing code is still required.
       try {
         const backup = `${this.file}.corrupt-${this.now()}`;
         fs.renameSync(this.file, backup);
-        this.log.warn(`invalid pairing file moved to ${backup}: ${String(error?.message ?? error)}`);
+        this.log.warn?.(`invalid pairing file moved to ${backup}: ${String(error?.message ?? error)}`);
       } catch (renameError) {
-        this.log.warn(`invalid pairing file could not be preserved: ${String(renameError?.message ?? renameError)}`);
+        this.log.warn?.(`invalid pairing file could not be preserved: ${String(renameError?.message ?? renameError)}`);
       }
       this.device = null;
     }
@@ -103,73 +114,58 @@ export class PairingStore {
 
   save() {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    const body = JSON.stringify({ version: 1, device: this.device }, null, 2);
+    const body = JSON.stringify({ version: PAIRING_FILE_VERSION, device: this.device }, null, 2);
     const temporary = `${this.file}.tmp-${process.pid}`;
     fs.writeFileSync(temporary, body, { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(temporary, this.file);
   }
 
-  /** Create a new one-time code when no device is paired. */
-  createPairingCode() {
-    if (this.device) throw new PairingError('already_paired', 'a device is already paired; revoke it first');
-    const code = generatePairingCode();
-    this.pairing = { code, expiresAt: this.now() + PAIRING_CODE_TTL_MS };
-    return { code: this.pairing.code, expiresAt: this.pairing.expiresAt };
-  }
-
-  /** Return a live code, creating one only when a caller explicitly asks. */
-  ensurePairingCode() {
-    if (this.device) return null;
-    if (this.pairing && this.pairing.expiresAt > this.now()) return this.pairing;
-    this.pairing = null;
-    return this.createPairingCode();
-  }
-
-  clearPairingCode() {
-    this.pairing = null;
-  }
-
-  pair(deviceId, deviceName, code) {
-    if (!validDeviceId(deviceId)) throw new PairingError('invalid_device_id', 'deviceId must match [A-Za-z0-9._:-]{1,64}');
-    const name = cleanDeviceName(deviceName);
-    if (!name) throw new PairingError('invalid_device_name', 'deviceName must be a non-empty printable string of at most 64 characters');
-    if (this.device) throw new PairingError('already_paired', 'a device is already paired');
-    if (!this.pairing) throw new PairingError('pairing_unavailable', 'no pairing code is active');
-    if (this.pairing.expiresAt <= this.now()) {
-      this.pairing = null;
-      throw new PairingError('pairing_expired', 'the pairing code has expired');
-    }
-    if (!equalText(normalizePairingCode(code), normalizePairingCode(this.pairing.code))) {
-      throw new PairingError('pairing_invalid', 'the pairing code is not valid');
-    }
-
-    const token = randomBytes(32).toString('base64url');
+  recordDevice({ id, name, token, host, port }) {
+    if (this.device) throw new PairingError('already_paired', 'a device is already paired locally');
+    if (!validDeviceId(id)) throw new PairingError('invalid_device_id', 'deviceId must match [A-Za-z0-9._:-]{1,64}');
+    const cleanedName = cleanDeviceName(name);
+    if (!cleanedName) throw new PairingError('invalid_device_name', 'deviceName must be a non-empty printable string of at most 64 characters');
+    if (!validToken(token)) throw new PairingError('invalid_token', 'pairing token must be 32 to 128 base64url characters');
+    if (!validHost(host)) throw new PairingError('invalid_host', 'device host is invalid');
+    if (!validPort(port)) throw new PairingError('invalid_port', 'device port is invalid');
     this.device = {
-      id: deviceId,
-      name,
-      tokenHash: hashToken(token),
+      id,
+      name: cleanedName,
+      token,
+      host,
+      port,
       pairedAt: new Date(this.now()).toISOString(),
     };
-    this.pairing = null;
     this.save();
-    return { device: this.publicDevice(), token };
+    return this.publicDevice();
   }
 
-  authenticate(deviceId, token) {
-    if (!this.device || typeof token !== 'string' || !validDeviceId(deviceId)) {
-      throw new PairingError('auth_failed', 'device authentication failed');
-    }
-    const candidate = hashToken(token);
-    if (!equalText(deviceId, this.device.id) || !equalText(candidate, this.device.tokenHash)) {
-      throw new PairingError('auth_failed', 'device authentication failed');
-    }
-    return this.publicDevice();
+  updateEndpoint(host, port) {
+    if (!this.device) return false;
+    if (!validHost(host) || !validPort(port)) return false;
+    if (this.device.host === host && this.device.port === port) return false;
+    this.device.host = host;
+    this.device.port = port;
+    this.save();
+    return true;
+  }
+
+  updateDeviceName(name) {
+    if (!this.device) return false;
+    const cleanedName = cleanDeviceName(name);
+    if (!cleanedName || cleanedName === this.device.name) return false;
+    this.device.name = cleanedName;
+    this.save();
+    return true;
   }
 
   revoke() {
     this.device = null;
-    this.pairing = null;
     this.save();
+  }
+
+  getToken() {
+    return this.device?.token ?? null;
   }
 
   publicDevice() {
@@ -177,18 +173,16 @@ export class PairingStore {
     return {
       id: this.device.id,
       name: this.device.name,
+      host: this.device.host,
+      port: this.device.port,
       pairedAt: this.device.pairedAt,
     };
   }
 
   status() {
-    const pairing = !this.device && this.pairing && this.pairing.expiresAt > this.now() ? this.pairing : null;
     return {
       paired: this.device !== null,
       device: this.publicDevice(),
-      pairing: pairing
-        ? { code: pairing.code, expiresAt: new Date(pairing.expiresAt).toISOString(), ttlMs: pairing.expiresAt - this.now() }
-        : null,
     };
   }
 }

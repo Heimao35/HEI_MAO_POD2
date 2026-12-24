@@ -28,8 +28,6 @@ test('focus route follows the DSH UI selection and rejects malformed reports', a
   const bridge = new DeviceBridge({
     ctx,
     dataDir: dir,
-    host: '127.0.0.1',
-    port: 0,
     adminPort: 0,
     log: { info() {}, warn() {} },
   });

@@ -2,8 +2,9 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { PairingStore } from './pairing.js';
-import { DeviceServer } from './device-server.js';
+import { PairingStore, cleanDeviceName } from './pairing.js';
+import { DiscoveryClient, DEFAULT_DISCOVERY_PORT } from './discovery.js';
+import { DeviceClient, DeviceLinkError } from './device-client.js';
 import { SessionMirror } from './session-mirror.js';
 import { ApprovalBroker } from './approval-broker.js';
 import { AdminServer } from './admin-server.js';
@@ -15,59 +16,94 @@ const APPROVAL_REASON_MAX = 800;
 const APPROVAL_CWD_MAX = 500;
 const APPROVAL_TOOL_MAX = 96;
 
+export class BridgeError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'BridgeError';
+    this.code = code;
+  }
+}
+
+function safeErrorMessage(error, max = 400) {
+  const text = error instanceof Error ? error.message : String(error ?? '');
+  return boundedText(oneLine(text, max), max).text;
+}
+
 /**
  * Host-side orchestration for one paired display device.
  *
- * DSH-specific state is reduced to a small view model here. The device link is
- * a separate plain-TCP server in simple LAN mode; it never receives a DSH
- * session, RPC method, token or file path beyond the display fields documented
- * in README.md.
+ * Protocol v3 keeps the device as the TCP listener (the thin display side)
+ * while this PC plugin discovers devices over UDP, opens the TCP connection,
+ * optionally pairs after the device's on-screen confirmation, and sends the
+ * normal DSH view stream. The PC plugin never listens on the LAN TCP port.
  */
 export class DeviceBridge {
   constructor({
     ctx,
     dataDir,
-    host = '0.0.0.0',
-    port = 47_321,
+    discoveryPort = DEFAULT_DISCOVERY_PORT,
     adminPort = 47_322,
-    serverName = os.hostname(),
+    pcName = os.hostname(),
     log = console,
     adminToken = randomBytes(24).toString('base64url'),
+    discovery,
+    clientFactory,
+    autoReconnect = true,
+    reconnectIntervalMs = 2_000,
+    searchTimeoutMs = 1_500,
+    pairTimeoutMs = 90_000,
+    authTimeoutMs = 10_000,
+    heartbeatIntervalMs = 15_000,
+    heartbeatTimeoutMs = 45_000,
   }) {
     this.ctx = ctx;
     this.dataDir = dataDir;
     this.log = log;
-    this.serverName = serverName;
+    this.pcName = cleanDeviceName(pcName) ?? 'DSH Desktop';
     this.closed = false;
     this.started = false;
     this.startPromise = null;
-    this.serverError = null;
-    this.host = host;
-    this.port = port;
     this.adminPort = adminPort;
+    this.discoveryPort = discoveryPort;
+    this.autoReconnect = autoReconnect;
+    this.reconnectIntervalMs = reconnectIntervalMs;
+    this.searchTimeoutMs = searchTimeoutMs;
+    this.pairTimeoutMs = pairTimeoutMs;
+    this.authTimeoutMs = authTimeoutMs;
+    this.heartbeatIntervalMs = heartbeatIntervalMs;
+    this.heartbeatTimeoutMs = heartbeatTimeoutMs;
     this.outSeq = 0;
     this.warnedRootFallback = false;
+
+    this.currentClient = null;
+    this.pendingClient = null;
+    this.pairingInProgress = null;
+    this.pairingGeneration = 0;
+    this.discovered = [];
+    this.lastDiscoveryAt = null;
+    this.discoveryError = null;
+    this.lastPairError = null;
+    this.connectionError = null;
+    this.needsRepair = false;
+    this.reconnectTimer = null;
+    this.reconnectBusy = false;
 
     fs.mkdirSync(dataDir, { recursive: true });
     this.pairing = new PairingStore({
       file: path.join(dataDir, 'pairings.json'),
       log,
     });
+    this.discovery = discovery ?? new DiscoveryClient({ port: discoveryPort, log });
+    this.discoveryPort = this.discovery.port;
+    this.connectionStatus = this.pairing.device ? 'searching' : 'unpaired';
+    this.clientFactory = clientFactory ?? ((options) => new DeviceClient(options));
     this.mirror = new SessionMirror({
       getTitle: (session) => this.getSessionTitle(session),
       log,
       hooks: {},
     });
-    this.server = new DeviceServer({
-      host,
-      port,
-      pairing: this.pairing,
-      log,
-      serverName,
-      hooks: {},
-    });
     this.broker = new ApprovalBroker({
-      isDeviceReady: () => this.server.isConnected(),
+      isDeviceReady: () => this.isDeviceConnected(),
       isCurrentSession: (sessionId) => this.mirror.isCurrent(sessionId),
       buildPrompt: (request, sessionId) => this.buildApprovalPrompt(request, sessionId),
       sendPrompt: (prompt) => this.sendPrompt(prompt),
@@ -84,12 +120,6 @@ export class DeviceBridge {
       onOps: (ops) => {
         this.sendOps(ops);
       },
-    };
-    this.server.hooks = {
-      onConnected: (info) => this.onDeviceConnected(info),
-      onDisconnected: (info) => this.onDeviceDisconnected(info),
-      onApproval: (message) => this.handleDeviceApproval(message),
-      onStop: (message) => this.handleDeviceStop(message),
     };
     this.admin = new AdminServer({
       port: adminPort,
@@ -112,14 +142,6 @@ export class DeviceBridge {
   async doStart() {
     if (this.closed) throw new Error('bridge is closed');
     this.started = true;
-    if (!this.pairing.device) this.pairing.ensurePairingCode();
-    try {
-      await this.server.start();
-      this.log.info?.(`device TCP endpoint listening on ${this.host}:${this.server.actualPort} (simple mode, unencrypted)`);
-    } catch (error) {
-      this.serverError = error;
-      this.log.warn?.(`device TCP server did not start: ${String(error?.message ?? error)}`);
-    }
     try {
       const url = await this.admin.start();
       this.log.info?.(`local admin page: ${url}`);
@@ -131,26 +153,38 @@ export class DeviceBridge {
     } catch (error) {
       this.log.warn?.(`local admin server did not start: ${String(error?.message ?? error)}`);
     }
+    this.log.info?.(`device discovery uses UDP port ${this.discoveryPort}; this PC connects to the device's announced TCP port`);
     this.log.info?.(`bridge data directory: ${this.dataDir}`);
+    if (this.pairing.device) {
+      this.connectionStatus = 'searching';
+      this.scheduleReconnect(0);
+    }
   }
 
   async close() {
     if (this.closed) return;
     this.closed = true;
-    // Let an in-flight start settle before tearing down; otherwise a server
-    // could finish listen() after stop() and leak a bound port.
+    this.autoReconnect = false;
     if (this.startPromise) {
       try { await this.startPromise; } catch { /* startup failure already logged */ }
     }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.pairingInProgress) {
+      try { this.pairingInProgress.client?.close('bridge_closed'); } catch { /* ignore */ }
+      this.pairingInProgress = null;
+    }
+    try { this.pendingClient?.close('bridge_closed'); } catch { /* ignore */ }
+    this.pendingClient = null;
+    try { this.currentClient?.close('bridge_closed'); } catch { /* ignore */ }
+    this.currentClient = null;
+    try { this.discovery.close(); } catch { /* ignore */ }
     try {
       await this.broker.close();
     } catch (error) {
       this.log.warn?.(`approval shutdown failed: ${String(error?.message ?? error)}`);
-    }
-    try {
-      await this.server.stop();
-    } catch (error) {
-      this.log.warn?.(`device server shutdown failed: ${String(error?.message ?? error)}`);
     }
     try {
       await this.admin.stop();
@@ -244,11 +278,317 @@ export class DeviceBridge {
   }
 
   // ------------------------------------------------------------------
+  // Discovery, pairing and reconnect
+  // ------------------------------------------------------------------
+
+  isDeviceConnected() {
+    return Boolean(this.currentClient?.isConnected?.());
+  }
+
+  scheduleReconnect(delay = this.reconnectIntervalMs) {
+    if (this.closed || !this.autoReconnect || !this.pairing.device
+      || this.currentClient || this.pairingInProgress || this.needsRepair
+      || this.reconnectTimer || this.reconnectBusy) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.reconnectOnce();
+    }, Math.max(0, delay));
+    this.reconnectTimer.unref?.();
+  }
+
+  async searchDevices({ timeoutMs = this.searchTimeoutMs, host } = {}) {
+    if (this.closed) return [];
+    try {
+      const extraTargets = typeof host === 'string' && host.length > 0
+        ? [{ host, port: this.discoveryPort }]
+        : [];
+      const devices = await this.discovery.scan({ timeoutMs, extraTargets });
+      if (this.closed) return [];
+      this.discovered = devices;
+      this.lastDiscoveryAt = Date.now();
+      this.discoveryError = null;
+      const record = this.pairing.publicDevice();
+      if (record) {
+        const mine = devices.find((device) => device.deviceId === record.id);
+        if (mine) {
+          this.pairing.updateEndpoint(mine.host, mine.tcpPort);
+          this.pairing.updateDeviceName(mine.deviceName);
+          if (!mine.paired) {
+            this.needsRepair = true;
+            if (this.connectionStatus === 'searching') this.connectionStatus = 'needs_repair';
+            this.connectionError = '设备已经解除配对；请删除本机配对记录后重新搜索并配对';
+          }
+        }
+      }
+      return this.discovered;
+    } catch (error) {
+      this.discoveryError = safeErrorMessage(error);
+      this.log.warn?.(`device discovery failed: ${String(error?.message ?? error)}`);
+      return this.discovered;
+    }
+  }
+
+  clientOptions(clientRef) {
+    return {
+      log: this.log,
+      pcName: this.pcName,
+      authTimeoutMs: this.authTimeoutMs,
+      pairTimeoutMs: this.pairTimeoutMs,
+      heartbeatIntervalMs: this.heartbeatIntervalMs,
+      heartbeatTimeoutMs: this.heartbeatTimeoutMs,
+      hooks: {
+        onApproval: (message) => this.handleDeviceApproval(clientRef(), message),
+        onStop: (message) => this.handleDeviceStop(clientRef(), message),
+        onClosed: (reason) => this.handleClientClosed(clientRef(), reason),
+        onError: (error) => this.log.warn?.(`device reported ${String(error?.code ?? 'error')}: ${String(error?.message ?? error)}`),
+      },
+    };
+  }
+
+  createClient() {
+    let client;
+    client = this.clientFactory(this.clientOptions(() => client));
+    return client;
+  }
+
+  async reconnectOnce() {
+    if (this.closed || this.reconnectBusy || !this.autoReconnect) return;
+    const generation = this.pairingGeneration;
+    const initial = this.pairing.publicDevice();
+    if (!initial || this.currentClient || this.pairingInProgress || this.needsRepair) return;
+    this.reconnectBusy = true;
+    let client = null;
+    try {
+      this.connectionStatus = 'searching';
+      this.connectionError = null;
+      const devices = await this.searchDevices({ timeoutMs: this.searchTimeoutMs });
+      if (this.closed || generation !== this.pairingGeneration || !this.pairing.device) return;
+      const target = devices.find((device) => device.deviceId === initial.id);
+      if (!target) return;
+      if (!target.paired) {
+        this.needsRepair = true;
+        this.connectionStatus = 'needs_repair';
+        this.connectionError = '设备已经解除配对；请删除本机配对记录后重新搜索并配对';
+        this.log.info?.('device reports that it is no longer paired; automatic reconnect stopped');
+        return;
+      }
+      this.connectionStatus = 'connecting';
+      this.connectionError = null;
+      client = this.createClient();
+      this.pendingClient = client;
+      await client.open({
+        host: target.host,
+        port: target.tcpPort,
+        mode: 'auth',
+        token: this.pairing.getToken(),
+        timeoutMs: this.authTimeoutMs,
+      });
+      this.pendingClient = null;
+      if (this.closed || generation !== this.pairingGeneration || !this.pairing.device) {
+        client.close('pairing_changed');
+        return;
+      }
+      if (this.currentClient) {
+        client.close('superseded');
+        return;
+      }
+      this.attachClient(client, target);
+      client = null;
+    } catch (error) {
+      this.pendingClient = null;
+      if (client) {
+        try { client.close('connect_failed'); } catch { /* ignore */ }
+      }
+      if (this.closed || generation !== this.pairingGeneration || !this.pairing.device) return;
+      if (error instanceof DeviceLinkError
+        && (error.code === 'auth_failed' || error.code === 'not_paired' || error.code === 'already_paired')) {
+        this.needsRepair = true;
+        this.connectionStatus = 'needs_repair';
+        this.connectionError = '设备拒绝认证；请先在设备上解除配对，再删除本机配对记录并重新配对';
+        this.log.warn?.(`device authentication failed: ${String(error.code)}`);
+        return;
+      }
+      this.connectionStatus = 'searching';
+      this.connectionError = safeErrorMessage(error);
+    } finally {
+      this.reconnectBusy = false;
+      if (!this.closed && this.autoReconnect) this.scheduleReconnect();
+    }
+  }
+
+  startPairing(deviceId) {
+    if (this.closed) throw new BridgeError('closed', 'bridge is closed');
+    if (this.pairing.device) throw new BridgeError('already_paired', 'this PC already has a paired device; remove the local pairing first');
+    if (this.pairingInProgress) throw new BridgeError('pairing_in_progress', 'a pairing request is already in progress');
+    if (typeof deviceId !== 'string' || deviceId.length === 0) throw new BridgeError('invalid_device_id', 'deviceId is missing');
+    const target = this.discovered.find((device) => device.deviceId === deviceId);
+    if (!target) throw new BridgeError('device_not_found', 'the device is no longer in the search results');
+    if (target.paired) throw new BridgeError('device_already_paired', 'the device is already paired to a PC; unpair it on the device first');
+    if (!target.pairingOpen) throw new BridgeError('device_not_pairing', 'the device is not currently open for pairing');
+    const job = {
+      deviceId: target.deviceId,
+      deviceName: target.deviceName,
+      host: target.host,
+      tcpPort: target.tcpPort,
+      token: randomBytes(32).toString('base64url'),
+      startedAt: Date.now(),
+      client: null,
+    };
+    this.pairingInProgress = job;
+    this.connectionStatus = 'pairing';
+    this.connectionError = null;
+    this.lastPairError = null;
+    this.needsRepair = false;
+    void this.performPairing(job);
+    return this.publicPairingJob(job);
+  }
+
+  publicPairingJob(job) {
+    if (!job) return null;
+    return {
+      deviceId: job.deviceId,
+      deviceName: job.deviceName,
+      host: job.host,
+      tcpPort: job.tcpPort,
+      startedAt: job.startedAt,
+    };
+  }
+
+  async performPairing(job) {
+    let client = null;
+    try {
+      client = this.createClient();
+      job.client = client;
+      this.pendingClient = client;
+      const result = await client.open({
+        host: job.host,
+        port: job.tcpPort,
+        mode: 'pair',
+        token: job.token,
+        timeoutMs: this.pairTimeoutMs,
+      });
+      this.pendingClient = null;
+      if (this.closed) {
+        client.close('bridge_closed');
+        return;
+      }
+      if (this.pairingInProgress !== job) {
+        client.close('pairing_changed');
+        return;
+      }
+      if (result.deviceId !== undefined && result.deviceId !== job.deviceId) {
+        throw new DeviceLinkError('identity_mismatch', 'the device identified itself differently than its discovery announcement');
+      }
+      const name = result.deviceName === undefined ? job.deviceName : cleanDeviceName(result.deviceName);
+      if (!name) throw new DeviceLinkError('invalid_device_name', 'the device returned an invalid name');
+      this.pairing.recordDevice({
+        id: job.deviceId,
+        name,
+        token: job.token,
+        host: job.host,
+        port: job.tcpPort,
+      });
+      this.pairingGeneration += 1;
+      this.pairingInProgress = null;
+      this.needsRepair = false;
+      this.connectionError = null;
+      this.lastPairError = null;
+      this.log.info?.(`device paired: ${name}`);
+      this.attachClient(client, {
+        deviceId: job.deviceId,
+        deviceName: name,
+        host: job.host,
+        tcpPort: job.tcpPort,
+      });
+      client = null;
+    } catch (error) {
+      this.pendingClient = null;
+      if (client) {
+        try { client.close('pair_failed'); } catch { /* ignore */ }
+      }
+      if (this.closed) return;
+      if (this.pairingInProgress !== job) return;
+      this.pairingInProgress = null;
+      this.connectionStatus = this.pairing.device ? 'searching' : 'unpaired';
+      this.lastPairError = safeErrorMessage(error);
+      this.connectionError = null;
+      this.log.warn?.(`device pairing failed: ${this.lastPairError}`);
+    }
+  }
+
+  attachClient(client, target) {
+    if (this.currentClient && this.currentClient !== client) {
+      try { this.currentClient.close('superseded'); } catch { /* ignore */ }
+    }
+    this.currentClient = client;
+    this.connectionStatus = 'connected';
+    this.connectionError = null;
+    this.lastPairError = null;
+    this.needsRepair = false;
+    this.outSeq = 0;
+    this.log.info?.(`device connected: ${target.deviceName} (${target.host}:${target.tcpPort})`);
+    if (!this.sendWelcome()) {
+      try { client.close('welcome_failed'); } catch { /* ignore */ }
+      return;
+    }
+    this.sendCurrentView();
+  }
+
+  handleClientClosed(client, reason) {
+    if (this.currentClient !== client) return;
+    this.currentClient = null;
+    if (this.closed) return;
+    this.outSeq = 0;
+    this.connectionError = null;
+    this.connectionStatus = this.pairing.device
+      ? (this.needsRepair ? 'needs_repair' : 'searching')
+      : 'unpaired';
+    this.log.info?.(`device disconnected: ${String(reason)}`);
+    void this.broker.delegateAll('device_disconnected');
+    this.scheduleReconnect();
+  }
+
+  sendWelcome() {
+    const client = this.currentClient;
+    if (!client || !client.isConnected()) return false;
+    return client.send({
+      v: PROTOCOL_VERSION,
+      type: 'welcome',
+      protocol: `dsh-device-bridge/${PROTOCOL_VERSION}`,
+      pcName: this.pcName,
+      heartbeatSec: this.heartbeatIntervalMs / 1000,
+      maxFramePayload: MAX_FRAME_PAYLOAD,
+      approvalTakeover: true,
+    });
+  }
+
+  revokeDevice() {
+    if (this.pairingInProgress) {
+      throw new BridgeError('pairing_in_progress', 'cannot remove local pairing while a pairing request is in progress');
+    }
+    this.pairing.revoke();
+    this.pairingGeneration += 1;
+    this.needsRepair = false;
+    this.lastPairError = null;
+    this.connectionError = null;
+    this.connectionStatus = 'unpaired';
+    if (this.pendingClient) {
+      try { this.pendingClient.close('pairing_revoked'); } catch { /* ignore */ }
+      this.pendingClient = null;
+    }
+    if (this.currentClient) {
+      try { this.currentClient.close('pairing_revoked'); } catch { /* ignore */ }
+    }
+    this.log.info?.('local pairing record removed; the device must be unpaired on-device if needed');
+  }
+
+  // ------------------------------------------------------------------
   // Device view publishing
   // ------------------------------------------------------------------
 
   sendCurrentView() {
-    if (this.closed || !this.server.isConnected()) return;
+    const client = this.currentClient;
+    if (this.closed || !client?.isConnected()) return;
     const view = this.mirror.getView();
     const approval = view.session ? this.broker.activePromptForView() : null;
     const reset = {
@@ -261,7 +601,7 @@ export class DeviceBridge {
       approval,
       serverTime: Date.now(),
     };
-    if (!this.server.send(reset)) return;
+    if (!client.send(reset)) return;
     if (view.items.length > 0) {
       this.sendOps(view.items.map((item) => ({ op: 'upsert_item', item })));
     }
@@ -277,7 +617,8 @@ export class DeviceBridge {
    * Returns false when there is no live authenticated device.
    */
   sendOps(ops) {
-    if (this.closed || !this.server.isConnected()) return false;
+    const client = this.currentClient;
+    if (this.closed || !client?.isConnected()) return false;
     if (!Array.isArray(ops) || ops.length === 0) return true;
 
     const frames = [];
@@ -313,7 +654,7 @@ export class DeviceBridge {
 
     let allSent = true;
     for (const frame of frames) {
-      const ok = this.server.send({
+      const ok = client.send({
         v: PROTOCOL_VERSION,
         type: 'update',
         seq: frame.seq,
@@ -326,24 +667,13 @@ export class DeviceBridge {
   }
 
   sendPrompt(prompt) {
-    if (this.closed || !this.server.isConnected()) return false;
+    if (this.closed || !this.currentClient?.isConnected()) return false;
     return this.sendOps([{ op: 'open_approval', approval: prompt }]);
   }
 
   sendCloseApproval(id, outcome) {
     if (this.closed) return false;
     return this.sendOps([{ op: 'close_approval', id, outcome }]);
-  }
-
-  onDeviceConnected({ device, newPair, replaced }) {
-    this.outSeq = 0;
-    this.log.info?.(`device ${newPair ? 'paired' : 'authenticated'}: ${device?.name ?? '(unknown)'}${replaced ? ' (replaced an older connection)' : ''}`);
-    this.sendCurrentView();
-  }
-
-  onDeviceDisconnected({ device }) {
-    this.log.info?.(`device disconnected: ${device?.name ?? '(unknown)'}`);
-    void this.broker.delegateAll('device_disconnected');
   }
 
   // ------------------------------------------------------------------
@@ -394,15 +724,15 @@ export class DeviceBridge {
   // Device actions
   // ------------------------------------------------------------------
 
-  handleDeviceApproval(message) {
-    if (!this.server.isConnected()) return;
+  handleDeviceApproval(client, message) {
+    if (!client || client !== this.currentClient || !client.isConnected?.()) return;
     if (typeof message.id !== 'string' || message.id.length === 0 || message.id.length > 96) {
-      this.server.send({ v: PROTOCOL_VERSION, type: 'error', code: 'invalid_approval', message: 'approval id is missing or invalid' });
+      client.send({ v: PROTOCOL_VERSION, type: 'error', code: 'invalid_approval', message: 'approval id is missing or invalid' });
       return;
     }
     const result = this.broker.handleDeviceDecision(message.id, message.decision);
     if (!result.ok) {
-      this.server.send({
+      client.send({
         v: PROTOCOL_VERSION,
         type: 'error',
         code: result.code,
@@ -411,15 +741,15 @@ export class DeviceBridge {
     }
   }
 
-  handleDeviceStop(message) {
-    if (!this.server.isConnected()) return;
+  handleDeviceStop(client, message) {
+    if (!client || client !== this.currentClient || !client.isConnected?.()) return;
     const requestId = typeof message.requestId === 'string'
       ? message.requestId
       : typeof message.requestId === 'number' && Number.isFinite(message.requestId)
         ? String(message.requestId)
         : '';
     const ack = (ok, code) => {
-      this.server.send({
+      client.send({
         v: PROTOCOL_VERSION,
         type: 'ack',
         for: 'stop',
@@ -502,9 +832,33 @@ export class DeviceBridge {
   // Local administration
   // ------------------------------------------------------------------
 
+  discoverable(device) {
+    return {
+      deviceId: device.deviceId,
+      deviceName: device.deviceName,
+      host: device.host,
+      tcpPort: device.tcpPort,
+      paired: device.paired,
+      pairingOpen: device.pairingOpen,
+      seenAt: device.seenAt,
+    };
+  }
+
   adminState() {
     const view = this.mirror.getView();
     const pairing = this.pairing.status();
+    const localPaired = pairing.paired;
+    const canStartPairing = !localPaired && !this.pairingInProgress;
+    const discovered = this.discovered
+      .map((device) => ({
+        ...this.discoverable(device),
+        canPair: Boolean(canStartPairing && !device.paired && device.pairingOpen),
+        isLocalDevice: Boolean(localPaired && device.deviceId === pairing.device.id),
+      }))
+      .sort((left, right) => {
+        if (left.canPair !== right.canPair) return left.canPair ? -1 : 1;
+        return left.deviceName.localeCompare(right.deviceName);
+      });
     return {
       session: view.session,
       runState: view.runState,
@@ -513,21 +867,22 @@ export class DeviceBridge {
         sessionId: typeof this.mirror.focusSessionId === 'string' ? this.mirror.focusSessionId : null,
       },
       device: {
-        paired: pairing.paired,
+        paired: localPaired,
         info: pairing.device,
-        connected: this.server.isConnected(),
+        connected: this.isDeviceConnected(),
+        status: this.connectionStatus,
+        needsRepair: this.needsRepair,
+        error: this.connectionError,
       },
-      pairing: pairing.pairing,
+      discovered,
+      discovery: {
+        lastScanAt: this.lastDiscoveryAt,
+        error: this.discoveryError,
+      },
+      pairingInProgress: this.publicPairingJob(this.pairingInProgress),
+      lastPairError: this.lastPairError,
+      autoReconnect: this.autoReconnect,
+      pcName: this.pcName,
     };
-  }
-
-  revokeDevice() {
-    this.pairing.revoke();
-    this.server.dropActive('admin_revoked');
-    try {
-      this.pairing.createPairingCode();
-    } catch (error) {
-      this.log.warn?.(`cannot create a new pairing code after revoke: ${String(error?.message ?? error)}`);
-    }
   }
 }

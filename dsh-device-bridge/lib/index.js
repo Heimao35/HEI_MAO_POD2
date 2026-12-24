@@ -12,12 +12,12 @@ function createLog() {
   };
 }
 
-function readPort(log, name, fallback) {
+function readPort(log, name, fallback, { allowZero = true } = {}) {
   const raw = process.env[name];
   if (raw === undefined || raw === '') return fallback;
   const value = Number(raw);
-  if (!Number.isInteger(value) || value < 0 || value > 65535) {
-    log.warn?.(`${name}="${raw}" is not a port; using ${fallback}`);
+  if (!Number.isInteger(value) || value < (allowZero ? 0 : 1) || value > 65535) {
+    log.warn?.(`${name}="${raw}" is not a valid port; using ${fallback}`);
     return fallback;
   }
   return value;
@@ -42,23 +42,26 @@ function resolveDataDir(log) {
  * that it runs before DSH's browser approval forwarder. It only takes over a
  * request while a device is authenticated and the request belongs to the
  * mirrored root session; otherwise it returns `next()` unchanged.
+ *
+ * Protocol v3: this PC is the TCP client. It discovers devices on UDP, opens
+ * the device's TCP listener, asks the device to confirm a new pairing, and
+ * reconnects automatically with the saved token.
  */
 export function apply(ctx) {
   const log = createLog();
-  const host = process.env.DSH_DEVICE_BRIDGE_HOST?.trim() || '0.0.0.0';
-  const port = readPort(log, 'DSH_DEVICE_BRIDGE_PORT', 47_321);
+  const discoveryPort = readPort(log, 'DSH_DEVICE_BRIDGE_DISCOVERY_PORT', 47_320, { allowZero: false });
   const adminPort = readPort(log, 'DSH_DEVICE_BRIDGE_ADMIN_PORT', 47_322);
   const dataDir = resolveDataDir(log);
+  const pcName = process.env.DSH_DEVICE_BRIDGE_PC_NAME?.trim() || os.hostname();
 
   let bridge;
   try {
     bridge = new DeviceBridge({
       ctx,
       dataDir,
-      host,
-      port,
+      discoveryPort,
       adminPort,
-      serverName: os.hostname(),
+      pcName,
       log,
     });
   } catch (error) {

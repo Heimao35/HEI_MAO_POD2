@@ -1,7 +1,7 @@
 {
   "name": "dsh-device-bridge",
-  "version": "0.3.0",
-  "description": "Simple unencrypted LAN bridge for mirroring the DeepSeek Harness session focused in the desktop UI, with one-time approval and current-turn cancellation.",
+  "version": "0.4.0",
+  "description": "Simple unencrypted LAN bridge where the PC discovers and connects to a listening display device, mirroring the DSH-focused session with on-device pairing, one-time approval and current-turn cancellation.",
   "license": "MIT",
   "private": true,
   "type": "module",

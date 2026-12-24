@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { isIPv4 } from 'node:net';
 import os from 'node:os';
 
 function lanAddresses() {
@@ -44,38 +45,56 @@ h1 { font-size: 22px; margin: 0 0 4px; font-weight: 600; }
 .row:last-child { border-bottom: 0; }
 .label { color: #8f98a6; }
 .value { text-align: right; overflow-wrap: anywhere; }
-.code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 22px; letter-spacing: 1px; color: #fff; margin: 8px 0; }
+.device-list { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+.device-item { border: 1px solid #2b3039; border-radius: 10px; padding: 12px; background: #15181d; }
+.device-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.device-name { font-weight: 600; overflow-wrap: anywhere; }
+.device-meta { color: #8f98a6; font-size: 12px; margin-top: 4px; line-height: 1.45; overflow-wrap: anywhere; }
+.device-note { color: #ffd7a8; font-size: 12px; margin-top: 6px; }
+.badge { color: #9cd67a; font-size: 12px; white-space: nowrap; }
+.badge.warn { color: #ffd7a8; }
+.badge.bad { color: #ffb4ab; }
 button { background: #e8eaed; color: #111317; border: 0; border-radius: 8px; padding: 9px 13px; font-weight: 600; cursor: pointer; margin: 8px 8px 0 0; }
 button:disabled { opacity: .4; cursor: default; }
 button.danger { background: #f2b8b5; }
-.error { color: #ffb4ab; min-height: 20px; margin-top: 12px; }
-.ok { color: #9cd67a; }
-.muted { color: #8f98a6; }
+button.small { padding: 6px 10px; margin: 8px 0 0; font-size: 12px; }
+.error { color: #ffb4ab; min-height: 20px; margin-top: 12px; line-height: 1.5; }
+.muted { color: #8f98a6; line-height: 1.5; }
+.manual { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.manual input { background: #111317; color: #e8eaed; border: 1px solid #3a404b; border-radius: 8px; padding: 8px 10px; min-width: 220px; flex: 1; }
+.manual button { margin: 0; }
+.hint { color: #8f98a6; font-size: 12px; margin-top: 8px; line-height: 1.45; }
 </style>
 </head>
 <body>
 <main>
   <h1>DSH Device Bridge</h1>
-  <div class="sub">简单模式：局域网设备的显示数据与审批入口</div>
-  <div class="warning">未加密连接：本插件使用明文 TCP，没有 TLS、证书或防篡改校验。仅用于受信任的家庭局域网，不要通过路由器把 47321 端口转发到互联网。任何能访问该端口的人都能看到会话内容，并可能伪造审批或停止请求。</div>
+  <div class="sub">简单模式：电脑搜索设备、发起配对并自动重连</div>
+  <div class="warning">未加密连接：本插件不开 TLS，也不安装证书。设备在 DSH 监控模式下监听 UDP 47320（发现）和 TCP 47321（连接）；所有会话内容和审批决定都明文传输。配对弹窗由设备屏幕上的用户确认，不能作为安全边界。仅用于受信任的家庭局域网，不要把设备的 47321 端口转发到互联网。</div>
   <div class="cards">
     <section class="card">
       <h2>当前镜像会话</h2>
       <div id="session"></div>
     </section>
     <section class="card">
-      <h2>设备连接</h2>
+      <h2>已配对设备</h2>
       <div id="device"></div>
+      <button id="revoke" class="danger" disabled>删除本机配对</button>
     </section>
     <section class="card">
-      <h2>配对</h2>
-      <div id="pairing"></div>
-      <button id="new-code">生成新的配对码</button>
-      <button id="revoke" class="danger">撤销设备并重新生成配对码</button>
+      <h2>搜索设备</h2>
+      <div id="discovery"></div>
+      <div id="devices"></div>
+      <button id="search">搜索设备</button>
+      <div class="manual">
+        <input id="manual-host" type="text" inputmode="decimal" placeholder="设备 IP，例如 192.168.1.50">
+        <button id="probe">按 IP 搜索</button>
+      </div>
+      <div class="hint">如果广播搜索找不到设备，可在设备屏幕上查看 IP 后按 IP 搜索；设备仍需处于 DSH 监控模式并允许被搜索。</div>
     </section>
     <section class="card">
-      <h2>连接地址</h2>
-      <div id="server"></div>
+      <h2>电脑信息</h2>
+      <div id="computer"></div>
     </section>
   </div>
   <div id="message" class="error"></div>
@@ -83,6 +102,9 @@ button.danger { background: #f2b8b5; }
 <script>
 const adminToken = ${JSON.stringify(token)};
 const $ = (id) => document.getElementById(id);
+let lastState = null;
+let searching = false;
+let autoSearchDone = false;
 function row(label, value) {
   const wrap = document.createElement('div');
   wrap.className = 'row';
@@ -95,7 +117,126 @@ function row(label, value) {
   wrap.append(left, right);
   return wrap;
 }
+function statusLabel(status) {
+  switch (status) {
+    case 'connected': return '已连接';
+    case 'searching': return '搜索设备中（自动重连）';
+    case 'connecting': return '正在连接';
+    case 'pairing': return '正在配对';
+    case 'needs_repair': return '需要重新配对';
+    case 'unpaired': return '未配对';
+    default: return String(status || '—');
+  }
+}
+function formatTime(value) {
+  if (!value) return '—';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString();
+}
+function renderDevice(device) {
+  $('device').replaceChildren();
+  if (device.paired) {
+    $('device').append(row('名称', device.info.name));
+    $('device').append(row('设备 ID', device.info.id));
+    $('device').append(row('地址', device.info.host + ':' + device.info.port));
+    $('device').append(row('状态', statusLabel(device.status)));
+    $('device').append(row('配对时间', formatTime(device.info.pairedAt)));
+    if (device.needsRepair) {
+      $('device').append(row('处理', '请先在设备上解除配对，再删除本机配对并重新配对'));
+    }
+  } else {
+    $('device').append(row('状态', '尚未配对'));
+    $('device').append(row('提示', '设备进入 DSH 监控模式后，点击“搜索设备”'));
+  }
+  $('revoke').disabled = !device.paired || !!lastState?.pairingInProgress;
+}
+function renderDeviceList(state) {
+  $('discovery').replaceChildren();
+  $('discovery').append(row('本机名称', state.pcName));
+  $('discovery').append(row('发现端口', 'UDP ' + state.network.discoveryPort));
+  $('discovery').append(row('上次搜索', formatTime(state.discovery.lastScanAt)));
+  $('devices').replaceChildren();
+  if (state.pairingInProgress) {
+    const wait = document.createElement('div');
+    wait.className = 'muted';
+    wait.textContent = '等待设备 ' + state.pairingInProgress.deviceName + ' 屏幕上的配对确认……';
+    $('devices').append(wait);
+    return;
+  }
+  if (!state.discovered || state.discovered.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'muted';
+    empty.textContent = state.device.paired
+      ? '未发现已配对设备。请确认设备已连接 Wi-Fi 并进入 DSH 监控模式。'
+      : '没有发现设备。请确认设备已连接 Wi-Fi 并进入 DSH 监控模式，然后点击“搜索设备”。';
+    $('devices').append(empty);
+    return;
+  }
+  const list = document.createElement('div');
+  list.className = 'device-list';
+  for (const device of state.discovered) {
+    const item = document.createElement('div');
+    item.className = 'device-item';
+    const head = document.createElement('div');
+    head.className = 'device-head';
+    const name = document.createElement('div');
+    name.className = 'device-name';
+    name.textContent = device.deviceName;
+    const badge = document.createElement('span');
+    if (device.isLocalDevice && device.paired) {
+      badge.className = 'badge';
+      badge.textContent = '本机已配对';
+    } else if (device.isLocalDevice && !device.paired) {
+      badge.className = 'badge bad';
+      badge.textContent = '本机记录已失效';
+    } else if (device.paired) {
+      badge.className = 'badge bad';
+      badge.textContent = '已被其他电脑配对';
+    } else if (device.pairingOpen) {
+      badge.className = 'badge';
+      badge.textContent = '可配对';
+    } else {
+      badge.className = 'badge warn';
+      badge.textContent = '暂不可配对';
+    }
+    head.append(name, badge);
+    const meta = document.createElement('div');
+    meta.className = 'device-meta';
+    meta.textContent = device.host + ':' + device.tcpPort + ' · ' + device.deviceId;
+    item.append(head, meta);
+    if (!device.paired && !device.pairingOpen) {
+      const note = document.createElement('div');
+      note.className = 'device-note';
+      note.textContent = '设备当前未显示可配对确认（可能不在 DSH 监控页面或已经熄屏）。';
+      item.append(note);
+    } else if (device.pairingOpen && state.pairingInProgress) {
+      const note = document.createElement('div');
+      note.className = 'device-note';
+      note.textContent = '等待设备确认另一个配对请求。';
+      item.append(note);
+    }
+    if (device.canPair) {
+      const pair = document.createElement('button');
+      pair.className = 'small';
+      pair.textContent = '配对';
+      pair.addEventListener('click', async () => {
+        pair.disabled = true;
+        try {
+          const next = await api('api/pair', { method: 'POST', body: JSON.stringify({ deviceId: device.deviceId }) });
+          lastState = next;
+          render(next);
+        } catch (error) {
+          $('message').textContent = String(error.message || error);
+        }
+      });
+      item.append(pair);
+    }
+    list.append(item);
+  }
+  $('devices').append(list);
+}
 function render(state) {
+  lastState = state;
   $('session').replaceChildren();
   if (state.session) {
     $('session').append(row('标题', state.session.title));
@@ -107,30 +248,26 @@ function render(state) {
   $('session').append(row('选择来源', focusKnown
     ? (state.focus.sessionId ? 'DSH 界面当前选中的会话' : 'DSH 界面未选中会话')
     : '尚无 DSH 界面报告（回退选择）'));
-  $('device').replaceChildren();
-  $('device').append(row('已配对', state.device.paired ? state.device.info?.name : '否'));
-  $('device').append(row('在线', state.device.connected ? '是' : '否'));
-  if (state.device.connected) {
-    $('device').append(row('设备 ID', state.device.info?.id));
-    $('device').append(row('审批接管', '设备在线时由设备审批；电脑端弹窗被抑制'));
-  }
-  $('pairing').replaceChildren();
-  if (state.pairing) {
-    const code = document.createElement('div');
-    code.className = 'code';
-    code.textContent = state.pairing.code;
-    $('pairing').append(code);
-    $('pairing').append(row('有效期至', new Date(state.pairing.expiresAt).toLocaleString()));
-  } else {
-    $('pairing').append(row('一次性配对码', state.device.paired ? '设备已配对' : '无有效配对码'));
-  }
-  $('new-code').disabled = state.device.paired;
-  $('revoke').disabled = !state.device.paired;
-  $('server').replaceChildren();
-  $('server').append(row('监听端口', state.network.port));
-  $('server').append(row('局域网地址', state.network.addresses.length ? state.network.addresses.join(', ') : '未发现非回环 IPv4 地址'));
-  $('server').append(row('传输', 'TCP · 明文 · 无证书'));
-  if (state.serverError) $('message').textContent = '设备服务器未启动：' + state.serverError;
+  renderDevice(state.device);
+  renderDeviceList(state);
+  $('computer').replaceChildren();
+  $('computer').append(row('本机名称', state.pcName));
+  $('computer').append(row('局域网地址', state.network.addresses.length ? state.network.addresses.join(', ') : '未发现非回环 IPv4 地址'));
+  $('computer').append(row('发现端口', 'UDP ' + state.network.discoveryPort));
+  $('computer').append(row('连接方式', '电脑主动连接设备；本机不监听设备端口'));
+  $('search').disabled = searching || !!state.pairingInProgress;
+  $('search').textContent = searching ? '搜索中…' : '搜索设备';
+  $('probe').disabled = searching || !!state.pairingInProgress;
+  $('manual-host').disabled = searching || !!state.pairingInProgress;
+
+  const notes = [];
+  if (state.device.error) notes.push('设备连接：' + state.device.error);
+  if (state.device.needsRepair) notes.push('本机配对已失效：请先在设备上解除配对，再删除本机配对并重新配对。');
+  if (state.lastPairError) notes.push('上次配对失败：' + state.lastPairError);
+  if (state.discovery.error) notes.push('搜索失败：' + state.discovery.error);
+  if (state.pairingInProgress) notes.push('请在设备屏幕上点击“同意”完成配对。');
+  if (searching) notes.push('正在搜索局域网设备……');
+  $('message').textContent = notes.join(' ');
 }
 async function api(path, options) {
   const response = await fetch(path, {
@@ -149,22 +286,53 @@ async function api(path, options) {
 async function refresh() {
   try {
     const state = await api('api/state');
-    $('message').textContent = '';
+    render(state);
+    return state;
+  } catch (error) {
+    $('message').textContent = String(error.message || error);
+    return null;
+  }
+}
+async function search(host) {
+  if (searching) return;
+  searching = true;
+  if (lastState) render(lastState);
+  try {
+    const body = host ? JSON.stringify({ host }) : '{}';
+    const state = await api('api/discover', { method: 'POST', body });
+    searching = false;
+    render(state);
+  } catch (error) {
+    searching = false;
+    if (lastState) render(lastState);
+    $('message').textContent = String(error.message || error);
+  }
+}
+$('search').addEventListener('click', () => search());
+$('probe').addEventListener('click', () => {
+  const host = $('manual-host').value.trim();
+  if (!host) {
+    $('message').textContent = '请输入设备 IP。';
+    return;
+  }
+  search(host);
+});
+$('revoke').addEventListener('click', async () => {
+  if (!confirm('删除本机配对不会自动解除设备端的配对。之后需要先在设备上解除配对，才能重新配对。继续？')) return;
+  try {
+    const state = await api('api/revoke', { method: 'POST', body: '{}' });
     render(state);
   } catch (error) {
     $('message').textContent = String(error.message || error);
   }
-}
-$('new-code').addEventListener('click', async () => {
-  try { await api('api/pairing/new', { method: 'POST', body: '{}' }); await refresh(); }
-  catch (error) { $('message').textContent = String(error.message || error); }
 });
-$('revoke').addEventListener('click', async () => {
-  if (!confirm('撤销后，已配对设备会立即断开，需要重新输入新的配对码。继续？')) return;
-  try { await api('api/revoke', { method: 'POST', body: '{}' }); await refresh(); }
-  catch (error) { $('message').textContent = String(error.message || error); }
-});
-refresh();
+(async () => {
+  const state = await refresh();
+  if (!autoSearchDone && state && !state.device.paired && !state.pairingInProgress) {
+    autoSearchDone = true;
+    await search();
+  }
+})();
 setInterval(refresh, 2000);
 </script>
 </body>
@@ -235,6 +403,17 @@ export class AdminServer {
     if (server) await new Promise((resolve) => server.close(() => resolve()));
   }
 
+  async readBody(request) {
+    let bytes = 0;
+    const chunks = [];
+    for await (const chunk of request) {
+      bytes += chunk.length;
+      if (bytes > 8192) throw Object.assign(new Error('request body is too large'), { code: 'too_large' });
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks).toString('utf8');
+  }
+
   async handle(request, response) {
     const base = `/${this.token}`;
     let url;
@@ -283,19 +462,21 @@ export class AdminServer {
       response.end();
       return;
     }
+    let bodyText = '';
     if (request.method === 'POST') {
       const headerToken = request.headers['x-admin-token'];
       if (typeof headerToken !== 'string' || headerToken !== this.token) {
         json(response, 403, { error: 'forbidden' });
         return;
       }
-      let bytes = 0;
-      for await (const chunk of request) {
-        bytes += chunk.length;
-        if (bytes > 8192) {
+      try {
+        bodyText = await this.readBody(request);
+      } catch (error) {
+        if (error?.code === 'too_large') {
           json(response, 413, { error: 'too_large' });
           return;
         }
+        throw error;
       }
     }
     try {
@@ -303,18 +484,53 @@ export class AdminServer {
         json(response, 200, this.state());
         return;
       }
-      if (subpath === 'api/pairing/new' && request.method === 'POST') {
-        if (this.bridge.pairing.device) {
-          json(response, 409, { error: 'already_paired' });
+      if (subpath === 'api/discover' && request.method === 'POST') {
+        let body = {};
+        try {
+          body = bodyText === '' ? {} : JSON.parse(bodyText);
+        } catch {
+          json(response, 400, { error: 'invalid_json' });
           return;
         }
-        this.bridge.pairing.createPairingCode();
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          json(response, 400, { error: 'invalid_body' });
+          return;
+        }
+        if (body.host !== undefined && (typeof body.host !== 'string' || !isIPv4(body.host))) {
+          json(response, 400, { error: 'invalid_host', message: '设备 IP 必须是 IPv4 地址' });
+          return;
+        }
+        await this.bridge.searchDevices(body.host ? { host: body.host } : {});
         json(response, 200, this.state());
         return;
       }
+      if (subpath === 'api/pair' && request.method === 'POST') {
+        let body;
+        try {
+          body = bodyText === '' ? {} : JSON.parse(bodyText);
+        } catch {
+          json(response, 400, { error: 'invalid_json' });
+          return;
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.deviceId !== 'string') {
+          json(response, 400, { error: 'invalid_device_id' });
+          return;
+        }
+        try {
+          const job = this.bridge.startPairing(body.deviceId);
+          json(response, 202, { ...this.state(), pairingInProgress: job });
+        } catch (error) {
+          this.handleBridgeError(response, error);
+        }
+        return;
+      }
       if (subpath === 'api/revoke' && request.method === 'POST') {
-        this.bridge.revokeDevice();
-        json(response, 200, this.state());
+        try {
+          this.bridge.revokeDevice();
+          json(response, 200, this.state());
+        } catch (error) {
+          this.handleBridgeError(response, error);
+        }
         return;
       }
       json(response, 404, { error: 'not_found' });
@@ -324,16 +540,18 @@ export class AdminServer {
     }
   }
 
+  handleBridgeError(response, error) {
+    const code = typeof error?.code === 'string' ? error.code : 'request_failed';
+    const status = code === 'device_not_found' ? 404 : (code === 'closed' ? 503 : 409);
+    json(response, status, { error: code, message: String(error?.message ?? error) });
+  }
+
   state() {
     const state = this.bridge.adminState();
     state.network = {
-      port: this.bridge.server?.actualPort ?? null,
+      discoveryPort: this.bridge.discoveryPort,
       addresses: lanAddresses(),
     };
-    state.serverError = this.bridge.serverError
-      ? String(this.bridge.serverError.message ?? this.bridge.serverError)
-      : null;
     return state;
   }
 }
-
