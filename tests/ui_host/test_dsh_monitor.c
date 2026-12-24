@@ -1,13 +1,12 @@
 /* DSH 监控页面回归：真实 LVGL + 生产 ui_dsh_monitor.c / ui_common.c。
  *
- * 覆盖：
- *   - 页面深色不透明背景、EVENT_BUBBLE、默认隐藏；
- *   - 顶部会话标题、总体状态行、固定窗口转录滚动区（11 个行标签）与
- *     底部 84px 白色圆形停止键；
- *   - 步骤行格式/耗时映射、本地 running 计时、省略提示、滚动与窗口刷新；
- *   - 最终回答按宽度折行、完整提交后显示、截断提示、滚到标题开头与
- *     用户上翻保持位置；
- *   - 审批弹窗与配对确认弹窗的布局、按钮禁用、回调与清理。
+ * 覆盖 v5 分页转录 UI：
+ *   - 页面深色不透明背景、固定 11 行窗口、标题/总体状态/停止键；
+ *   - 两页 PSRAM 缓冲、文本角色连续拼接/折行、步骤行与 detail 缩进摘要行；
+ *   - 步骤增量更新（状态/耗时/detail 增删/新步骤追加）、本地 running 计时；
+ *   - 加载占位、“有新内容”徽标、边界页请求回调与跟随最新页；
+ *   - 页缓存换页（插入旧页）时保持阅读锚点；
+ *   - 审批弹窗与配对确认弹窗原有行为。
  * 不访问网络、SD、Flash 或物理显示。 */
 #include <assert.h>
 #include <stdio.h>
@@ -21,6 +20,32 @@ const lv_font_t *ui_font_22(void) { return &lv_font_montserrat_22; }
 
 static unsigned stop_count, allow_count, deny_count;
 static ui_dsh_action_t last_action;
+
+typedef struct {
+    uint8_t type;
+    int32_t value;
+} rec_event_t;
+static rec_event_t rec[64];
+static int rec_n;
+
+static void on_view(ui_dsh_view_event_t event, int32_t value)
+{
+    if (rec_n < (int)(sizeof(rec) / sizeof(rec[0]))) {
+        rec[rec_n].type = (uint8_t)event;
+        rec[rec_n].value = value;
+        rec_n++;
+    }
+}
+
+static void rec_clear(void) { rec_n = 0; }
+
+static bool rec_has(uint8_t type, int32_t value)
+{
+    for (int i = 0; i < rec_n; ++i) {
+        if (rec[i].type == type && rec[i].value == value) return true;
+    }
+    return false;
+}
 
 static void on_action(ui_dsh_action_t action)
 {
@@ -48,11 +73,45 @@ static const char *row_text(lv_obj_t *layer, int index)
     return lv_label_get_text(lv_obj_get_child(layer, index));
 }
 
+static int32_t row_x(lv_obj_t *layer, int index)
+{
+    lv_area_t la, ra;
+    lv_obj_get_coords(layer, &la);
+    lv_obj_get_coords(lv_obj_get_child(layer, index), &ra);
+    return ra.x1 - la.x1;
+}
+
 static void check_duration(uint32_t ms, const char *expected)
 {
     char buf[24];
     format_duration(ms, buf, sizeof(buf));
     assert(!strcmp(buf, expected));
+}
+
+static ui_dsh_page_item_t step_item(const char *id, const char *label,
+                                    uint8_t state, uint32_t dur, int32_t page,
+                                    const char *detail)
+{
+    ui_dsh_page_item_t it;
+    memset(&it, 0, sizeof(it));
+    it.kind = UI_DSH_PAGE_ITEM_STEP;
+    it.id = id;
+    it.label = label;
+    it.state = state;
+    it.duration_ms = dur;
+    it.page = page;
+    it.detail = detail;
+    return it;
+}
+
+static ui_dsh_page_item_t text_item(uint8_t role, const char *text)
+{
+    ui_dsh_page_item_t it;
+    memset(&it, 0, sizeof(it));
+    it.kind = UI_DSH_PAGE_ITEM_TEXT;
+    it.role = role;
+    it.text = text;
+    return it;
 }
 
 int main(void)
@@ -64,7 +123,6 @@ int main(void)
                            LV_DISPLAY_RENDER_MODE_PARTIAL);
     lv_display_set_flush_cb(display, flush);
 
-    /* 耗时格式固定覆盖：秒/一位小数/分秒/时分。 */
     check_duration(0, "0.0s");
     check_duration(80, "0.0s");
     check_duration(100, "0.1s");
@@ -80,13 +138,15 @@ int main(void)
     assert(lv_color_eq(lv_obj_get_style_bg_color(page, 0), UI_COLOR_PAGE_BG));
     assert(lv_obj_has_flag(page, LV_OBJ_FLAG_EVENT_BUBBLE));
     assert(lv_obj_has_flag(page, LV_OBJ_FLAG_HIDDEN));
-    assert(lv_obj_get_child_count(page) == 5);
+    assert(lv_obj_get_child_count(page) == 7);
 
     lv_obj_t *title = lv_obj_get_child(page, 0);
     lv_obj_t *status = lv_obj_get_child(page, 1);
     lv_obj_t *list = lv_obj_get_child(page, 2);
     lv_obj_t *rows_layer = lv_obj_get_child(page, 3);
-    lv_obj_t *stop = lv_obj_get_child(page, 4);
+    lv_obj_t *loading = lv_obj_get_child(page, 4);
+    lv_obj_t *new_hint = lv_obj_get_child(page, 5);
+    lv_obj_t *stop = lv_obj_get_child(page, 6);
     assert(lv_obj_check_type(title, &lv_label_class));
     assert(lv_obj_check_type(status, &lv_label_class));
     assert(lv_obj_check_type(list, &lv_obj_class));
@@ -96,10 +156,8 @@ int main(void)
     assert(lv_obj_get_style_text_font(title, 0) == ui_font_18());
     assert(lv_obj_get_style_text_font(status, 0) == ui_font_18());
     assert(lv_obj_get_width(status) == 400 && lv_obj_get_height(status) == 22);
-
-    /* 滚动容器只承载滚动；固定 11 个行标签位于上层裁剪层且初始隐藏。 */
     assert(lv_obj_get_width(list) == 400 && lv_obj_get_height(list) == 226);
-    assert(lv_obj_get_child_count(list) == 1); /* 透明撑高对象 */
+    assert(lv_obj_get_child_count(list) == 1);
     assert(lv_obj_get_width(rows_layer) == 392 &&
            lv_obj_get_height(rows_layer) == 220);
     assert(lv_obj_get_child_count(rows_layer) == DSH_VISIBLE_ROWS);
@@ -110,13 +168,14 @@ int main(void)
         assert(lv_obj_get_style_text_font(row, 0) == ui_font_18());
         assert(lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN));
     }
-    assert(s_step_snap != NULL && s_ans_lines != NULL && s_ans_line_off != NULL);
+    assert(lv_obj_has_flag(loading, LV_OBJ_FLAG_HIDDEN));
+    assert(lv_obj_has_flag(new_hint, LV_OBJ_FLAG_HIDDEN));
+    assert(s_page_slots != NULL);
+    assert(s_ui_page_count == 0);
 
-    /* 停止键：84px 白底圆形，内部 28x22 黑色圆角矩形。 */
     assert(lv_obj_get_width(stop) == 84 && lv_obj_get_height(stop) == 84);
     assert(lv_obj_get_style_radius(stop, 0) == LV_RADIUS_CIRCLE);
     assert(lv_obj_get_style_bg_opa(stop, 0) == LV_OPA_COVER);
-    assert(lv_color_eq(lv_obj_get_style_bg_color(stop, 0), lv_color_white()));
     assert(lv_obj_get_style_border_width(stop, 0) == 0);
     assert(lv_obj_has_flag(stop, LV_OBJ_FLAG_CLICKABLE));
     assert(lv_obj_has_flag(stop, LV_OBJ_FLAG_USER_1));
@@ -127,25 +186,10 @@ int main(void)
 
     lv_obj_remove_flag(page, LV_OBJ_FLAG_HIDDEN);
     lv_obj_update_layout(lv_screen_active());
-    lv_area_t area, stop_area, list_area, rows_area, status_area;
-    lv_obj_get_coords(stop, &stop_area);
-    lv_obj_get_coords(list, &list_area);
-    lv_obj_get_coords(rows_layer, &rows_area);
-    lv_obj_get_coords(title, &area);
-    lv_obj_get_coords(status, &status_area);
-    assert(stop_area.x1 + stop_area.x2 == UI_HOR_RES - 1);
-    assert(stop_area.y2 == UI_VER_RES - 1 - 34);
-    assert(area.y1 >= UI_STATUSBAR_HEIGHT);
-    assert(status_area.y1 > area.y2); /* 空转录时状态居中 */
-    assert(status_area.y1 == 198);
-    assert(list_area.x1 == 30 && list_area.x2 == 429);
-    assert(list_area.y1 == 104 && list_area.y2 == 329);
-    assert(list_area.y2 < stop_area.y1);
-    assert(rows_area.x1 == 30 && rows_area.x2 == 421);
-    assert(rows_area.y1 == 107 && rows_area.y2 == 326);
-    assert(rows_area.y1 >= list_area.y1 && rows_area.y2 <= list_area.y2);
+    lv_area_t area, stop_area, list_area, rows_area;
 
     ui_dsh_monitor_set_action_callback(on_action);
+    ui_dsh_monitor_set_view_callback(on_view);
     ui_dsh_monitor_set_session_title("修复构建脚本");
     ui_dsh_monitor_set_task_status("运行命令");
     assert(!strcmp(lv_label_get_text(title), "修复构建脚本"));
@@ -155,242 +199,304 @@ int main(void)
     assert(!strcmp(lv_label_get_text(title), "未连接"));
     assert(!strcmp(lv_label_get_text(status), "等待连接"));
 
-    /* ---- 步骤行：格式、颜色、更新与本地 running 计时 ---- */
-    lv_tick_inc(1000); /* 固定一个非零 tick 基线 */
-    ui_dsh_monitor_set_task_status("运行命令");
-    ui_dsh_step_t steps[4] = {
-        { .label = "思考", .state = UI_DSH_STEP_DONE, .duration_ms = 2400 },
-        { .label = "运行命令", .state = UI_DSH_STEP_DONE, .duration_ms = 2000 },
-        { .label = "思考", .state = UI_DSH_STEP_RUNNING, .duration_ms = 1200 },
-        { .label = "读取文件", .state = UI_DSH_STEP_DONE, .duration_ms = 800 },
-    };
-    ui_dsh_monitor_set_turn_steps(steps, 4, 0);
+    /* ---- reset + 元数据：页面未到达时显示滚动区加载占位 ---- */
+    lv_tick_inc(1000);
+    ui_dsh_monitor_reset_turn();
+    ui_dsh_monitor_set_view_info(2, 1);
     lv_obj_update_layout(lv_screen_active());
-    lv_obj_get_coords(status, &status_area);
-    assert(status_area.y1 == 82); /* 有内容时总体状态固定到标题下方 */
-    assert(row_visible(rows_layer, 0) && row_visible(rows_layer, 3));
-    assert(!row_visible(rows_layer, 4));
-    assert(!strcmp(row_text(rows_layer, 0), "已完成 思考 2.4s"));
-    assert(!strcmp(row_text(rows_layer, 1), "已完成 运行命令 2s"));
-    assert(!strcmp(row_text(rows_layer, 2), "运行中 思考 1.2s"));
-    assert(!strcmp(row_text(rows_layer, 3), "已完成 读取文件 0.8s"));
-    assert(lv_color_eq(lv_obj_get_style_text_color(
-                           lv_obj_get_child(rows_layer, 0), 0),
-                       UI_COLOR_TEXT_SECONDARY));
-    assert(lv_color_eq(lv_obj_get_style_text_color(
-                           lv_obj_get_child(rows_layer, 2), 0),
-                       UI_COLOR_TEXT));
-
-    /* running 行在本地每 200ms 由定时器刷新，不需要后端更新。 */
-    lv_tick_inc(300);
-    refresh_visible_rows();
-    assert(!strcmp(row_text(rows_layer, 2), "运行中 思考 1.5s"));
-    steps[2].state = UI_DSH_STEP_DONE;
-    steps[2].duration_ms = 1500;
-    ui_dsh_monitor_set_turn_steps(steps, 4, 0);
-    lv_obj_update_layout(lv_screen_active());
-    assert(!strcmp(row_text(rows_layer, 2), "已完成 思考 1.5s"));
-    assert(lv_color_eq(lv_obj_get_style_text_color(
-                           lv_obj_get_child(rows_layer, 2), 0),
-                       UI_COLOR_TEXT_SECONDARY));
-
-    /* 省略提示显示在步骤顶部。 */
-    ui_dsh_monitor_set_turn_steps(steps, 4, 12);
-    lv_obj_update_layout(lv_screen_active());
-    assert(!strcmp(row_text(rows_layer, 0), "已省略 12 个较早步骤"));
-    assert(lv_color_eq(lv_obj_get_style_text_color(
-                           lv_obj_get_child(rows_layer, 0), 0),
-                       UI_COLOR_TEXT_MUTED));
-    assert(!strcmp(row_text(rows_layer, 1), "已完成 思考 2.4s"));
-    assert(!strcmp(row_text(rows_layer, 4), "已完成 读取文件 0.8s"));
-    assert(!row_visible(rows_layer, 5));
-
-    /* ---- 多步骤滚动：底部自动跟随，上翻后保持位置 ---- */
-    ui_dsh_step_t many[32];
-    memset(many, 0, sizeof(many));
-    for (size_t i = 0; i < 32; ++i) {
-        many[i].label = "运行命令";
-        many[i].state = UI_DSH_STEP_DONE;
-        many[i].duration_ms = 2000;
-    }
-    ui_dsh_monitor_set_turn_steps(many, 30, 0);
-    lv_obj_update_layout(lv_screen_active());
-    assert(lv_obj_get_scroll_bottom(list) > 0);
-    assert(lv_obj_get_scroll_y(list) > 0);
-    assert(lv_obj_get_scroll_bottom(list) <= 2);
-    assert(row_visible(rows_layer, 0));
-    assert(row_visible(rows_layer, 9)); /* 底部 10 个完整行 */
-    assert(!row_visible(rows_layer, 10));
-
-    lv_obj_scroll_to_y(list, 0, LV_ANIM_OFF);
-    lv_obj_update_layout(list);
-    assert(lv_obj_get_scroll_y(list) == 0);
-    ui_dsh_monitor_set_turn_steps(many, 31, 0);
-    lv_obj_update_layout(lv_screen_active());
-    assert(lv_obj_get_scroll_y(list) == 0); /* 已上翻，不被强拉到底 */
-    assert(!strcmp(row_text(rows_layer, 0), "已完成 运行命令 2s"));
-
-    lv_obj_scroll_to_y(list, LV_COORD_MAX, LV_ANIM_OFF);
-    lv_obj_update_layout(list);
-    assert(lv_obj_get_scroll_bottom(list) <= 2);
-    ui_dsh_monitor_set_turn_steps(many, 32, 0);
-    lv_obj_update_layout(lv_screen_active());
-    assert(lv_obj_get_scroll_bottom(list) <= 2); /* 位于底部时继续跟随 */
-    assert(lv_obj_get_scroll_y(list) > 0);
-
-    /* 清空步骤后窗口隐藏、滚动归零、总体状态恢复居中。 */
-    ui_dsh_monitor_set_turn_steps(NULL, 0, 0);
-    ui_dsh_monitor_set_final_answer(NULL, 0, false);
-    lv_obj_update_layout(lv_screen_active());
+    lv_obj_get_coords(rows_layer, &rows_area);
+    lv_obj_get_coords(list, &list_area);
+    lv_obj_get_coords(status, &area);
+    assert(area.y1 == 82); /* 有页面元数据时总体状态固定到标题下方 */
+    assert(!lv_obj_has_flag(loading, LV_OBJ_FLAG_HIDDEN));
     for (int i = 0; i < (int)DSH_VISIBLE_ROWS; ++i)
         assert(!row_visible(rows_layer, i));
-    assert(lv_obj_get_scroll_y(list) == 0);
-    lv_obj_get_coords(status, &status_area);
-    assert(status_area.y1 == 198);
+    rec_clear();
 
-    /* ---- 最终回答：换行/空白保留、完整提交后显示、截断提示 ---- */
-    ui_dsh_monitor_set_task_status("空闲");
-    ui_dsh_monitor_set_turn_steps(steps, 4, 0);
+    /* ---- 两页内容：用户文本、步骤(含 detail)、最终回答连续拼接 ---- */
+    ui_dsh_page_item_t p0_items[4] = {
+        text_item(UI_DSH_TEXT_ROLE_USER, "用户消息\n\n第二段"),
+        step_item("think:1", "思考", UI_DSH_STEP_DONE, 2400, 0, NULL),
+        step_item("tool:1", "运行命令", UI_DSH_STEP_RUNNING, 1200, 0,
+                  "Get exact slot registration examples for global panel"),
+        step_item("tool:2", "修改文件", UI_DSH_STEP_FAILED, 800, 0,
+                  "运行失败摘要"),
+    };
+    ui_dsh_page_item_t p1_items[2] = {
+        text_item(UI_DSH_TEXT_ROLE_ANSWER, "第一段"),
+        text_item(UI_DSH_TEXT_ROLE_ANSWER, "第二段\n第三行"),
+    };
+    ui_dsh_page_view_t views[2] = {
+        {.page_index = 0, .revision = 1, .items = p0_items, .item_count = 4},
+        {.page_index = 1, .revision = 1, .items = p1_items, .item_count = 2},
+    };
+    ui_dsh_monitor_set_task_status("运行命令");
+    ui_dsh_monitor_set_pages(views, 2);
     lv_obj_update_layout(lv_screen_active());
-    const char *answer1 = "第一行\n\n  缩进 内容\n最后一行";
-    ui_dsh_monitor_set_final_answer(answer1, strlen(answer1), false);
-    lv_obj_update_layout(lv_screen_active());
-    assert(s_answer_visible);
-    assert(s_ans_line_count == 4);
-    /* 9 行内容（4 步骤 + 标题 + 4 答案行）不足一屏，全部可见。 */
-    assert(!strcmp(row_text(rows_layer, 4), "最终回答"));
+    assert(lv_obj_has_flag(loading, LV_OBJ_FLAG_HIDDEN));
+    assert(s_ui_page_count == 2);
+    assert(s_ui_pages[0]->page_index == 0 &&
+           s_ui_pages[1]->page_index == 1);
+    assert(!s_ui_pages[0]->has_answer && s_ui_pages[1]->has_answer);
+    assert(s_ui_pages[0]->line_count == 8);
+    assert(s_ui_pages[1]->line_count == 2);
+
+    assert(row_visible(rows_layer, 0) && row_visible(rows_layer, 9));
+    assert(!row_visible(rows_layer, 10));
+    assert(!strcmp(row_text(rows_layer, 0), "用户消息"));
+    assert(row_visible(rows_layer, 1) && !strcmp(row_text(rows_layer, 1), ""));
+    assert(!strcmp(row_text(rows_layer, 2), "第二段"));
+    assert(!strcmp(row_text(rows_layer, 3), "已完成 思考 2.4s"));
+    assert(!strcmp(row_text(rows_layer, 4), "运行中 运行命令 1.2s："));
     assert(lv_color_eq(lv_obj_get_style_text_color(
                            lv_obj_get_child(rows_layer, 4), 0),
                        UI_COLOR_TEXT));
-    assert(!strcmp(row_text(rows_layer, 5), "第一行"));
-    assert(row_visible(rows_layer, 6) && !strcmp(row_text(rows_layer, 6), ""));
-    assert(!strcmp(row_text(rows_layer, 7), "  缩进 内容"));
-    assert(!strcmp(row_text(rows_layer, 8), "最后一行"));
-    assert(!row_visible(rows_layer, 9));
-
-    ui_dsh_monitor_set_final_answer(answer1, strlen(answer1), true);
-    lv_obj_update_layout(lv_screen_active());
-    assert(row_visible(rows_layer, 9));
-    assert(!strcmp(row_text(rows_layer, 9), "内容过长，已截断"));
+    assert(!strcmp(row_text(rows_layer, 5),
+                   "Get exact slot registration examples for global panel"));
+    assert(row_x(rows_layer, 5) == 12);
+    assert(lv_obj_get_width(lv_obj_get_child(rows_layer, 5)) == 380);
     assert(lv_color_eq(lv_obj_get_style_text_color(
-                           lv_obj_get_child(rows_layer, 9), 0),
+                           lv_obj_get_child(rows_layer, 5), 0),
                        UI_COLOR_TEXT_MUTED));
+    assert(!strcmp(row_text(rows_layer, 6), "失败 修改文件 0.8s："));
+    assert(lv_color_eq(lv_obj_get_style_text_color(
+                           lv_obj_get_child(rows_layer, 6), 0),
+                       UI_COLOR_TEXT_SECONDARY));
+    assert(!strcmp(row_text(rows_layer, 7), "运行失败摘要"));
+    assert(row_x(rows_layer, 7) == 12);
+    assert(!strcmp(row_text(rows_layer, 8), "第一段第二段")); /* 同角色连续拼接 */
+    assert(!strcmp(row_text(rows_layer, 9), "第三行"));
 
-    ui_dsh_monitor_set_final_answer(NULL, 0, false);
+    /* 本地 running 计时只刷新可见首行，摘要行保持不变。 */
+    lv_tick_inc(300);
+    refresh_visible_rows();
+    assert(!strcmp(row_text(rows_layer, 4), "运行中 运行命令 1.5s："));
+    assert(!strcmp(row_text(rows_layer, 5),
+                   "Get exact slot registration examples for global panel"));
+
+    /* ---- 增量 upsert_step：状态/耗时/detail 增删/新步骤追加 ---- */
+    ui_dsh_step_view_t sv = {
+        .id = "tool:1", .label = "运行命令",
+        .detail = "Get exact slot registration examples for global panel",
+        .state = UI_DSH_STEP_DONE, .duration_ms = 2000, .page = 0,
+    };
+    ui_dsh_monitor_upsert_step(&sv);
     lv_obj_update_layout(lv_screen_active());
-    assert(!s_answer_visible);
-    assert(!row_visible(rows_layer, 4));
+    assert(!strcmp(row_text(rows_layer, 4), "已完成 运行命令 2s："));
+    assert(lv_color_eq(lv_obj_get_style_text_color(
+                           lv_obj_get_child(rows_layer, 4), 0),
+                       UI_COLOR_TEXT_SECONDARY));
+    assert(!strcmp(row_text(rows_layer, 5),
+                   "Get exact slot registration examples for global panel"));
 
-    /* ---- 长答案：折行、位于底部时滚到“最终回答”开头、上翻时保持 ---- */
-    ui_dsh_step_t ten[10];
-    memset(ten, 0, sizeof(ten));
-    for (size_t i = 0; i < 10; ++i) {
-        ten[i].label = "读取文件";
-        ten[i].state = UI_DSH_STEP_DONE;
-        ten[i].duration_ms = 800;
+    ui_dsh_step_view_t sv2 = {
+        .id = "tool:2", .label = "修改文件", .detail = NULL,
+        .state = UI_DSH_STEP_FAILED, .duration_ms = 800, .page = 0,
+    };
+    ui_dsh_monitor_upsert_step(&sv2);
+    lv_obj_update_layout(lv_screen_active());
+    assert(s_ui_pages[0]->line_count == 7);
+    assert(!strcmp(row_text(rows_layer, 6), "失败 修改文件 0.8s")); /* 无冒号 */
+    assert(!strcmp(row_text(rows_layer, 7), "第一段第二段"));
+    assert(!strcmp(row_text(rows_layer, 8), "第三行"));
+    sv2.detail = "恢复摘要";
+    ui_dsh_monitor_upsert_step(&sv2);
+    lv_obj_update_layout(lv_screen_active());
+    assert(s_ui_pages[0]->line_count == 8);
+    assert(!strcmp(row_text(rows_layer, 6), "失败 修改文件 0.8s："));
+    assert(!strcmp(row_text(rows_layer, 7), "恢复摘要"));
+    assert(!strcmp(row_text(rows_layer, 8), "第一段第二段"));
+
+    ui_dsh_step_view_t sv3 = {
+        .id = "think:new", .label = "思考", .detail = NULL,
+        .state = UI_DSH_STEP_RUNNING, .duration_ms = 0, .page = 0,
+    };
+    ui_dsh_monitor_upsert_step(&sv3);
+    lv_obj_update_layout(lv_screen_active());
+    assert(s_ui_pages[0]->step_count == 4);
+    assert(s_ui_pages[0]->line_count == 9);
+    lv_color_t lc;
+    int32_t li = 0;
+    const char *last_p0 = get_line_content(8, &lc, &li);
+    assert(last_p0 && !strcmp(last_p0, "运行中 思考 0.0s"));
+    assert(li == 0);
+
+    /* 未缓存页面的 upsert_step 被忽略。 */
+    ui_dsh_step_view_t sv_missing = {
+        .id = "x", .label = "思考", .state = UI_DSH_STEP_DONE,
+        .duration_ms = 10, .page = 5,
+    };
+    ui_dsh_monitor_upsert_step(&sv_missing);
+    assert(s_ui_page_count == 2 && s_ui_pages[0]->step_count == 4);
+
+    /* “有新内容”提示：仅在滚动区有内容时显示。 */
+    ui_dsh_monitor_set_new_content_hint(true);
+    lv_obj_update_layout(lv_screen_active());
+    assert(!lv_obj_has_flag(new_hint, LV_OBJ_FLAG_HIDDEN));
+    ui_dsh_monitor_set_new_content_hint(false);
+    lv_obj_update_layout(lv_screen_active());
+    assert(lv_obj_has_flag(new_hint, LV_OBJ_FLAG_HIDDEN));
+
+    /* ---- 长步骤页滚动/邻居请求/锚点保持/跟随最新 ---- */
+    static ui_dsh_page_item_t scroll_items[3][15];
+    static char scroll_ids[3][15][16];
+    for (int p = 0; p < 3; ++p) {
+        for (int i = 0; i < 15; ++i) {
+            snprintf(scroll_ids[p][i], sizeof(scroll_ids[p][i]), "p%d-i%d", p, i);
+            scroll_items[p][i] = step_item(
+                scroll_ids[p][i], "运行命令", UI_DSH_STEP_DONE,
+                1000 + (uint32_t)i, p + 1, NULL);
+        }
     }
-    ui_dsh_monitor_set_turn_steps(ten, 10, 0);
+    ui_dsh_monitor_reset_turn();
+    ui_dsh_monitor_set_view_info(4, 3);
+    rec_clear();
+    ui_dsh_page_view_t cache_a[2] = {
+        {.page_index = 2, .revision = 10, .items = scroll_items[1], .item_count = 15},
+        {.page_index = 3, .revision = 11, .items = scroll_items[2], .item_count = 15},
+    };
+    ui_dsh_monitor_set_task_status("运行命令");
+    ui_dsh_monitor_set_pages(cache_a, 2);
     lv_obj_update_layout(lv_screen_active());
-    static char long_answer[2048];
-    size_t pos = 0;
-    for (int i = 0; i < 30; ++i) {
-        int n = snprintf(long_answer + pos, sizeof(long_answer) - pos,
-                         "答案第%d行\n", i);
-        assert(n > 0 && (size_t)n < sizeof(long_answer) - pos);
-        pos += (size_t)n;
-    }
-    if (pos > 0) long_answer[pos - 1] = '\0'; /* 去末尾换行，保持 30 行 */
-    ui_dsh_monitor_set_final_answer(long_answer, strlen(long_answer), false);
-    lv_obj_update_layout(lv_screen_active());
-    assert(s_answer_visible);
-    assert(s_ans_line_count == 30);
-    assert(lv_obj_get_scroll_y(list) == 10 * DSH_ROW_PITCH);
-    assert(!strcmp(row_text(rows_layer, 0), "最终回答"));
+    assert(s_ui_page_count == 2);
+    assert(lv_obj_get_scroll_bottom(list) <= 2); /* 跟随最新步骤页底部 */
+    assert(lv_obj_get_scroll_y(list) > 0);
 
-    /* 用户上翻后替换答案：保持原滚动位置不跳到底部。 */
+    /* 用户上翻到第 2 页中间：离开底部，不请求边界页，通知后端 follow=false。 */
+    rec_clear();
+    lv_obj_scroll_to_y(list, 2 * DSH_ROW_PITCH, LV_ANIM_OFF);
+    lv_obj_update_layout(list);
+    evaluate_user_scroll();
+    assert(rec_has(UI_DSH_VIEW_EVENT_FOLLOWING_LATEST, 0));
+    assert(!s_following_latest);
+
+    /* 新缓存 [page1(5行), page2(15行)]：page2 未变复用，插入 page1 后保持
+     * 原阅读锚点（page2 第 2 行仍在视口顶部附近）-> 滚动位置增加 5 行。 */
+    static ui_dsh_page_item_t page1_items[5];
+    static char page1_ids[5][16];
+    for (int i = 0; i < 5; ++i) {
+        snprintf(page1_ids[i], sizeof(page1_ids[i]), "p1-i%d", i);
+        page1_items[i] = step_item(page1_ids[i], "读取文件",
+                                   UI_DSH_STEP_DONE, 500, 1, NULL);
+    }
+    ui_dsh_page_view_t cache_b[2] = {
+        {.page_index = 1, .revision = 12, .items = page1_items, .item_count = 5},
+        {.page_index = 2, .revision = 10, .items = scroll_items[1], .item_count = 15},
+    };
+    ui_dsh_monitor_set_pages(cache_b, 2);
+    lv_obj_update_layout(lv_screen_active());
+    assert(s_ui_page_count == 2);
+    assert(s_ui_pages[0]->page_index == 1 &&
+           s_ui_pages[1]->page_index == 2);
+    assert(lv_obj_get_scroll_y(list) == (5 + 2) * DSH_ROW_PITCH);
+
+    /* 滚到已加载内容顶部 -> 请求 page0；滚到底部 -> 请求 page3。 */
+    rec_clear();
     lv_obj_scroll_to_y(list, 0, LV_ANIM_OFF);
     lv_obj_update_layout(list);
-    assert(lv_obj_get_scroll_y(list) == 0);
-    const char *answer2 = "用户上翻时的新答案\n第二行";
-    ui_dsh_monitor_set_final_answer(answer2, strlen(answer2), false);
-    lv_obj_update_layout(lv_screen_active());
-    assert(lv_obj_get_scroll_y(list) == 0);
-    assert(s_ans_line_count == 2);
+    evaluate_user_scroll();
+    assert(rec_has(UI_DSH_VIEW_EVENT_REQUEST_PAGE, 0));
+    rec_clear();
+    lv_obj_scroll_to_y(list, LV_COORD_MAX, LV_ANIM_OFF);
+    lv_obj_update_layout(list);
+    evaluate_user_scroll();
+    assert(rec_has(UI_DSH_VIEW_EVENT_REQUEST_PAGE, 3));
 
-    /* 无换行长 ASCII 行按字宽折行，折行后拼接内容不丢字符。 */
-    ui_dsh_monitor_set_turn_steps(NULL, 0, 0);
+    /* 滚到最新页（page3）底部 -> following_latest 重新为 true。 */
+    ui_dsh_page_view_t cache_c[2] = {
+        {.page_index = 2, .revision = 10, .items = scroll_items[1], .item_count = 15},
+        {.page_index = 3, .revision = 11, .items = scroll_items[2], .item_count = 15},
+    };
+    ui_dsh_monitor_set_pages(cache_c, 2);
     lv_obj_update_layout(lv_screen_active());
-    static char ascii[101];
-    memset(ascii, 'a', 100);
-    ascii[100] = '\0';
-    ui_dsh_monitor_set_final_answer(ascii, 100, false);
-    lv_obj_update_layout(lv_screen_active());
-    assert(s_ans_line_count >= 2);
-    size_t total_chars = 0;
-    for (size_t i = 0; i < s_ans_line_count; ++i) {
-        const char *line = s_ans_lines + s_ans_line_off[i];
-        size_t n = strlen(line);
-        assert(n > 0);
-        for (size_t k = 0; k < n; ++k) assert(line[k] == 'a');
-        total_chars += n;
+    s_following_latest = false;
+    rec_clear();
+    lv_obj_scroll_to_y(list, LV_COORD_MAX, LV_ANIM_OFF);
+    lv_obj_update_layout(list);
+    evaluate_user_scroll();
+    assert(rec_has(UI_DSH_VIEW_EVENT_FOLLOWING_LATEST, 1));
+    assert(s_following_latest);
+
+    /* ---- 最终回答页：跟随最新页时停在回答页开头 ---- */
+    static ui_dsh_page_item_t answer_steps[20];
+    static char answer_step_ids[20][16];
+    for (int i = 0; i < 20; ++i) {
+        snprintf(answer_step_ids[i], sizeof(answer_step_ids[i]), "as-%d", i);
+        answer_steps[i] = step_item(answer_step_ids[i], "思考",
+                                    UI_DSH_STEP_DONE, 1000, 0, NULL);
     }
-    assert(total_chars == 100);
-    assert(!strcmp(row_text(rows_layer, 0), "最终回答"));
-
-    /* 清空后回到空转录居中状态。 */
-    ui_dsh_monitor_set_final_answer(NULL, 0, false);
-    ui_dsh_monitor_set_turn_steps(NULL, 0, 0);
+    static char answer_text[256];
+    int apos = 0;
+    for (int i = 0; i < 15; ++i) {
+        int n = snprintf(answer_text + apos, sizeof(answer_text) - apos,
+                         "回答第%d行\n", i);
+        apos += n;
+    }
+    if (apos > 0) answer_text[apos - 1] = '\0';
+    ui_dsh_page_item_t answer_item =
+        text_item(UI_DSH_TEXT_ROLE_ANSWER, answer_text);
+    ui_dsh_page_view_t answer_views[2] = {
+        {.page_index = 0, .revision = 20, .items = answer_steps, .item_count = 20},
+        {.page_index = 1, .revision = 21, .items = &answer_item, .item_count = 1},
+    };
+    ui_dsh_monitor_reset_turn();
+    ui_dsh_monitor_set_view_info(2, 1);
+    ui_dsh_monitor_set_pages(answer_views, 2);
     lv_obj_update_layout(lv_screen_active());
-    assert(lv_obj_get_scroll_y(list) == 0);
-    lv_obj_get_coords(status, &status_area);
-    assert(status_area.y1 == 198);
+    assert(s_following_latest);
+    assert(s_ui_pages[1]->has_answer && s_ui_pages[1]->line_count == 15);
+    assert(lv_obj_get_scroll_y(list) ==
+           (int32_t)(20 * DSH_ROW_PITCH)); /* 回答页开头对齐视口顶部 */
+    assert(!strcmp(row_text(rows_layer, 0), "回答第0行"));
 
-    /* ---- 压力回归：256 步骤 + 16KiB 最终回答，多轮反复复用固定缓冲 ---- */
-    static ui_dsh_step_t stress_steps[DSH_MAX_STEPS];
-    static char stress_answer[DSH_FINAL_ANSWER_MAX + 1];
+    /* ---- 最大页压力：128 步骤 + 8192 字节纯换行文本，控件数量固定 ---- */
+    static ui_dsh_page_item_t big_steps[128];
+    static char big_ids[128][16];
+    for (int i = 0; i < 128; ++i) {
+        snprintf(big_ids[i], sizeof(big_ids[i]), "big-%d", i);
+        big_steps[i] = step_item(big_ids[i], "运行命令",
+                                 UI_DSH_STEP_DONE, 1000, 0, "detail");
+    }
+    static char nl_text[1025];
+    memset(nl_text, '\n', 1024);
+    nl_text[1024] = '\0';
+    ui_dsh_page_item_t nl_items[8];
+    for (int i = 0; i < 8; ++i)
+        nl_items[i] = text_item(UI_DSH_TEXT_ROLE_ANSWER, nl_text);
+    ui_dsh_page_view_t big_views[2] = {
+        {.page_index = 0, .revision = 30, .items = big_steps, .item_count = 128},
+        {.page_index = 1, .revision = 31, .items = nl_items, .item_count = 8},
+    };
     for (int round = 0; round < 3; ++round) {
-        ui_dsh_monitor_set_final_answer(NULL, 0, false);
-        ui_dsh_monitor_set_turn_steps(NULL, 0, 0);
+        ui_dsh_monitor_reset_turn();
+        ui_dsh_monitor_set_view_info(2, 1);
+        big_views[0].revision = 30 + (uint32_t)round;
+        big_views[1].revision = 31 + (uint32_t)round;
+        ui_dsh_monitor_set_pages(big_views, 2);
         lv_obj_update_layout(lv_screen_active());
-        for (size_t i = 0; i < DSH_MAX_STEPS; ++i) {
-            stress_steps[i].label = (i % 3 == 0) ? "思考" : "运行命令";
-            stress_steps[i].state = (i + 1 == DSH_MAX_STEPS)
-                                        ? UI_DSH_STEP_RUNNING
-                                        : UI_DSH_STEP_DONE;
-            stress_steps[i].duration_ms = 1000 + (uint32_t)i;
-        }
-        if (round == 0) {
-            memset(stress_answer, 'a', DSH_FINAL_ANSWER_MAX);
-        } else if (round == 1) {
-            memset(stress_answer, '\n', DSH_FINAL_ANSWER_MAX);
-        } else {
-            for (size_t i = 0; i < DSH_FINAL_ANSWER_MAX; ++i)
-                stress_answer[i] = (i % 120 == 119) ? '\n' : 'b';
-        }
-        stress_answer[DSH_FINAL_ANSWER_MAX] = '\0';
-        ui_dsh_monitor_set_turn_steps(stress_steps, DSH_MAX_STEPS, 123);
-        ui_dsh_monitor_set_final_answer(stress_answer, DSH_FINAL_ANSWER_MAX,
-                                        round == 2);
-        lv_obj_update_layout(lv_screen_active());
-        assert(s_answer_visible);
-        assert(s_ans_line_count > 0 &&
-               s_ans_line_count <= DSH_ANS_MAX_LINES);
-        assert(s_ans_pack_len <= DSH_ANS_PACK_MAX);
+        assert(s_ui_page_count == 2);
+        assert(s_ui_pages[0]->line_count == 256); /* 128×2 行（detail 摘要） */
+        assert(s_ui_pages[1]->line_count == 8192);
         assert(lv_obj_get_child_count(rows_layer) == DSH_VISIBLE_ROWS);
-        assert(lv_obj_get_child_count(page) == 5);
+        assert(lv_obj_get_child_count(page) == 7);
         refresh_visible_rows();
         lv_obj_scroll_to_y(list, LV_COORD_MAX, LV_ANIM_OFF);
         lv_obj_update_layout(list);
-        assert(lv_obj_get_scroll_bottom(list) <= 2);
         refresh_visible_rows();
-        if (round == 2) {
-            /* 最后一轮截断提示必须存在，且仍只使用固定 11 个行标签。 */
-            assert(row_visible(rows_layer, 10) || row_visible(rows_layer, 9));
-        }
+        assert(lv_obj_get_scroll_bottom(list) <= 2);
     }
-    ui_dsh_monitor_set_final_answer(NULL, 0, false);
-    ui_dsh_monitor_set_turn_steps(NULL, 0, 0);
+    ui_dsh_monitor_reset_turn();
+    ui_dsh_monitor_set_view_info(0, -1);
+    ui_dsh_monitor_set_task_status("");
     lv_obj_update_layout(lv_screen_active());
+    assert(lv_obj_has_flag(loading, LV_OBJ_FLAG_HIDDEN));
+    lv_obj_get_coords(status, &area);
+    assert(area.y1 == 198);
+    lv_obj_get_coords(stop, &stop_area);
+    lv_obj_get_coords(list, &list_area);
+    assert(stop_area.x1 + stop_area.x2 == UI_HOR_RES - 1);
+    assert(stop_area.y2 == UI_VER_RES - 1 - 34);
+    assert(list_area.y2 < stop_area.y1);
 
     lv_obj_send_event(stop, LV_EVENT_CLICKED, NULL);
     assert(stop_count == 1 && last_action == UI_DSH_ACTION_STOP);

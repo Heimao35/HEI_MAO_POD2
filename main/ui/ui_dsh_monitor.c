@@ -8,18 +8,21 @@
  * - 顶部显示会话标题（18px 全字库，超长用省略号）；
  * - 总体状态行：没有转录内容时居中显示等待/连接提示，有内容时固定在
  *   标题下方，显示当前总体状态（思考中/工具步骤名/正在停止/空闲等）；
- * - 中部滚动转录区：当前最新一轮的步骤行“状态 步骤名 耗时”，以及该轮
- *   完成后追加的最终回答纯文本（按设备宽度折行）。内部维护行缓冲，但
- *   只创建 11 个固定可见行标签；滚动/计时时仅刷新这个窗口，LVGL 对象
- *   数量固定。running 行用本地单调时钟每 200ms 刷新。
+ * - 中部滚动转录区（协议 v5 分页）：最多缓存两页中的条目。文本条目
+ *   （user/answer）按顺序连续拼接并按 18px 字库宽度折行，相邻同角色
+ *   片段之间不插空行；步骤显示“状态 步骤名 耗时”，有 detail 时第一行
+ *   末尾加冒号、第二行缩进 12px 显示摘要。每页文本/步骤展开为固定行高
+ *   的虚拟行缓冲，但只创建 11 个固定可见行标签；滚动、本地计时和增量
+ *   步骤更新都只刷新窗口，LVGL 对象数量固定。滚动到已加载边界时通过
+ *   回调请求相邻页；“有新内容”徽标显示在滚动区内。
  * - 底部中央是 84px 白色圆形停止键，内部为 28x22 黑色圆角矩形；
  * - 审批弹窗在首次显示时惰性创建于 lv_layer_top：全屏 60% 黑色遮罩 +
  *   底部 382px 宽深色圆角卡片，配色/圆角/边框/按键样式与关机、配网等
  *   弹窗一致。卡片贴近屏幕下沿，会覆盖停止键；弹窗打开时由
  *   ui_manager 拦截全局手势。
  *
- * 所有 setter/show/hide 接口由 DSH 后端在 LVGL 锁内调用；按钮回调
- * 运行在 LVGL 任务中，后端只应投递异步命令。
+ * 所有 setter/show/hide 接口由 DSH 后端在 LVGL 锁内调用；按钮与滚动
+ * 回调运行在 LVGL 任务中，后端只应投递异步命令/队列，不能阻塞。
  */
 
 #include "ui_dsh_monitor.h"
@@ -61,14 +64,19 @@
 #define DSH_ROWS_LAYER_Y        (DSH_LIST_Y + DSH_LIST_PAD_TOP)
 #define DSH_ROWS_LAYER_H        (DSH_LIST_HEIGHT - DSH_LIST_PAD_TOP - \
                                  DSH_LIST_PAD_BOTTOM)
-#define DSH_MAX_STEPS           256
-#define DSH_STEP_LABEL_MAX      48
-#define DSH_FINAL_ANSWER_MAX    16384U
-/* 折行后的最后回答：最坏每字节一个换行 → 16384 行 + 末尾一行。 */
-#define DSH_ANS_MAX_LINES       (DSH_FINAL_ANSWER_MAX + 1U)
-/* 打包缓冲：原文最多 16384 字节 + 每行一个 NUL（最坏 16385 行）。 */
-#define DSH_ANS_PACK_MAX        (DSH_FINAL_ANSWER_MAX * 2U + 1U)
+/* v5 分页转录：最多两页；每页容量与插件 transcript-pages.js 一致。 */
+#define DSH_UI_MAX_PAGES        2U
+#define DSH_UI_PAGE_MAX_STEPS   128U
+#define DSH_UI_PAGE_MAX_TEXT    8192U
+#define DSH_UI_STEP_ID_MAX      96U
+#define DSH_UI_STEP_LABEL_MAX   48U
+#define DSH_UI_STEP_DETAIL_MAX  200U
+/* 虚拟行上限：文本最多 8192 行（全换行）+ 每步骤最多 2 行 + 余量。 */
+#define DSH_UI_PAGE_MAX_LINES   (DSH_UI_PAGE_MAX_TEXT + DSH_UI_PAGE_MAX_STEPS * 2U + 16U)
+/* 页面打包文本：原始文本 <=8192 字节 + 每行一个 NUL（最坏 8192 行）。 */
+#define DSH_UI_PAGE_PACK_MAX    (DSH_UI_PAGE_MAX_TEXT * 2U + 16U)
 #define DSH_ROW_TEXT_MAX        512
+#define DSH_DETAIL_INDENT       12
 
 /* 底部停止键：圆形白底 84px，底部留 34px；内部黑色圆角矩形 28x22。 */
 #define DSH_STOP_SIZE           84
@@ -102,34 +110,67 @@ static lv_obj_t *s_list;       /**< 中部纵向滚动容器（只承载滚动/�
 static lv_obj_t *s_tray;       /**< s_list 内的透明撑高对象，决定虚拟总行高 */
 static lv_obj_t *s_rows_layer; /**< 固定视口内裁剪的 11 行标签层 */
 static lv_obj_t *s_rows[DSH_VISIBLE_ROWS]; /**< 固定数量可见行标签 */
-static lv_timer_t *s_tick_timer;           /**< running 行 200ms 本地刷新 */
+static lv_obj_t *s_loading_label; /**< 滚动区内“正在加载...”占位（无页面时） */
+static lv_obj_t *s_new_hint;      /**< 滚动区内“有新内容”浮层徽标 */
+static lv_timer_t *s_tick_timer;  /**< running 行 200ms 本地刷新 */
 static lv_obj_t *s_stop_btn;   /**< 底部圆形停止键 */
 static lv_obj_t *s_stop_icon;  /**< 停止键内的黑色圆角矩形 */
 static bool s_stop_enabled = true; /**< 后端按 running+binding 启用停止键 */
 
-/* 当前轮步骤快照（UI 持有的拷贝，用于本地 running 计时和窗口渲染）。
- * 固定 PSRAM 分配，不按步骤动态申请。 */
+/* ---- v5 两页固定行缓冲 ---- */
+enum {
+    UI_LINE_TEXT = 0,      /**< 文本行，ref=页 pack 中偏移 */
+    UI_LINE_STEP = 1,      /**< 步骤首行，ref=页内步骤索引 */
+    UI_LINE_STEP_DETAIL = 2, /**< 步骤摘要第二行，ref=页内步骤索引 */
+};
+
 typedef struct {
-    char label[DSH_STEP_LABEL_MAX + 1];
+    uint16_t ref;
+    uint8_t type;
+    uint8_t role; /* 文本：UI_DSH_TEXT_ROLE_USER/ANSWER */
+} ui_line_t;
+
+typedef struct {
+    char id[DSH_UI_STEP_ID_MAX + 1];
+    char label[DSH_UI_STEP_LABEL_MAX + 1];
+    char detail[DSH_UI_STEP_DETAIL_MAX + 1];
     uint8_t state;
     uint32_t duration_ms;
-} dsh_ui_step_snap_t;
+    uint32_t tick_ms; /**< running 快照的 lv_tick 锚点 */
+} ui_step_snap_t;
 
-static dsh_ui_step_snap_t *s_step_snap;
-static size_t s_step_count;
-static uint32_t s_omitted_steps;
-static uint32_t s_steps_tick_ms; /**< 最近一次步骤快照的 lv_tick 锚点 */
+typedef struct {
+    bool valid;
+    int32_t page_index;
+    uint32_t revision;
+    size_t line_count;
+    size_t step_count;
+    size_t pack_len;
+    bool has_answer; /**< 页内含 role=answer 文本（用于跟随最新页定位） */
+    ui_line_t *lines;
+    char *pack;
+    ui_step_snap_t *steps;
+} ui_page_t;
 
-/* 最终回答行缓冲（固定 PSRAM）：打包文本 + 每行起始偏移。 */
-static char *s_ans_lines;
-static uint16_t *s_ans_line_off;
-static size_t s_ans_line_count;
-static size_t s_ans_pack_len;
-static bool s_answer_visible;
-static bool s_answer_truncated;
-static size_t s_ans_src_len;
-static uint64_t s_ans_src_hash;
-static bool s_ans_src_truncated;
+/* 每页固定缓冲一次分配：行描述符 + 折行文本 + 128 步骤快照。 */
+typedef struct {
+    ui_page_t page;
+    ui_line_t lines[DSH_UI_PAGE_MAX_LINES];
+    char pack[DSH_UI_PAGE_PACK_MAX];
+    ui_step_snap_t steps[DSH_UI_PAGE_MAX_STEPS];
+} ui_page_slot_t;
+
+static ui_page_slot_t *s_page_slots; /**< 固定 2 页缓冲 */
+static ui_page_t *s_ui_pages[DSH_UI_MAX_PAGES]; /**< 按页号升序的已加载页 */
+static size_t s_ui_page_count;
+static uint32_t s_view_page_count;
+static int32_t s_view_latest_page = -1;
+static bool s_following_latest = true;
+static bool s_new_hint_visible;
+static int32_t s_last_req_page = -1;
+static uint32_t s_last_req_tick_ms;
+static bool s_suppress_scroll;
+static ui_dsh_view_cb_t s_view_cb;
 static char s_row_text_buf[DSH_ROW_TEXT_MAX + 1]; /**< 行格式化缓冲 */
 
 /* 审批弹窗对象（首次使用时创建，隐藏时只加 HIDDEN 不销毁，避免反复分配）。 */
@@ -182,17 +223,7 @@ static void set_optional_label(lv_obj_t *label, const char *prefix,
         lv_label_set_text(label, text);
 }
 
-/* ============================ 转录行缓冲与固定行窗口 ============================ */
-
-static uint64_t fnv1a64(const char *data, size_t len)
-{
-    uint64_t h = 1469598103934665603ULL;
-    for (size_t i = 0; i < len; ++i) {
-        h ^= (uint8_t)data[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
+/* ============================ v5 页面行缓冲与固定行窗口 ============================ */
 
 /* 耗时格式：<60s 保留一位小数并去掉 .0（不足 0.1s 显示 0.0s）；
  * 60s..1h 为 MmSSs；>=1h 为 HhMMm。 */
@@ -230,158 +261,93 @@ static const char *step_state_text(uint8_t state)
     }
 }
 
-static size_t ui_total_lines(void)
+static void ui_page_reset_fields(ui_page_t *pg)
 {
-    size_t lines = s_step_count;
-    if (s_omitted_steps > 0U) lines++;
-    if (s_answer_visible) {
-        lines += 1U + s_ans_line_count;
-        if (s_answer_truncated) lines++;
-    }
-    return lines;
+    if (!pg) return;
+    pg->valid = false;
+    pg->page_index = -1;
+    pg->revision = 0;
+    pg->line_count = 0;
+    pg->step_count = 0;
+    pg->pack_len = 0;
+    pg->has_answer = false;
 }
 
-static void format_step_line(const dsh_ui_step_snap_t *st, uint32_t now_ms,
-                             char *out, size_t cap)
+static ui_page_t *find_page_by_index(int32_t page_index)
 {
-    if (!st || !out || cap == 0) return;
-    uint32_t duration = st->duration_ms;
-    if (st->state == UI_DSH_STEP_RUNNING) {
-        uint32_t add = now_ms - s_steps_tick_ms;
-        uint64_t total = (uint64_t)duration + add;
-        duration = total > UINT32_MAX ? UINT32_MAX : (uint32_t)total;
-    }
-    char dur[24];
-    format_duration(duration, dur, sizeof(dur));
-    snprintf(out, cap, "%s %s %s", step_state_text(st->state), st->label, dur);
-}
-
-/* 返回虚拟行号对应的文本；不属于当前内容时返回 NULL。
- * 步骤行与提示使用静态格式化缓冲，答案行直接指向固定打包缓冲。 */
-static const char *get_line_content(size_t line, lv_color_t *color)
-{
-    if (!color) return NULL;
-    *color = UI_COLOR_TEXT_SECONDARY;
-    size_t pos = line;
-    if (s_omitted_steps > 0U) {
-        if (pos == 0) {
-            snprintf(s_row_text_buf, sizeof(s_row_text_buf),
-                     "已省略 %u 个较早步骤", (unsigned)s_omitted_steps);
-            *color = UI_COLOR_TEXT_MUTED;
-            return s_row_text_buf;
-        }
-        pos--;
-    }
-    if (pos < s_step_count) {
-        if (!s_step_snap) return NULL;
-        const dsh_ui_step_snap_t *st = &s_step_snap[pos];
-        format_step_line(st, lv_tick_get(), s_row_text_buf,
-                         sizeof(s_row_text_buf));
-        *color = st->state == UI_DSH_STEP_RUNNING
-                     ? UI_COLOR_TEXT : UI_COLOR_TEXT_SECONDARY;
-        return s_row_text_buf;
-    }
-    pos -= s_step_count;
-    if (s_answer_visible) {
-        if (pos == 0) {
-            *color = UI_COLOR_TEXT;
-            return "最终回答";
-        }
-        pos--;
-        if (pos < s_ans_line_count) {
-            size_t off = s_ans_line_off ? s_ans_line_off[pos] : 0;
-            *color = UI_COLOR_TEXT;
-            return (s_ans_lines && off < s_ans_pack_len)
-                       ? &s_ans_lines[off] : "";
-        }
-        pos -= s_ans_line_count;
-        if (s_answer_truncated && pos == 0) {
-            *color = UI_COLOR_TEXT_MUTED;
-            return "内容过长，已截断";
-        }
+    for (size_t i = 0; i < s_ui_page_count; ++i) {
+        if (s_ui_pages[i] && s_ui_pages[i]->page_index == page_index)
+            return s_ui_pages[i];
     }
     return NULL;
 }
 
-/* 仅刷新固定 11 个可见行标签：滚动、步骤更新和 running 计时都走这里，
- * 不为每行/每段答案创建 LVGL 控件。 */
-static void refresh_visible_rows(void)
+static size_t ui_total_lines(void)
 {
-    if (!s_list || !s_rows_layer) return;
-    size_t total = ui_total_lines();
-    int32_t scroll_y = lv_obj_get_scroll_y(s_list);
-    if (scroll_y < 0) scroll_y = 0;
-    size_t first = (size_t)(scroll_y / DSH_ROW_PITCH);
-    int32_t frac = scroll_y % DSH_ROW_PITCH;
-    for (size_t i = 0; i < DSH_VISIBLE_ROWS; ++i) {
-        lv_obj_t *row = s_rows[i];
-        if (!row) continue;
-        size_t line = first + i;
-        lv_color_t color;
-        const char *text = line < total ? get_line_content(line, &color) : NULL;
-        if (!text) {
-            if (!lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN))
-                lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
-            continue;
-        }
-        set_label_if_changed(row, text);
-        lv_obj_set_style_text_color(row, color, 0);
-        lv_obj_set_pos(row, 0, (int32_t)i * DSH_ROW_PITCH - frac);
-        if (lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN))
-            lv_obj_remove_flag(row, LV_OBJ_FLAG_HIDDEN);
+    size_t total = 0;
+    for (size_t i = 0; i < s_ui_page_count; ++i)
+        total += s_ui_pages[i] ? s_ui_pages[i]->line_count : 0;
+    return total;
+}
+
+/* 指定页之前（按页号升序）的总行数，用于把页内行换算成全局滚动位置。 */
+static size_t page_start_lines(const ui_page_t *page)
+{
+    size_t before = 0;
+    for (size_t i = 0; i < s_ui_page_count; ++i) {
+        if (s_ui_pages[i] == page) return before;
+        before += s_ui_pages[i] ? s_ui_pages[i]->line_count : 0;
     }
+    return before;
 }
 
-static void list_scroll_cb(lv_event_t *event)
+/* 页内行描述：文本行追加 NUL 分隔；步骤行不占文本缓冲。 */
+static bool page_push_line(ui_page_t *pg, uint8_t type, uint16_t ref,
+                           uint8_t role)
 {
-    (void)event;
-    refresh_visible_rows();
-}
-
-static void tick_timer_cb(lv_timer_t *timer)
-{
-    (void)timer;
-    if (!s_page || lv_obj_has_flag(s_page, LV_OBJ_FLAG_HIDDEN)) return;
-    refresh_visible_rows();
-}
-
-static void update_status_and_tray(size_t total_lines)
-{
-    bool has_content = total_lines > 0U;
-    if (s_status) {
-        lv_obj_align(s_status, LV_ALIGN_TOP_MID, 0,
-                     has_content ? DSH_STATUS_Y : DSH_STATUS_EMPTY_Y);
+    if (!pg || pg->line_count >= DSH_UI_PAGE_MAX_LINES) return false;
+    if (type == UI_LINE_TEXT) {
+        if (pg->pack_len >= DSH_UI_PAGE_PACK_MAX) return false;
+        pg->pack[pg->pack_len++] = '\0';
     }
-    if (s_tray) {
-        int32_t h = has_content
-                        ? (int32_t)(total_lines * DSH_ROW_PITCH) : 1;
-        lv_obj_set_height(s_tray, h);
-    }
-}
-
-/* 结束当前回答行：记录起始偏移并写入 NUL 分隔。 */
-static bool finish_answer_line(size_t line_start)
-{
-    if (s_ans_line_count >= DSH_ANS_MAX_LINES) return false;
-    if (s_ans_pack_len >= DSH_ANS_PACK_MAX) return false;
-    s_ans_line_off[s_ans_line_count++] = (uint16_t)line_start;
-    s_ans_lines[s_ans_pack_len++] = '\0';
+    ui_line_t *ln = &pg->lines[pg->line_count++];
+    ln->type = type;
+    ln->ref = ref;
+    ln->role = role;
     return true;
 }
 
-/* 按 UTF-8 字符和 18px 全字库宽度把最终回答折行，保留原始空白与空行；
- * 换行符不显示，只作为行分隔。只在答案完整接收后调用一次。 */
-static bool build_answer_lines(const char *text, size_t len)
+typedef struct {
+    bool active;
+    size_t line_start;
+    int32_t line_w;
+    uint8_t role;
+} ui_wrap_ctx_t;
+
+static bool finish_wrap_line(ui_page_t *pg, ui_wrap_ctx_t *ctx)
 {
-    s_ans_line_count = 0;
-    s_ans_pack_len = 0;
-    if (!text || len == 0) return true;
-    if (!s_ans_lines || !s_ans_line_off) return false;
+    if (!ctx->active) return true;
+    if (!page_push_line(pg, UI_LINE_TEXT, (uint16_t)ctx->line_start,
+                        ctx->role))
+        return false;
+    ctx->active = false;
+    ctx->line_start = pg->pack_len;
+    ctx->line_w = 0;
+    return true;
+}
+
+/* 连续喂入文本片段：同一角色跨文本条目保持同一行/同一折行状态，不插空行；
+ * 换行符只作行分隔；空白与空行原样保留。 */
+static bool feed_text(ui_page_t *pg, ui_wrap_ctx_t *ctx, const char *text,
+                      size_t len, uint8_t role)
+{
+    if (!pg || !ctx || !text || len == 0) return true;
+    if (ctx->active && ctx->role != role) {
+        if (!finish_wrap_line(pg, ctx)) return false;
+    }
+    ctx->role = role;
     const lv_font_t *font = ui_font_18();
     const int32_t max_w = DSH_ROW_WIDTH - 8;
-    size_t line_start = 0;
-    bool line_active = false;
-    int32_t line_w = 0;
     size_t i = 0;
     while (i < len) {
         unsigned char c = (unsigned char)text[i];
@@ -410,43 +376,252 @@ static bool build_answer_lines(const char *text, size_t len)
             n = 1;
         }
         if (cp == '\n' || cp == '\r') {
-            if (!line_active) {
-                line_start = s_ans_pack_len;
-                line_active = true;
+            if (!ctx->active) {
+                ctx->line_start = pg->pack_len;
+                ctx->line_w = 0;
+                ctx->active = true;
             }
-            if (!finish_answer_line(line_start)) return false;
+            if (!finish_wrap_line(pg, ctx)) return false;
             i += n;
             if (cp == '\r' && i < len && text[i] == '\n') i++;
-            line_active = false;
-            line_w = 0;
-            line_start = s_ans_pack_len;
+            ctx->line_start = pg->pack_len;
+            ctx->line_w = 0;
+            ctx->active = false;
             continue;
         }
-        if (!line_active) {
-            line_start = s_ans_pack_len;
-            line_active = true;
-            line_w = 0;
+        if (!ctx->active) {
+            ctx->line_start = pg->pack_len;
+            ctx->line_w = 0;
+            ctx->role = role;
+            ctx->active = true;
         }
         int32_t glyph_w = (int32_t)lv_font_get_glyph_width(font, cp, 0);
-        if (line_w > 0 && line_w + glyph_w > max_w) {
-            if (!finish_answer_line(line_start)) return false;
-            line_start = s_ans_pack_len;
-            line_w = 0;
-            line_active = true;
+        if (ctx->line_w > 0 && ctx->line_w + glyph_w > max_w) {
+            if (!finish_wrap_line(pg, ctx)) return false;
+            ctx->line_start = pg->pack_len;
+            ctx->line_w = 0;
+            ctx->role = role;
+            ctx->active = true;
         }
-        if (s_ans_pack_len + n >= DSH_ANS_PACK_MAX) return false;
-        memcpy(s_ans_lines + s_ans_pack_len, text + i, n);
-        s_ans_pack_len += n;
-        line_w += glyph_w;
+        if (pg->pack_len + n >= DSH_UI_PAGE_PACK_MAX) return false;
+        memcpy(pg->pack + pg->pack_len, text + i, n);
+        pg->pack_len += n;
+        ctx->line_w += glyph_w;
         i += n;
-    }
-    if (line_active) {
-        if (!finish_answer_line(line_start)) return false;
     }
     return true;
 }
 
+/* 从后端页面快照构建页内虚拟行：文本折行、步骤展开为 1-2 行。只有整页
+ * 到达后才调用，失败时该页保持不可用。 */
+static bool build_page_from_view(ui_page_slot_t *slot,
+                                 const ui_dsh_page_view_t *view)
+{
+    if (!slot || !view || (!view->items && view->item_count > 0)) return false;
+    ui_page_t *pg = &slot->page;
+    ui_page_reset_fields(pg);
+    pg->page_index = view->page_index;
+    pg->revision = view->revision;
+    ui_wrap_ctx_t ctx = {0};
+    uint32_t now_tick = lv_tick_get();
+    for (size_t i = 0; i < view->item_count; ++i) {
+        const ui_dsh_page_item_t *it = &view->items[i];
+        if (it->kind == UI_DSH_PAGE_ITEM_TEXT) {
+            uint8_t role = it->role;
+            if (role > UI_DSH_TEXT_ROLE_ANSWER) return false;
+            if (role == UI_DSH_TEXT_ROLE_ANSWER) pg->has_answer = true;
+            const char *txt = it->text ? it->text : "";
+            if (!feed_text(pg, &ctx, txt, strlen(txt), role)) return false;
+        } else if (it->kind == UI_DSH_PAGE_ITEM_STEP) {
+            if (!finish_wrap_line(pg, &ctx)) return false;
+            if (pg->step_count >= DSH_UI_PAGE_MAX_STEPS) return false;
+            ui_step_snap_t *st = &pg->steps[pg->step_count];
+            memset(st, 0, sizeof(*st));
+            snprintf(st->id, sizeof(st->id), "%s", it->id ? it->id : "");
+            snprintf(st->label, sizeof(st->label), "%s",
+                     it->label ? it->label : "");
+            snprintf(st->detail, sizeof(st->detail), "%s",
+                     it->detail ? it->detail : "");
+            uint8_t state = it->state;
+            if (state > UI_DSH_STEP_CANCELLED) state = UI_DSH_STEP_CANCELLED;
+            st->state = state;
+            st->duration_ms = it->duration_ms;
+            st->tick_ms = now_tick;
+            uint16_t idx = (uint16_t)pg->step_count++;
+            if (!page_push_line(pg, UI_LINE_STEP, idx, 0)) return false;
+            if (st->detail[0] &&
+                !page_push_line(pg, UI_LINE_STEP_DETAIL, idx, 0))
+                return false;
+        } else {
+            return false;
+        }
+    }
+    if (!finish_wrap_line(pg, &ctx)) return false;
+    pg->valid = true;
+    return true;
+}
 
+/* 全局虚拟行号 -> 文本/格式化步骤行；同时给出颜色与左缩进。
+ * 文本与步骤摘要直接指向页固定缓冲；步骤首行使用静态格式化缓冲。 */
+static const char *get_line_content(size_t line, lv_color_t *color,
+                                    int32_t *indent)
+{
+    if (!color || !indent) return NULL;
+    *color = UI_COLOR_TEXT;
+    *indent = 0;
+    size_t pos = line;
+    for (size_t p = 0; p < s_ui_page_count; ++p) {
+        ui_page_t *pg = s_ui_pages[p];
+        if (!pg) continue;
+        if (pos >= pg->line_count) {
+            pos -= pg->line_count;
+            continue;
+        }
+        const ui_line_t *ln = &pg->lines[pos];
+        if (ln->type == UI_LINE_TEXT) {
+            if (ln->ref >= pg->pack_len) return "";
+            return pg->pack + ln->ref;
+        }
+        if (ln->ref >= pg->step_count) return NULL;
+        ui_step_snap_t *st = &pg->steps[ln->ref];
+        if (ln->type == UI_LINE_STEP_DETAIL) {
+            *color = UI_COLOR_TEXT_MUTED;
+            *indent = DSH_DETAIL_INDENT;
+            return st->detail;
+        }
+        uint32_t duration = st->duration_ms;
+        if (st->state == UI_DSH_STEP_RUNNING) {
+            uint32_t add = lv_tick_get() - st->tick_ms;
+            uint64_t total = (uint64_t)duration + add;
+            duration = total > UINT32_MAX ? UINT32_MAX : (uint32_t)total;
+        }
+        char dur[24];
+        format_duration(duration, dur, sizeof(dur));
+        snprintf(s_row_text_buf, sizeof(s_row_text_buf), "%s %s %s%s",
+                 step_state_text(st->state), st->label, dur,
+                 st->detail[0] ? "：" : "");
+        *color = st->state == UI_DSH_STEP_RUNNING
+                     ? UI_COLOR_TEXT : UI_COLOR_TEXT_SECONDARY;
+        return s_row_text_buf;
+    }
+    return NULL;
+}
+
+static void refresh_visible_rows(void)
+{
+    if (!s_list || !s_rows_layer) return;
+    size_t total = ui_total_lines();
+    int32_t scroll_y = lv_obj_get_scroll_y(s_list);
+    if (scroll_y < 0) scroll_y = 0;
+    size_t first = (size_t)(scroll_y / DSH_ROW_PITCH);
+    int32_t frac = scroll_y % DSH_ROW_PITCH;
+    for (size_t i = 0; i < DSH_VISIBLE_ROWS; ++i) {
+        lv_obj_t *row = s_rows[i];
+        if (!row) continue;
+        size_t line = first + i;
+        lv_color_t color;
+        int32_t indent = 0;
+        const char *text = line < total
+                               ? get_line_content(line, &color, &indent)
+                               : NULL;
+        if (!text) {
+            if (!lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN))
+                lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        int32_t width = DSH_ROW_WIDTH - indent;
+        if (lv_obj_get_width(row) != width) lv_obj_set_width(row, width);
+        set_label_if_changed(row, text);
+        lv_obj_set_style_text_color(row, color, 0);
+        lv_obj_set_pos(row, indent, (int32_t)i * DSH_ROW_PITCH - frac);
+        if (lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN))
+            lv_obj_remove_flag(row, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void update_layout_state(void)
+{
+    size_t total = ui_total_lines();
+    bool has_content = (s_view_page_count > 0U) || (total > 0U);
+    if (s_status) {
+        lv_obj_align(s_status, LV_ALIGN_TOP_MID, 0,
+                     has_content ? DSH_STATUS_Y : DSH_STATUS_EMPTY_Y);
+    }
+    if (s_tray) {
+        int32_t h = total > 0U ? (int32_t)(total * DSH_ROW_PITCH) : 1;
+        lv_obj_set_height(s_tray, h);
+    }
+    if (s_loading_label) {
+        bool show = (s_view_page_count > 0U && s_ui_page_count == 0U);
+        if (show) lv_obj_remove_flag(s_loading_label, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(s_loading_label, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_new_hint) {
+        bool show = s_new_hint_visible && total > 0U;
+        if (show) lv_obj_remove_flag(s_new_hint, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(s_new_hint, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void scroll_to_y_programmatic(int32_t y)
+{
+    if (!s_list) return;
+    s_suppress_scroll = true;
+    lv_obj_scroll_to_y(s_list, y, LV_ANIM_OFF);
+    s_suppress_scroll = false;
+}
+
+static void request_page_throttled(int32_t page)
+{
+    if (!s_view_cb || page < 0) return;
+    uint32_t now = lv_tick_get();
+    if (page == s_last_req_page && now - s_last_req_tick_ms < 1000U)
+        return;
+    s_last_req_page = page;
+    s_last_req_tick_ms = now;
+    s_view_cb(UI_DSH_VIEW_EVENT_REQUEST_PAGE, page);
+}
+
+/* 用户滚动到已加载内容边界时请求相邻页；在最新页底部时进入跟随状态。 */
+static void evaluate_user_scroll(void)
+{
+    if (!s_list || s_ui_page_count == 0U) return;
+    int32_t scroll_y = lv_obj_get_scroll_y(s_list);
+    if (scroll_y < 0) scroll_y = 0;
+    int32_t bottom = lv_obj_get_scroll_bottom(s_list);
+    bool at_top = scroll_y <= 2;
+    bool at_bottom = bottom <= 2;
+    int32_t low = s_ui_pages[0]->page_index;
+    int32_t high = s_ui_pages[s_ui_page_count - 1U]->page_index;
+    if (at_top && low > 0) request_page_throttled(low - 1);
+    if (at_bottom && high >= 0 &&
+        (uint32_t)(high + 1) < s_view_page_count)
+        request_page_throttled(high + 1);
+    bool following = at_bottom && s_view_page_count > 0U &&
+                     s_view_latest_page >= 0 &&
+                     high == s_view_latest_page;
+    if (following != s_following_latest) {
+        s_following_latest = following;
+        if (s_view_cb)
+            s_view_cb(UI_DSH_VIEW_EVENT_FOLLOWING_LATEST,
+                      following ? 1 : 0);
+    }
+}
+
+static void list_scroll_cb(lv_event_t *event)
+{
+    (void)event;
+    refresh_visible_rows();
+    if (s_suppress_scroll) return;
+    evaluate_user_scroll();
+}
+
+static void tick_timer_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    if (!s_page || lv_obj_has_flag(s_page, LV_OBJ_FLAG_HIDDEN)) return;
+    refresh_visible_rows();
+}
 
 /* ============================ 停止键 ============================ */
 
@@ -785,18 +960,48 @@ void ui_dsh_monitor_create(lv_obj_t *parent)
         s_rows[i] = row;
     }
 
-    /* 固定 PSRAM 行缓冲：步骤快照、最终回答打包文本与行偏移；只在创建时
-     * 分配一次，后续 chunk/步骤更新不动态申请。 */
-    s_step_snap = lv_malloc(sizeof(*s_step_snap) * DSH_MAX_STEPS);
-    s_ans_lines = lv_malloc(DSH_ANS_PACK_MAX);
-    s_ans_line_off = lv_malloc(sizeof(*s_ans_line_off) * DSH_ANS_MAX_LINES);
-    if (!s_step_snap || !s_ans_lines || !s_ans_line_off) {
-        if (s_step_snap) lv_free(s_step_snap);
-        if (s_ans_lines) lv_free(s_ans_lines);
-        if (s_ans_line_off) lv_free(s_ans_line_off);
-        s_step_snap = NULL;
-        s_ans_lines = NULL;
-        s_ans_line_off = NULL;
+    /* 滚动区内“正在加载...”占位：页面未到达时显示，不新建独立页面/弹窗。 */
+    s_loading_label = lv_label_create(s_page);
+    lv_obj_set_size(s_loading_label, DSH_ROW_WIDTH, DSH_ROW_HEIGHT);
+    lv_obj_set_style_text_align(s_loading_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(s_loading_label, UI_COLOR_TEXT_SECONDARY, 0);
+    lv_obj_set_style_text_font(s_loading_label, ui_font_18(), 0);
+    lv_obj_align(s_loading_label, LV_ALIGN_TOP_LEFT, DSH_LIST_X,
+                 DSH_LIST_Y + DSH_LIST_HEIGHT / 2 - 11);
+    lv_label_set_text(s_loading_label, "正在加载...");
+    lv_obj_add_flag(s_loading_label, LV_OBJ_FLAG_HIDDEN);
+
+    /* “有新内容”提示：阅读历史期间收到新页面时显示在滚动区内右上角；
+     * 不接收触摸，不改变滚动位置。 */
+    s_new_hint = lv_obj_create(s_page);
+    lv_obj_remove_style_all(s_new_hint);
+    lv_obj_set_size(s_new_hint, 96, 28);
+    lv_obj_align(s_new_hint, LV_ALIGN_TOP_RIGHT, -38, DSH_LIST_Y + 6);
+    lv_obj_set_style_bg_color(s_new_hint, UI_COLOR_LIST_ROW_BG, 0);
+    lv_obj_set_style_bg_opa(s_new_hint, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(s_new_hint, 8, 0);
+    lv_obj_remove_flag(s_new_hint, LV_OBJ_FLAG_CLICKABLE |
+                                      LV_OBJ_FLAG_SCROLLABLE |
+                                      LV_OBJ_FLAG_EVENT_BUBBLE |
+                                      LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_t *new_hint_label = lv_label_create(s_new_hint);
+    lv_label_set_text(new_hint_label, "有新内容");
+    lv_obj_set_style_text_color(new_hint_label, UI_COLOR_TEXT, 0);
+    lv_obj_set_style_text_font(new_hint_label, ui_font_18(), 0);
+    lv_obj_center(new_hint_label);
+    lv_obj_add_flag(s_new_hint, LV_OBJ_FLAG_HIDDEN);
+
+    /* 固定两页 PSRAM 行缓冲：每页含虚拟行描述符、折行文本包和 128 个步骤
+     * 快照；只在创建时一次分配，后续页面替换/步骤更新不动态申请。 */
+    s_page_slots = lv_malloc(sizeof(ui_page_slot_t) * DSH_UI_MAX_PAGES);
+    if (s_page_slots) {
+        memset(s_page_slots, 0, sizeof(ui_page_slot_t) * DSH_UI_MAX_PAGES);
+        for (size_t i = 0; i < DSH_UI_MAX_PAGES; ++i) {
+            s_page_slots[i].page.lines = s_page_slots[i].lines;
+            s_page_slots[i].page.pack = s_page_slots[i].pack;
+            s_page_slots[i].page.steps = s_page_slots[i].steps;
+            ui_page_reset_fields(&s_page_slots[i].page);
+        }
     }
     s_tick_timer = lv_timer_create(tick_timer_cb, 200, NULL);
 
@@ -878,107 +1083,318 @@ void ui_dsh_monitor_set_task_status(const char *status)
     set_label_if_changed(s_status, status);
 }
 
-void ui_dsh_monitor_set_turn_steps(const ui_dsh_step_t *steps, size_t count,
-                                   uint32_t omitted_steps)
+void ui_dsh_monitor_set_view_callback(ui_dsh_view_cb_t cb)
 {
-    if (!s_list || !s_status) return;
-    if (!steps) count = 0;
-    if (count > DSH_MAX_STEPS) count = DSH_MAX_STEPS;
+    s_view_cb = cb;
+}
 
-    /* 记录当前是否位于底部：新步骤到达时只有原本在底部才自动跟随最新；
-     * 用户已上翻查看历史时保持原滚动位置。 */
-    const int32_t old_scroll_y = lv_obj_get_scroll_y(s_list);
-    const bool was_at_bottom = lv_obj_get_scroll_bottom(s_list) <= 2;
-
-    if (s_step_snap) {
-        for (size_t i = 0; i < count; ++i) {
-            dsh_ui_step_snap_t *dst = &s_step_snap[i];
-            memset(dst, 0, sizeof(*dst));
-            const char *label = steps[i].label ? steps[i].label : "";
-            snprintf(dst->label, sizeof(dst->label), "%s", label);
-            uint8_t state = (uint8_t)steps[i].state;
-            if (state > UI_DSH_STEP_CANCELLED) state = UI_DSH_STEP_CANCELLED;
-            dst->state = state;
-            dst->duration_ms = steps[i].duration_ms;
-        }
-        s_step_count = count;
-    } else {
-        s_step_count = 0;
+void ui_dsh_monitor_reset_turn(void)
+{
+    if (s_page_slots) {
+        for (size_t i = 0; i < DSH_UI_MAX_PAGES; ++i)
+            ui_page_reset_fields(&s_page_slots[i].page);
     }
-    s_omitted_steps = omitted_steps;
-    s_steps_tick_ms = lv_tick_get();
-
-    size_t total = ui_total_lines();
-    update_status_and_tray(total);
-    lv_obj_update_layout(s_list);
-    if (total == 0U) {
+    s_ui_page_count = 0;
+    s_following_latest = true;
+    s_new_hint_visible = false;
+    s_last_req_page = -1;
+    s_last_req_tick_ms = 0;
+    if (s_list) {
+        s_suppress_scroll = true;
         lv_obj_scroll_to_y(s_list, 0, LV_ANIM_OFF);
-    } else if (was_at_bottom) {
-        /* 跟随最新步骤（时间线末尾）。 */
-        lv_obj_scroll_to_y(s_list, LV_COORD_MAX, LV_ANIM_OFF);
-    } else {
-        /* 已向上翻阅：保持当前位置，不因追加/更新而跳动。 */
-        lv_obj_scroll_to_y(s_list, old_scroll_y, LV_ANIM_OFF);
+        s_suppress_scroll = false;
     }
+    update_layout_state();
     refresh_visible_rows();
 }
 
-void ui_dsh_monitor_set_final_answer(const char *text, size_t len,
-                                     bool truncated)
+void ui_dsh_monitor_set_view_info(uint32_t page_count, int32_t latest_page)
 {
-    if (!s_list || !s_status) return;
-    if (!text || len == 0U || len > DSH_FINAL_ANSWER_MAX) {
-        text = NULL;
-        len = 0U;
-        truncated = false;
+    if (page_count == 0U) {
+        latest_page = -1;
+    } else if (latest_page < 0 || (uint32_t)latest_page >= page_count) {
+        latest_page = (int32_t)page_count - 1;
     }
-    uint64_t hash = text ? fnv1a64(text, len) : 0ULL;
-    if (s_answer_visible == (text != NULL) && s_ans_src_len == len &&
-        s_ans_src_hash == hash && s_ans_src_truncated == truncated)
-        return;
+    s_view_page_count = page_count;
+    s_view_latest_page = latest_page;
+    update_layout_state();
+    if (s_list) lv_obj_update_layout(s_list);
+    refresh_visible_rows();
+    if (s_following_latest && page_count > 0U && latest_page >= 0 &&
+        !find_page_by_index(latest_page)) {
+        request_page_throttled(latest_page);
+    }
+}
 
-    lv_obj_update_layout(s_list);
-    const int32_t old_scroll_y = lv_obj_get_scroll_y(s_list);
-    const bool was_at_bottom = lv_obj_get_scroll_bottom(s_list) <= 2;
+void ui_dsh_monitor_set_new_content_hint(bool show)
+{
+    s_new_hint_visible = show;
+    update_layout_state();
+}
 
-    s_ans_line_count = 0;
-    s_ans_pack_len = 0;
-    s_answer_visible = false;
-    s_answer_truncated = truncated;
-    if (text && len > 0U) {
-        if (build_answer_lines(text, len)) {
-            s_answer_visible = true;
-        } else {
-            s_ans_line_count = 0;
-            s_ans_pack_len = 0;
+void ui_dsh_monitor_set_pages(const ui_dsh_page_view_t *pages, size_t count)
+{
+    if (!s_list || !s_page_slots) return;
+    if (!pages) count = 0;
+    if (count > DSH_UI_MAX_PAGES) count = DSH_UI_MAX_PAGES;
+
+    ui_dsh_page_view_t sorted[DSH_UI_MAX_PAGES];
+    for (size_t i = 0; i < count; ++i) sorted[i] = pages[i];
+    if (count == 2 && sorted[0].page_index > sorted[1].page_index) {
+        ui_dsh_page_view_t tmp = sorted[0];
+        sorted[0] = sorted[1];
+        sorted[1] = tmp;
+    }
+
+    /* 记录改动前的阅读锚点（页号 + 页内行 + 像素余量）；页面插入/淘汰时
+     * 尽量让屏幕上的内容保持不动，避免跳到无关位置。 */
+    bool had_pages = s_ui_page_count > 0U;
+    int32_t old_scroll = lv_obj_get_scroll_y(s_list);
+    if (old_scroll < 0) old_scroll = 0;
+    int32_t anchor_page = -1;
+    size_t anchor_line = 0;
+    int32_t anchor_frac = 0;
+    if (had_pages && ui_total_lines() > 0U) {
+        size_t gline = (size_t)(old_scroll / DSH_ROW_PITCH);
+        size_t before = 0;
+        bool found = false;
+        for (size_t i = 0; i < s_ui_page_count; ++i) {
+            ui_page_t *pg = s_ui_pages[i];
+            if (!pg) continue;
+            if (gline < before + pg->line_count) {
+                anchor_page = pg->page_index;
+                anchor_line = gline - before;
+                anchor_frac = old_scroll % DSH_ROW_PITCH;
+                found = true;
+                break;
+            }
+            before += pg->line_count;
+        }
+        if (!found) {
+            ui_page_t *last = s_ui_pages[s_ui_page_count - 1U];
+            anchor_page = last->page_index;
+            anchor_line = last->line_count > 0U ? last->line_count - 1U : 0U;
+            anchor_frac = 0;
         }
     }
-    s_ans_src_len = len;
-    s_ans_src_hash = hash;
-    s_ans_src_truncated = truncated;
 
-    size_t total = ui_total_lines();
-    update_status_and_tray(total);
-    lv_obj_update_layout(s_list);
-    if (total == 0U) {
-        lv_obj_scroll_to_y(s_list, 0, LV_ANIM_OFF);
-    } else if (s_answer_visible) {
-        if (was_at_bottom) {
-            /* 位于底部时自动滚到“最终回答”标题开头（受底部边界约束）。 */
-            size_t heading_line = (s_omitted_steps > 0U ? 1U : 0U) +
-                                  s_step_count;
-            lv_obj_scroll_to_y(s_list,
-                               (int32_t)heading_line * DSH_ROW_PITCH,
-                               LV_ANIM_OFF);
-        } else {
-            /* 用户已上翻：不强行拉回底部，保持原位置。 */
-            lv_obj_scroll_to_y(s_list, old_scroll_y, LV_ANIM_OFF);
+    /* 复用 page_index + revision 均未变化的页缓冲，其余槽位先释放再构建
+     * 新页；接收中的页面不会列入这里，因此最多仍只保留两页完整内容。 */
+    int view_slot[DSH_UI_MAX_PAGES] = {-1, -1};
+    bool slot_used[DSH_UI_MAX_PAGES] = {false, false};
+    for (size_t j = 0; j < count; ++j) {
+        for (size_t i = 0; i < DSH_UI_MAX_PAGES; ++i) {
+            ui_page_t *pg = &s_page_slots[i].page;
+            if (pg->valid && pg->page_index == sorted[j].page_index &&
+                pg->revision == sorted[j].revision) {
+                view_slot[j] = (int)i;
+                slot_used[i] = true;
+                break;
+            }
         }
-    } else if (was_at_bottom) {
-        lv_obj_scroll_to_y(s_list, LV_COORD_MAX, LV_ANIM_OFF);
+    }
+    for (size_t i = 0; i < DSH_UI_MAX_PAGES; ++i) {
+        if (!slot_used[i]) ui_page_reset_fields(&s_page_slots[i].page);
+    }
+    for (size_t j = 0; j < count; ++j) {
+        if (view_slot[j] >= 0) continue;
+        int free_slot = -1;
+        for (size_t i = 0; i < DSH_UI_MAX_PAGES; ++i) {
+            if (!slot_used[i]) {
+                free_slot = (int)i;
+                break;
+            }
+        }
+        if (free_slot < 0) break;
+        slot_used[free_slot] = true;
+        if (build_page_from_view(&s_page_slots[free_slot], &sorted[j]))
+            view_slot[j] = free_slot;
+        else
+            ui_page_reset_fields(&s_page_slots[free_slot].page);
+    }
+
+    s_ui_page_count = 0;
+    for (size_t j = 0; j < count; ++j) {
+        if (view_slot[j] >= 0)
+            s_ui_pages[s_ui_page_count++] = &s_page_slots[view_slot[j]].page;
+    }
+
+    update_layout_state();
+    lv_obj_update_layout(s_list);
+    bool has_pages = s_ui_page_count > 0U;
+
+    if (s_following_latest && s_view_page_count > 0U) {
+        ui_page_t *latest = find_page_by_index(s_view_latest_page);
+        if (latest) {
+            /* 步骤页跟随到底部最新步骤；最终回答页停在页开头，避免只看
+             * 到长答案末尾。 */
+            int32_t target = latest->has_answer
+                ? (int32_t)(page_start_lines(latest) * DSH_ROW_PITCH)
+                : LV_COORD_MAX;
+            scroll_to_y_programmatic(target);
+        } else if (!has_pages) {
+            scroll_to_y_programmatic(0);
+        } else {
+            scroll_to_y_programmatic(old_scroll);
+        }
+    } else if (has_pages && anchor_page >= 0) {
+        ui_page_t *ap = find_page_by_index(anchor_page);
+        if (ap) {
+            size_t line = anchor_line;
+            if (ap->line_count == 0U) line = 0U;
+            else if (line >= ap->line_count) line = ap->line_count - 1U;
+            int32_t target = (int32_t)((page_start_lines(ap) + line) *
+                                       DSH_ROW_PITCH) + anchor_frac;
+            scroll_to_y_programmatic(target);
+        } else if (has_pages) {
+            /* 原阅读页已被淘汰：退回页号最接近的已加载页开头。 */
+            ui_page_t *pick = s_ui_pages[0];
+            int32_t pick_diff = pick->page_index >= anchor_page
+                                    ? pick->page_index - anchor_page
+                                    : anchor_page - pick->page_index;
+            for (size_t i = 1; i < s_ui_page_count; ++i) {
+                ui_page_t *cand = s_ui_pages[i];
+                int32_t diff = cand->page_index >= anchor_page
+                                   ? cand->page_index - anchor_page
+                                   : anchor_page - cand->page_index;
+                if (diff < pick_diff) {
+                    pick = cand;
+                    pick_diff = diff;
+                }
+            }
+            scroll_to_y_programmatic(
+                (int32_t)(page_start_lines(pick) * DSH_ROW_PITCH));
+        } else {
+            scroll_to_y_programmatic(0);
+        }
     } else {
-        lv_obj_scroll_to_y(s_list, old_scroll_y, LV_ANIM_OFF);
+        scroll_to_y_programmatic(0);
     }
+    refresh_visible_rows();
+
+    /* 跟随最新页且当前只加载了最新页时，预取上一页，方便直接向上滚动；
+     * 后端会保留相邻页并用第二个槽位装载。 */
+    if (s_following_latest && s_ui_page_count == 1U &&
+        s_view_latest_page >= 0 &&
+        s_ui_pages[0]->page_index == s_view_latest_page &&
+        s_ui_pages[0]->page_index > 0) {
+        request_page_throttled(s_ui_pages[0]->page_index - 1);
+    }
+}
+
+void ui_dsh_monitor_upsert_step(const ui_dsh_step_view_t *sv)
+{
+    if (!sv || !sv->id || !sv->id[0] || !s_page_slots || !s_list) return;
+    ui_page_t *pg = find_page_by_index(sv->page);
+    if (!pg) return;
+    uint8_t new_state = (uint8_t)sv->state;
+    if (new_state > UI_DSH_STEP_CANCELLED) new_state = UI_DSH_STEP_CANCELLED;
+    const char *label = sv->label ? sv->label : "";
+    const char *detail = sv->detail ? sv->detail : "";
+
+    int32_t idx = -1;
+    for (size_t i = 0; i < pg->step_count; ++i) {
+        if (strcmp(pg->steps[i].id, sv->id) == 0) {
+            idx = (int32_t)i;
+            break;
+        }
+    }
+    int32_t old_scroll = lv_obj_get_scroll_y(s_list);
+    if (old_scroll < 0) old_scroll = 0;
+
+    if (idx >= 0) {
+        ui_step_snap_t *st = &pg->steps[idx];
+        bool old_has = st->detail[0] != '\0';
+        bool new_has = detail[0] != '\0';
+        int32_t step_line = -1;
+        for (size_t i = 0; i < pg->line_count; ++i) {
+            if (pg->lines[i].type == UI_LINE_STEP &&
+                pg->lines[i].ref == (uint16_t)idx) {
+                step_line = (int32_t)i;
+                break;
+            }
+        }
+        snprintf(st->label, sizeof(st->label), "%s", label);
+        st->state = new_state;
+        st->duration_ms = sv->duration_ms;
+        st->tick_ms = lv_tick_get();
+        bool layout_changed = false;
+        if (old_has && !new_has) {
+            st->detail[0] = '\0';
+            if (step_line >= 0 &&
+                (size_t)step_line + 1U < pg->line_count &&
+                pg->lines[step_line + 1].type == UI_LINE_STEP_DETAIL &&
+                pg->lines[step_line + 1].ref == (uint16_t)idx) {
+                size_t pos = (size_t)step_line + 1U;
+                if (pos + 1U < pg->line_count) {
+                    memmove(&pg->lines[pos], &pg->lines[pos + 1U],
+                            (pg->line_count - pos - 1U) * sizeof(pg->lines[0]));
+                }
+                pg->line_count--;
+                layout_changed = true;
+            }
+        } else if (!old_has && new_has) {
+            if (step_line >= 0 &&
+                pg->line_count < DSH_UI_PAGE_MAX_LINES) {
+                snprintf(st->detail, sizeof(st->detail), "%s", detail);
+                size_t pos = (size_t)step_line + 1U;
+                if (pos < pg->line_count) {
+                    memmove(&pg->lines[pos + 1U], &pg->lines[pos],
+                            (pg->line_count - pos) * sizeof(pg->lines[0]));
+                }
+                pg->lines[pos].type = UI_LINE_STEP_DETAIL;
+                pg->lines[pos].ref = (uint16_t)idx;
+                pg->lines[pos].role = 0;
+                pg->line_count++;
+                layout_changed = true;
+            } else {
+                st->detail[0] = '\0';
+            }
+        } else if (new_has) {
+            snprintf(st->detail, sizeof(st->detail), "%s", detail);
+        } else {
+            st->detail[0] = '\0';
+        }
+        if (layout_changed) {
+            update_layout_state();
+            lv_obj_update_layout(s_list);
+            if (s_following_latest &&
+                find_page_by_index(s_view_latest_page) == pg)
+                scroll_to_y_programmatic(LV_COORD_MAX);
+            else
+                scroll_to_y_programmatic(old_scroll);
+        }
+        refresh_visible_rows();
+        return;
+    }
+
+    /* 新步骤追加到所属缓存页末尾（步骤首次出现顺序）。 */
+    if (pg->step_count >= DSH_UI_PAGE_MAX_STEPS) return;
+    size_t need = 1U + (detail[0] ? 1U : 0U);
+    if (pg->line_count + need > DSH_UI_PAGE_MAX_LINES) return;
+    ui_step_snap_t *st = &pg->steps[pg->step_count];
+    memset(st, 0, sizeof(*st));
+    snprintf(st->id, sizeof(st->id), "%s", sv->id);
+    snprintf(st->label, sizeof(st->label), "%s", label);
+    snprintf(st->detail, sizeof(st->detail), "%s", detail);
+    st->state = new_state;
+    st->duration_ms = sv->duration_ms;
+    st->tick_ms = lv_tick_get();
+    uint16_t sidx = (uint16_t)pg->step_count;
+    if (!page_push_line(pg, UI_LINE_STEP, sidx, 0)) return;
+    if (st->detail[0] &&
+        !page_push_line(pg, UI_LINE_STEP_DETAIL, sidx, 0)) {
+        pg->line_count--;
+        return;
+    }
+    pg->step_count++;
+
+    update_layout_state();
+    lv_obj_update_layout(s_list);
+    if (s_following_latest && find_page_by_index(s_view_latest_page) == pg)
+        scroll_to_y_programmatic(LV_COORD_MAX);
+    else
+        scroll_to_y_programmatic(old_scroll);
     refresh_visible_rows();
 }
 

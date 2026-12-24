@@ -1,6 +1,6 @@
 /**
  * @file u4_dsh.h
- * @brief U4 DSH device bridge network relay (v4 UDP discovery + TCP server).
+ * @brief U4 DSH device bridge network relay (v5 UDP discovery + TCP server).
  *
  * The P4 has no Wi-Fi radio. The U4 owns the STA netif and runs the plaintext
  * UDP discovery responder (47320) and TCP listener (47321) only while the

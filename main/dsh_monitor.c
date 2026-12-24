@@ -1,15 +1,17 @@
 /**
  * @file dsh_monitor.c
- * @brief DSH 监控后端（协议 v4 状态机 + U4 网络转发对接 + 现有 UI 驱动）。
+ * @brief DSH 监控后端（协议 v5 分页状态机 + U4 网络转发对接 + UI 驱动）。
  *
  * 数据流：
  *   U4 UDP/TCP 网络 <-> SDIO 分片 <-> bt_link worker <-> PSRAM 事件槽
  *   -> dsh worker(本文件) -> ui_dsh_monitor (LVGL 锁) / bt_link TX 槽。
  *
- * v4 只维护当前最新一轮：紧凑步骤（id/中文 label/state/duration，最多
- * 256 行）、省略计数和固定 16 KiB 最终回答缓冲。除配对凭据（token/pcName/
- * 来源 IP，存既有 NVS "player" 命名空间的小 key）外，步骤、最终回答、
- * 审批文本只保存在 PSRAM，断线/退出模式/复位即清空，不写 Flash。
+ * v5 只维护当前最新一轮的分页转录：设备最多缓存两页（含正在接收的页），
+ * reset/view_meta 驱动 pageCount/latestPage，设备按需发送 page_request，
+ * 收齐 page_begin/page_items/page_end 后原子替换缓存页。步骤状态通过
+ * upsert_step 更新已缓存页；命令摘要 detail 随步骤保存。除配对凭据
+ * （token/pcName/来源 IP，存既有 NVS "player" 命名空间小 key）外，页面、
+ * 步骤、摘要、审批文本只保存在 PSRAM，断线/退出模式/复位即清空，不写 Flash。
  */
 
 #include "dsh_monitor.h"
@@ -49,8 +51,8 @@ static const char *TAG = "dsh_monitor";
 #define DSH_POLL_MS           20U
 #define DSH_UI_POLL_US        (100LL * 1000)
 
-#define DSH_PROTOCOL_VERSION  4
-#define DSH_PROTOCOL_ID       "dsh-device-bridge/4"
+#define DSH_PROTOCOL_VERSION  5
+#define DSH_PROTOCOL_ID       "dsh-device-bridge/5"
 #define DSH_CONN_COUNT        LINK_DSH_CONN_MAX
 #define DSH_FRAME_MAX         8192U
 /* 接收缓冲需容纳“一帧最大值 + 下一块 U4 转发数据”：同一块里可能同时包含
@@ -58,10 +60,16 @@ static const char *TAG = "dsh_monitor";
 #define DSH_RX_BUF_SIZE       (4U + DSH_FRAME_MAX + LINK_DSH_DATA_MAX + 1U)
 #define DSH_TITLE_MAX         160U
 #define DSH_BINDING_MAX       96U
-#define DSH_STEPS_MAX         256U
 #define DSH_STEP_ID_MAX       96U
 #define DSH_STEP_LABEL_MAX    48U
-#define DSH_FINAL_ANSWER_MAX  16384U
+#define DSH_STEP_DETAIL_MAX   200U
+#define DSH_PAGE_SLOTS        2U
+#define DSH_PAGE_MAX_STEPS    128U
+#define DSH_PAGE_MAX_ITEMS    160U
+#define DSH_PAGE_MAX_TEXT     8192U
+#define DSH_TEXT_ITEM_MAX     1024U
+/* 文本池：每页文本字节 <=8192，加每个文本条目一个 NUL（最多160项）。 */
+#define DSH_PAGE_POOL_MAX     (DSH_PAGE_MAX_TEXT + DSH_PAGE_MAX_ITEMS + 1U)
 #define DSH_AP_ID_MAX         96U
 #define DSH_AP_TOOL_MAX       96U
 #define DSH_AP_TEXT_MAX       2000U
@@ -88,6 +96,8 @@ static const char *TAG = "dsh_monitor";
 #define DSH_STOP_ACK_TIMEOUT_US  (5LL * 1000 * 1000)
 #define DSH_STATE_RETRY_US       (200LL * 1000)
 #define DSH_STATE_PERIOD_US      (500LL * 1000)
+#define DSH_PAGE_TX_TIMEOUT_US   (10LL * 1000 * 1000)
+#define DSH_PAGE_RETRY_US        (1000LL * 1000)
 
 /* ============================ 数据结构 ============================ */
 
@@ -98,13 +108,49 @@ enum {
     DSH_STEP_CANCELLED,
 };
 
+enum {
+    DSH_PITEM_TEXT = 0,
+    DSH_PITEM_STEP = 1,
+};
+
+enum {
+    DSH_TEXT_USER = 0,
+    DSH_TEXT_ANSWER = 1,
+};
+
+enum {
+    DSH_SLOT_FREE = 0,
+    DSH_SLOT_RECEIVING,
+    DSH_SLOT_COMPLETE,
+};
+
+/* 页内条目：文本条目把正文放在页 text pool；步骤内联保存 id/label/detail。 */
 typedef struct {
+    uint8_t kind;
+    uint8_t role_or_state; /* text: role；step: DSH_STEP_* */
+    bool ui_dirty;         /* 增量 upsert_step 尚未同步到 UI */
+    int32_t page;
+    uint16_t text_off;     /* text item 在页 pool 的偏移 */
+    uint16_t text_len;
+    uint32_t duration_ms;  /* step：running 种子 / 终态耗时 */
+    int64_t anchor_us;     /* step running：now_us - duration_ms*1000 */
     char id[DSH_STEP_ID_MAX + 1];
     char label[DSH_STEP_LABEL_MAX + 1];
-    uint8_t state;
-    uint32_t duration_ms; /* running: 种子；终态：最终耗时 */
-    int64_t anchor_us;    /* running: now_us - duration_ms*1000 */
-} dsh_step_t;
+    char detail[DSH_STEP_DETAIL_MAX + 1];
+} dsh_page_item_t;
+
+/* 一页固定 PSRAM 槽位：完整或正在接收时占用；最多两槽。 */
+typedef struct {
+    uint8_t state; /* DSH_SLOT_* */
+    int32_t page_index;
+    uint32_t revision;
+    uint16_t item_count;
+    uint16_t step_count;
+    uint32_t text_bytes; /* 文本片段字节 + 步骤 detail 字节，<=8192 */
+    uint16_t pool_len;
+    char pool[DSH_PAGE_POOL_MAX];
+    dsh_page_item_t items[DSH_PAGE_MAX_ITEMS];
+} dsh_page_slot_t;
 
 typedef struct {
     char id[DSH_AP_ID_MAX + 1];
@@ -122,19 +168,12 @@ typedef struct {
     bool has_binding;
     bool has_turn;
     int64_t turn;
-    uint32_t omitted_steps;
-    uint16_t step_count;
-    dsh_step_t steps[DSH_STEPS_MAX];
+    uint32_t page_count;
+    int32_t latest_page; /* -1 表示 latestPage=null */
+    dsh_page_slot_t pages[DSH_PAGE_SLOTS];
     bool approval_active;
     bool approval_decision_sent;
     dsh_approval_data_t approval;
-    /* 最终回答：接收/显示状态；正文固定保存在 s_answer_buf。 */
-    bool answer_receiving;
-    bool answer_visible;
-    bool answer_truncated;
-    uint32_t answer_total_bytes;
-    uint32_t answer_sent_bytes;
-    uint32_t answer_len;
 } dsh_model_t;
 
 enum {
@@ -199,16 +238,37 @@ static bool s_initialized;
 static TaskHandle_t s_task;
 static QueueHandle_t s_evt_q;
 static QueueHandle_t s_action_q;
+static QueueHandle_t s_view_q;
 static dsh_model_t *s_model;
 static dsh_conn_t *s_conns;
 static dsh_tx_slot_t *s_tx_slots;
 static dsh_evt_slot_t *s_evt_slots;
-/* 最终回答固定 PSRAM 缓冲（临时接收与完整显示共用；上限 16 KiB + NUL）。 */
-static char *s_answer_buf;
-/* 传给 UI 层的步骤快照视图；在 LVGL 锁内填充/调用，内容立即被 UI 复制。 */
-static ui_dsh_step_t *s_ui_steps;
-static bool s_ui_answer_dirty = true;
+/* UI 页面快照组装用的固定 PSRAM 条目数组（最多 2 页 ×160 项）。 */
+static ui_dsh_page_item_t *s_ui_page_items;
 static bool s_ui_reset_pending = true;
+static bool s_ui_view_dirty = true;
+static bool s_ui_pages_dirty = true;
+static bool s_ui_hint_dirty = true;
+
+/* UI 回调 -> worker 的轻量事件（滚动请求页/跟随状态变化）。 */
+typedef struct {
+    uint8_t type;
+    int32_t value;
+} dsh_view_msg_t;
+
+/* 页面请求与两页缓存调度状态（仅 worker 访问）。 */
+static uint32_t s_page_rev_seq;
+static bool s_following_latest = true;
+static bool s_newest_indicator;
+static int32_t s_pending_page = -1;
+static int32_t s_retry_page = -1;
+static int64_t s_retry_at_us;
+static bool s_page_tx_active;
+static int32_t s_tx_page = -1;
+static int32_t s_tx_slot = -1;
+static bool s_tx_started;
+static bool s_tx_discard;
+static int64_t s_tx_started_us;
 
 static atomic_uint s_evt_used;
 static atomic_bool s_evt_overflow;
@@ -399,23 +459,90 @@ static bool parse_step_state(const char *state, uint8_t *out)
     return true;
 }
 
-static uint32_t step_elapsed_ms(const dsh_step_t *st, int64_t now)
+typedef struct {
+    char id[DSH_STEP_ID_MAX + 1];
+    char label[DSH_STEP_LABEL_MAX + 1];
+    char detail[DSH_STEP_DETAIL_MAX + 1];
+    uint8_t state;
+    uint32_t duration_ms;
+    int32_t page;
+} dsh_parsed_step_t;
+
+/* 解析 v5 step 对象：id/label/state/durationMs/page 必需，detail 可选。 */
+static bool parse_step_obj(const cJSON *obj, dsh_parsed_step_t *out)
 {
-    if (!st) return 0;
-    if (st->state != DSH_STEP_RUNNING) return st->duration_ms;
-    int64_t elapsed = (now - st->anchor_us) / 1000LL;
+    if (!cJSON_IsObject(obj) || !out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!json_get_string(obj, "id", out->id, sizeof(out->id),
+                         DSH_STEP_ID_MAX, true) ||
+        !out->id[0])
+        return false;
+    if (!json_get_string(obj, "label", out->label, sizeof(out->label),
+                         DSH_STEP_LABEL_MAX, true) ||
+        !out->label[0])
+        return false;
+    char state[16];
+    if (!json_get_string(obj, "state", state, sizeof(state),
+                         sizeof(state) - 1, true) ||
+        !parse_step_state(state, &out->state))
+        return false;
+    if (!json_get_nonneg_u32(obj, "durationMs", &out->duration_ms))
+        return false;
+    const cJSON *page = cJSON_GetObjectItemCaseSensitive(obj, "page");
+    if (!page || !cJSON_IsNumber(page)) return false;
+    double pd = page->valuedouble;
+    if (!(pd >= 0.0) || pd > 2147483647.0) return false;
+    int32_t pv = (int32_t)pd;
+    if ((double)pv != pd) return false;
+    out->page = pv;
+    const cJSON *detail = cJSON_GetObjectItemCaseSensitive(obj, "detail");
+    if (detail && !cJSON_IsNull(detail)) {
+        if (!cJSON_IsString(detail) || !detail->valuestring) return false;
+        size_t dlen = strlen(detail->valuestring);
+        if (dlen > DSH_STEP_DETAIL_MAX) return false;
+        memcpy(out->detail, detail->valuestring, dlen);
+        out->detail[dlen] = '\0';
+    }
+    return true;
+}
+
+/* 解析 pageCount/latestPage 组合：pageCount==0 时 latestPage 必须为 null，
+ * 否则 latestPage 必须等于 pageCount-1。 */
+static bool json_get_page_meta(const cJSON *root, uint32_t *page_count,
+                               int32_t *latest_page)
+{
+    uint32_t pc = 0;
+    if (!json_get_nonneg_u32(root, "pageCount", &pc) ||
+        pc > 2147483647U)
+        return false;
+    const cJSON *lp = cJSON_GetObjectItemCaseSensitive(root, "latestPage");
+    if (!lp) return false;
+    if (pc == 0U) {
+        if (!cJSON_IsNull(lp)) return false;
+        if (page_count) *page_count = 0;
+        if (latest_page) *latest_page = -1;
+        return true;
+    }
+    if (!cJSON_IsNumber(lp)) return false;
+    double d = lp->valuedouble;
+    if (!(d >= 0.0) || d > 2147483647.0) return false;
+    int32_t v = (int32_t)d;
+    if ((double)v != d || v != (int32_t)(pc - 1U)) return false;
+    if (page_count) *page_count = pc;
+    if (latest_page) *latest_page = v;
+    return true;
+}
+
+static uint32_t page_item_elapsed_ms(const dsh_page_item_t *it, int64_t now)
+{
+    if (!it) return 0;
+    if (it->role_or_state != DSH_STEP_RUNNING ||
+        it->kind != DSH_PITEM_STEP)
+        return it->duration_ms;
+    int64_t elapsed = (now - it->anchor_us) / 1000LL;
     if (elapsed < 0) elapsed = 0;
     if (elapsed > (int64_t)UINT32_MAX) elapsed = UINT32_MAX;
     return (uint32_t)elapsed;
-}
-
-/* 丢弃正在接收/尚未提交的最终回答；已完整显示的答案不受影响。 */
-static void answer_discard_receiving(void)
-{
-    if (!s_model) return;
-    s_model->answer_receiving = false;
-    s_model->answer_len = 0;
-    if (s_answer_buf) s_answer_buf[0] = '\0';
 }
 
 static dsh_conn_t *conn_by_id(uint8_t conn_id)
@@ -551,15 +678,78 @@ static void dsh_ui_action_cb(ui_dsh_action_t action)
     (void)xQueueSend(s_action_q, &a, 0);
 }
 
+/* UI 滚动/页面请求回调：运行在 LVGL 任务，只投递轻量队列给 worker。 */
+static void dsh_ui_view_cb(ui_dsh_view_event_t event, int32_t value)
+{
+    if (!s_view_q) return;
+    dsh_view_msg_t msg = {.type = (uint8_t)event, .value = value};
+    (void)xQueueSend(s_view_q, &msg, 0);
+}
+
+/* ============================ 页面缓存/传输辅助 ============================ */
+
+static void page_slot_clear(dsh_page_slot_t *slot)
+{
+    if (!slot) return;
+    slot->state = DSH_SLOT_FREE;
+    slot->page_index = -1;
+    slot->revision = 0;
+    slot->item_count = 0;
+    slot->step_count = 0;
+    slot->text_bytes = 0;
+    slot->pool_len = 0;
+    slot->pool[0] = '\0';
+}
+
+static void page_cancel_transfer(bool release_slot)
+{
+    if (release_slot && s_model && s_tx_slot >= 0 &&
+        s_tx_slot < (int32_t)DSH_PAGE_SLOTS) {
+        page_slot_clear(&s_model->pages[s_tx_slot]);
+    }
+    s_page_tx_active = false;
+    s_tx_page = -1;
+    s_tx_slot = -1;
+    s_tx_started = false;
+    s_tx_discard = false;
+    s_tx_started_us = 0;
+}
+
+static dsh_page_slot_t *page_find_complete_slot(int32_t page)
+{
+    if (!s_model || page < 0) return NULL;
+    for (unsigned i = 0; i < DSH_PAGE_SLOTS; ++i) {
+        dsh_page_slot_t *slot = &s_model->pages[i];
+        if (slot->state == DSH_SLOT_COMPLETE &&
+            slot->page_index == page)
+            return slot;
+    }
+    return NULL;
+}
+
+static bool page_is_cached(int32_t page)
+{
+    return page_find_complete_slot(page) != NULL;
+}
+
 /* ============================ 模型/连接清理 ============================ */
 
 static void dsh_clear_model(void)
 {
     if (!s_model) return;
     memset(s_model, 0, sizeof(*s_model));
-    if (s_answer_buf) s_answer_buf[0] = '\0';
+    for (unsigned i = 0; i < DSH_PAGE_SLOTS; ++i)
+        s_model->pages[i].page_index = -1;
+    s_pending_page = -1;
+    s_retry_page = -1;
+    s_retry_at_us = 0;
+    page_cancel_transfer(false);
+    s_following_latest = true;
+    s_newest_indicator = false;
     s_ui_reset_pending = true;
-    s_ui_answer_dirty = true;
+    s_ui_view_dirty = true;
+    s_ui_pages_dirty = true;
+    s_ui_hint_dirty = true;
     s_ui_dirty = true;
 }
 
@@ -960,6 +1150,157 @@ static void handle_welcome(uint8_t conn_id, dsh_conn_t *c, const cJSON *root)
     ESP_LOGI(TAG, "DSH client connected (conn %u)", conn_id);
 }
 
+static bool view_binding_turn_match(const cJSON *root)
+{
+    if (!s_model) return false;
+    const cJSON *b = cJSON_GetObjectItemCaseSensitive(root, "binding");
+    if (s_model->has_binding) {
+        if (!b || !cJSON_IsString(b) || !b->valuestring) return false;
+        if (strcmp(b->valuestring, s_model->binding) != 0) return false;
+    } else {
+        if (b && !cJSON_IsNull(b)) return false;
+    }
+    bool has_turn = false;
+    int64_t turn = 0;
+    if (!json_get_turn_value(root, "turn", false, &has_turn, &turn) ||
+        !has_turn)
+        return false;
+    if (!s_model->has_turn || turn != s_model->turn) return false;
+    return true;
+}
+
+static bool json_changed_contains(const cJSON *arr, int32_t page)
+{
+    if (!arr || !cJSON_IsArray(arr)) return false;
+    const cJSON *el = NULL;
+    cJSON_ArrayForEach(el, arr) {
+        if (!cJSON_IsNumber(el)) continue;
+        double d = el->valuedouble;
+        if (d >= 0.0 && d <= 2147483647.0 && (int32_t)d == page &&
+            (double)(int32_t)d == d)
+            return true;
+    }
+    return false;
+}
+
+/* 向电脑发送 page_request；binding/turn 来自最近一次 reset。 */
+static bool page_send_request_json(int32_t page)
+{
+    if (!s_model || s_active_conn < 0 ||
+        !conn_is_active((uint8_t)s_active_conn))
+        return false;
+    if (!s_model->has_binding || !s_model->has_turn) return false;
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return false;
+    cJSON_AddNumberToObject(root, "v", DSH_PROTOCOL_VERSION);
+    cJSON_AddStringToObject(root, "type", "page_request");
+    cJSON_AddStringToObject(root, "binding", s_model->binding);
+    cJSON_AddNumberToObject(root, "turn", (double)s_model->turn);
+    cJSON_AddNumberToObject(root, "page", page);
+    bool ok = dsh_send_json((uint8_t)s_active_conn, root, false);
+    if (!ok) ESP_LOGW(TAG, "DSH page_request %d enqueue failed", (int)page);
+    return ok;
+}
+
+/* 选择一个槽位并发出页面请求：缓存满时优先保留与目标页相邻的页，淘汰
+ * 远处页；目标页与所有缓存页都不相邻时先清空，避免缓存/显示不连续页。 */
+static bool page_prepare_and_start(int32_t page, int64_t now)
+{
+    if (!s_model || s_page_tx_active) return false;
+    if (page < 0 || (uint32_t)page >= s_model->page_count) return false;
+    if (page_is_cached(page)) return false;
+    if (!s_model->has_binding || !s_model->has_turn) return false;
+
+    /* 先入队 page_request；入队失败时不淘汰当前可显示页面，稍后重试。 */
+    if (!page_send_request_json(page)) {
+        s_retry_page = page;
+        s_retry_at_us = now + DSH_PAGE_RETRY_US;
+        return false;
+    }
+
+    int keep_slot = -1;
+    for (unsigned i = 0; i < DSH_PAGE_SLOTS; ++i) {
+        dsh_page_slot_t *slot = &s_model->pages[i];
+        if (slot->state == DSH_SLOT_COMPLETE &&
+            (slot->page_index == page - 1 || slot->page_index == page + 1)) {
+            if (keep_slot < 0) keep_slot = (int)i;
+        }
+    }
+    bool evicted = false;
+    for (unsigned i = 0; i < DSH_PAGE_SLOTS; ++i) {
+        dsh_page_slot_t *slot = &s_model->pages[i];
+        if (slot->state == DSH_SLOT_COMPLETE && (int)i != keep_slot) {
+            page_slot_clear(slot);
+            evicted = true;
+        } else if (slot->state == DSH_SLOT_RECEIVING) {
+            page_slot_clear(slot);
+            evicted = true;
+        }
+    }
+    int free_slot = -1;
+    for (unsigned i = 0; i < DSH_PAGE_SLOTS; ++i) {
+        if (s_model->pages[i].state == DSH_SLOT_FREE) {
+            free_slot = (int)i;
+            break;
+        }
+    }
+    if (free_slot < 0) return false;
+    if (evicted) {
+        s_ui_pages_dirty = true;
+        s_ui_dirty = true;
+    }
+
+    dsh_page_slot_t *slot = &s_model->pages[free_slot];
+    page_slot_clear(slot);
+    slot->state = DSH_SLOT_RECEIVING;
+    slot->page_index = page;
+    slot->revision = 0;
+    s_page_tx_active = true;
+    s_tx_page = page;
+    s_tx_slot = free_slot;
+    s_tx_started = false;
+    s_tx_discard = false;
+    s_tx_started_us = now;
+    ESP_LOGI(TAG, "DSH page_request %d (%s)", (int)page,
+             s_following_latest ? "follow" : "history");
+    return true;
+}
+
+/* 仅允许一个页面传输在途；pending/retry 在服务循环中串行发出。 */
+static void service_pages(int64_t now)
+{
+    if (!s_model) return;
+    if (s_active_conn < 0 || !conn_is_active((uint8_t)s_active_conn)) return;
+    if (!s_model->has_binding || !s_model->has_turn) return;
+
+    if (s_page_tx_active) {
+        if (s_tx_started_us && now - s_tx_started_us > DSH_PAGE_TX_TIMEOUT_US) {
+            ESP_LOGW(TAG, "DSH page %d transfer timeout", (int)s_tx_page);
+            int32_t failed = s_tx_page;
+            page_cancel_transfer(true);
+            if (failed >= 0 && (uint32_t)failed < s_model->page_count &&
+                !page_is_cached(failed)) {
+                s_retry_page = failed;
+                s_retry_at_us = now + DSH_PAGE_RETRY_US;
+            }
+        }
+        return;
+    }
+    if (s_retry_page >= 0 && now >= s_retry_at_us) {
+        int32_t page = s_retry_page;
+        s_retry_page = -1;
+        if ((uint32_t)page < s_model->page_count && !page_is_cached(page))
+            s_pending_page = page;
+    }
+    if (s_pending_page >= 0) {
+        int32_t page = s_pending_page;
+        s_pending_page = -1;
+        if ((uint32_t)page < s_model->page_count && !page_is_cached(page)) {
+            (void)page_prepare_and_start(page, now);
+        }
+    }
+}
+
 static void handle_reset_msg(uint8_t conn_id, const cJSON *root)
 {
     char title[DSH_TITLE_MAX + 1] = {0};
@@ -973,19 +1314,17 @@ static void handle_reset_msg(uint8_t conn_id, const cJSON *root)
     dsh_approval_data_t *tmp_ap = NULL;
     bool has_turn = false;
     int64_t turn = 0;
-    uint32_t omitted_steps = 0;
+    uint32_t page_count = 0;
+    int32_t latest_page = -1;
 
     if (!json_get_turn_value(root, "turn", true, &has_turn, &turn)) {
         (void)send_error_json(conn_id, "invalid_message", "invalid turn", false);
         return;
     }
-    const cJSON *om = cJSON_GetObjectItemCaseSensitive(root, "omittedSteps");
-    if (om && !cJSON_IsNull(om)) {
-        if (!json_get_nonneg_u32(root, "omittedSteps", &omitted_steps)) {
-            (void)send_error_json(conn_id, "invalid_message",
-                                  "invalid omittedSteps", false);
-            return;
-        }
+    if (!json_get_page_meta(root, &page_count, &latest_page)) {
+        (void)send_error_json(conn_id, "invalid_message",
+                              "invalid pageCount/latestPage", false);
+        return;
     }
 
     const cJSON *session = cJSON_GetObjectItemCaseSensitive(root, "session");
@@ -999,6 +1338,11 @@ static void handle_reset_msg(uint8_t conn_id, const cJSON *root)
             return;
         }
         has_session = true;
+    }
+    if (!has_session && page_count != 0U) {
+        (void)send_error_json(conn_id, "invalid_message",
+                              "session null requires pageCount 0", false);
+        return;
     }
     const cJSON *b = cJSON_GetObjectItemCaseSensitive(root, "binding");
     if (b && !cJSON_IsNull(b)) {
@@ -1033,8 +1377,8 @@ static void handle_reset_msg(uint8_t conn_id, const cJSON *root)
         approval_active = true;
     }
 
-    /* reset 是当前轮的完整重建：清空旧步骤、最终回答临时/显示缓冲、
-     * 省略计数和旧审批，再应用本消息字段。 */
+    /* reset 是当前轮的完整重建：清空两页缓存、正在接收的页、旧审批与
+     * 所有页面队列状态，再应用新的元数据；内容必须随后用 page_request 拉取。 */
     dsh_clear_model();
     s_model->has_session = has_session;
     if (has_session) memcpy(s_model->title, title, strlen(title) + 1);
@@ -1043,7 +1387,8 @@ static void handle_reset_msg(uint8_t conn_id, const cJSON *root)
     s_model->running = running;
     s_model->has_turn = has_turn;
     s_model->turn = turn;
-    s_model->omitted_steps = omitted_steps;
+    s_model->page_count = page_count;
+    s_model->latest_page = latest_page;
     s_model->approval_active = approval_active;
     s_model->approval_decision_sent = false;
     if (approval_active && approval) {
@@ -1054,86 +1399,84 @@ static void handle_reset_msg(uint8_t conn_id, const cJSON *root)
     s_stop_ack_until_us = 0;
     dsh_conn_t *c = conn_by_id(conn_id);
     if (c) c->last_rx_us = now_us();
-    s_ui_answer_dirty = true;
+    s_ui_reset_pending = true;
+    s_ui_view_dirty = true;
+    s_ui_pages_dirty = true;
+    s_ui_hint_dirty = true;
     s_ui_dirty = true;
-    ESP_LOGI(TAG, "DSH reset turn=%lld (has=%d) omitted=%u steps cleared",
-             (long long)turn, has_turn ? 1 : 0,
-             (unsigned)omitted_steps);
+    if (page_count > 0U && latest_page >= 0)
+        s_pending_page = latest_page;
+    ESP_LOGI(TAG, "DSH reset turn=%lld (has=%d) pages=%u latest=%d",
+             (long long)turn, has_turn ? 1 : 0, (unsigned)page_count,
+             (int)latest_page);
 }
 
-static bool step_from_json(const cJSON *obj, dsh_step_t *out,
-                           uint32_t *duration_ms)
+/* 把 upsert_step 应用到已缓存页面：先按 id 查找并保持原位置；未找到则
+ * 追加到 step.page 页面末尾；step.page 未缓存时忽略。 */
+static void page_apply_step_update(const dsh_parsed_step_t *ps, int64_t now)
 {
-    if (!cJSON_IsObject(obj) || !out) return false;
-    memset(out, 0, sizeof(*out));
-    if (!json_get_string(obj, "id", out->id, sizeof(out->id),
-                         DSH_STEP_ID_MAX, true) ||
-        !out->id[0])
-        return false;
-    if (!json_get_string(obj, "label", out->label, sizeof(out->label),
-                         DSH_STEP_LABEL_MAX, true) ||
-        !out->label[0])
-        return false;
-    char state[16];
-    if (!json_get_string(obj, "state", state, sizeof(state),
-                         sizeof(state) - 1, true) ||
-        !parse_step_state(state, &out->state))
-        return false;
-    if (!json_get_nonneg_u32(obj, "durationMs", duration_ms)) return false;
-    return true;
-}
-
-static void upsert_step_state(dsh_step_t *parsed, uint32_t duration_ms)
-{
-    if (!s_model) return;
-    int found = -1;
-    for (uint16_t i = 0; i < s_model->step_count; ++i) {
-        if (strcmp(s_model->steps[i].id, parsed->id) == 0) {
-            found = (int)i;
-            break;
-        }
-    }
-    if (found < 0) {
-        if (s_model->step_count >= DSH_STEPS_MAX) {
-            /* 插件应已用 remove_step/set_omitted_steps 裁剪；这里做兜底，
-             * 始终保留最新 256 行并递增本地省略计数。 */
-            memmove(&s_model->steps[0], &s_model->steps[1],
-                    (DSH_STEPS_MAX - 1U) * sizeof(s_model->steps[0]));
-            s_model->step_count = DSH_STEPS_MAX - 1U;
-            if (s_model->omitted_steps < UINT32_MAX)
-                s_model->omitted_steps++;
-        }
-        found = (int)s_model->step_count;
-        s_model->step_count++;
-    }
-    dsh_step_t *st = &s_model->steps[found];
-    memset(st, 0, sizeof(*st));
-    memcpy(st->id, parsed->id, strlen(parsed->id) + 1);
-    memcpy(st->label, parsed->label, strlen(parsed->label) + 1);
-    st->state = parsed->state;
-    st->duration_ms = duration_ms;
-    if (st->state == DSH_STEP_RUNNING) {
-        /* 本地计时锚点 = 当前单调时间 - 电脑给出的已执行耗时种子。 */
-        st->anchor_us = now_us() - (int64_t)duration_ms * 1000LL;
-    } else {
-        st->anchor_us = 0;
-    }
-}
-
-static void remove_step_by_id(const char *id)
-{
-    if (!s_model || !id) return;
-    for (uint16_t i = 0; i < s_model->step_count; ++i) {
-        if (strcmp(s_model->steps[i].id, id) == 0) {
-            if (i + 1U < s_model->step_count) {
-                memmove(&s_model->steps[i], &s_model->steps[i + 1U],
-                        (size_t)(s_model->step_count - i - 1U) *
-                            sizeof(s_model->steps[0]));
+    if (!s_model || !ps) return;
+    for (unsigned i = 0; i < DSH_PAGE_SLOTS; ++i) {
+        dsh_page_slot_t *slot = &s_model->pages[i];
+        if (slot->state != DSH_SLOT_COMPLETE) continue;
+        for (uint16_t j = 0; j < slot->item_count; ++j) {
+            dsh_page_item_t *it = &slot->items[j];
+            if (it->kind != DSH_PITEM_STEP ||
+                strcmp(it->id, ps->id) != 0)
+                continue;
+            size_t old_d = strlen(it->detail);
+            size_t new_d = strlen(ps->detail);
+            if (slot->text_bytes - old_d + new_d > DSH_PAGE_MAX_TEXT) {
+                ESP_LOGW(TAG, "DSH step update detail exceeds page text limit");
+                return;
             }
-            s_model->step_count--;
+            slot->text_bytes = (uint32_t)(slot->text_bytes - old_d + new_d);
+            memcpy(it->label, ps->label, strlen(ps->label) + 1);
+            memcpy(it->detail, ps->detail, strlen(ps->detail) + 1);
+            it->role_or_state = ps->state;
+            it->duration_ms = ps->duration_ms;
+            if (ps->state == DSH_STEP_RUNNING)
+                it->anchor_us = now - (int64_t)ps->duration_ms * 1000LL;
+            else
+                it->anchor_us = 0;
+            it->ui_dirty = true;
+            s_ui_dirty = true;
             return;
         }
     }
+
+    dsh_page_slot_t *slot = NULL;
+    for (unsigned i = 0; i < DSH_PAGE_SLOTS; ++i) {
+        if (s_model->pages[i].state == DSH_SLOT_COMPLETE &&
+            s_model->pages[i].page_index == ps->page) {
+            slot = &s_model->pages[i];
+            break;
+        }
+    }
+    if (!slot) return; /* 页面未缓存：请求该页时会得到当前完整快照 */
+    size_t dlen = strlen(ps->detail);
+    if (slot->item_count >= DSH_PAGE_MAX_ITEMS ||
+        slot->step_count >= DSH_PAGE_MAX_STEPS ||
+        slot->text_bytes + dlen > DSH_PAGE_MAX_TEXT) {
+        ESP_LOGW(TAG, "DSH step append rejected on page %d (limits)",
+                 (int)slot->page_index);
+        return;
+    }
+    dsh_page_item_t *it = &slot->items[slot->item_count++];
+    memset(it, 0, sizeof(*it));
+    it->kind = DSH_PITEM_STEP;
+    it->role_or_state = ps->state;
+    it->page = ps->page;
+    it->duration_ms = ps->duration_ms;
+    if (ps->state == DSH_STEP_RUNNING)
+        it->anchor_us = now - (int64_t)ps->duration_ms * 1000LL;
+    memcpy(it->id, ps->id, strlen(ps->id) + 1);
+    memcpy(it->label, ps->label, strlen(ps->label) + 1);
+    memcpy(it->detail, ps->detail, strlen(ps->detail) + 1);
+    it->ui_dirty = true;
+    slot->step_count++;
+    slot->text_bytes += (uint32_t)dlen;
+    s_ui_dirty = true;
 }
 
 static void handle_update_msg(uint8_t conn_id, const cJSON *root)
@@ -1159,34 +1502,14 @@ static void handle_update_msg(uint8_t conn_id, const cJSON *root)
             return;
         }
         if (strcmp(name, "upsert_step") == 0) {
-            const cJSON *step_obj =
-                cJSON_GetObjectItemCaseSensitive(op, "step");
-            dsh_step_t parsed;
-            uint32_t duration_ms = 0;
-            if (!step_from_json(step_obj, &parsed, &duration_ms)) {
+            const cJSON *step_obj = cJSON_GetObjectItemCaseSensitive(op, "step");
+            dsh_parsed_step_t ps;
+            if (!parse_step_obj(step_obj, &ps)) {
                 (void)send_error_json(conn_id, "invalid_message",
                                       "invalid step", false);
                 return;
             }
-            upsert_step_state(&parsed, duration_ms);
-        } else if (strcmp(name, "remove_step") == 0) {
-            char id[DSH_STEP_ID_MAX + 1];
-            if (!json_get_string(op, "id", id, sizeof(id),
-                                 DSH_STEP_ID_MAX, true) ||
-                !id[0]) {
-                (void)send_error_json(conn_id, "invalid_message",
-                                      "invalid remove step id", false);
-                return;
-            }
-            remove_step_by_id(id);
-        } else if (strcmp(name, "set_omitted_steps") == 0) {
-            uint32_t count = 0;
-            if (!json_get_nonneg_u32(op, "count", &count)) {
-                (void)send_error_json(conn_id, "invalid_message",
-                                      "invalid omitted count", false);
-                return;
-            }
-            s_model->omitted_steps = count;
+            page_apply_step_update(&ps, now_us());
         } else if (strcmp(name, "set_title") == 0) {
             char title[DSH_TITLE_MAX + 1];
             if (!json_get_string(op, "title", title, sizeof(title),
@@ -1239,7 +1562,7 @@ static void handle_update_msg(uint8_t conn_id, const cJSON *root)
                 s_model->approval_decision_sent = false;
             }
         } else {
-            /* Unknown ops are ignored for same-version forward compatibility. */
+            /* remove_step/set_omitted_steps/upsert_item 等旧 op 按未知忽略。 */
         }
     }
     dsh_conn_t *c = conn_by_id(conn_id);
@@ -1247,117 +1570,341 @@ static void handle_update_msg(uint8_t conn_id, const cJSON *root)
     s_ui_dirty = true;
 }
 
-/* 最终回答消息的 turn 必须等于当前 reset.turn；不匹配的旧轮消息整条丢弃。 */
-static bool final_answer_turn_matches(const cJSON *root, int64_t *turn_out)
-{
-    if (!s_model || !s_model->has_turn) return false;
-    bool has_turn = false;
-    int64_t turn = 0;
-    if (!json_get_turn_value(root, "turn", false, &has_turn, &turn) ||
-        !has_turn)
-        return false;
-    if (turn != s_model->turn) return false;
-    if (turn_out) *turn_out = turn;
-    return true;
-}
-
-static void handle_final_answer_begin(uint8_t conn_id, const cJSON *root)
+/* view_meta：更新页数/最新页，作废 changedPages 中的缓存页，并根据用户
+ * 是否跟随最新页决定请求最新页还是只显示“有新内容”。 */
+static void handle_view_meta(uint8_t conn_id, const cJSON *root)
 {
     (void)conn_id;
-    int64_t turn = 0;
-    if (!final_answer_turn_matches(root, &turn)) return;
+    if (!view_binding_turn_match(root)) {
+        ESP_LOGD(TAG, "DSH view_meta stale binding/turn ignored");
+        return;
+    }
+    uint32_t new_pc = 0;
+    int32_t new_latest = -1;
+    if (!json_get_page_meta(root, &new_pc, &new_latest)) {
+        ESP_LOGW(TAG, "DSH view_meta invalid page meta ignored");
+        return;
+    }
+    const cJSON *changed = cJSON_GetObjectItemCaseSensitive(root, "changedPages");
+    if (changed && !cJSON_IsNull(changed) && !cJSON_IsArray(changed)) {
+        ESP_LOGW(TAG, "DSH view_meta changedPages not array ignored");
+        return;
+    }
+    if (!changed || cJSON_IsNull(changed)) changed = NULL;
+    bool has_changed = changed && cJSON_GetArraySize(changed) > 0;
 
-    uint32_t total = 0;
-    uint32_t sent = 0;
-    bool truncated = false;
-    bool meta_ok = json_get_nonneg_u32(root, "totalBytes", &total) &&
-                   json_get_nonneg_u32(root, "sentBytes", &sent) &&
-                   json_get_bool(root, "truncated", &truncated);
+    uint32_t old_pc = s_model->page_count;
+    int32_t old_latest = s_model->latest_page;
+    s_model->page_count = new_pc;
+    s_model->latest_page = new_latest;
+    s_ui_view_dirty = true;
+    s_ui_dirty = true;
 
-    /* 同一当前轮的 begin 总是清空临时缓冲和已显示答案；未收齐前不显示。 */
-    bool had_visible = s_model->answer_visible;
-    s_model->answer_receiving = false;
-    s_model->answer_visible = false;
-    s_model->answer_truncated = false;
-    s_model->answer_total_bytes = 0;
-    s_model->answer_sent_bytes = 0;
-    s_model->answer_len = 0;
-    if (s_answer_buf) s_answer_buf[0] = '\0';
-    if (had_visible) {
-        s_ui_answer_dirty = true;
+    bool invalidated_cached = false;
+    bool invalidated_latest = false;
+    int32_t first_invalidated = -1;
+    for (unsigned i = 0; i < DSH_PAGE_SLOTS; ++i) {
+        dsh_page_slot_t *slot = &s_model->pages[i];
+        if (slot->state != DSH_SLOT_COMPLETE) continue;
+        bool out = (uint32_t)slot->page_index >= new_pc;
+        bool ch = changed && json_changed_contains(changed, slot->page_index);
+        if (out || ch) {
+            if (slot->page_index == new_latest) invalidated_latest = true;
+            if (first_invalidated < 0)
+                first_invalidated = slot->page_index;
+            page_slot_clear(slot);
+            invalidated_cached = true;
+        }
+    }
+    if (s_page_tx_active) {
+        bool out = (uint32_t)s_tx_page >= new_pc;
+        bool ch = changed && json_changed_contains(changed, s_tx_page);
+        if (out || ch) {
+            ESP_LOGI(TAG, "DSH cancel page %d transfer (changed/invalid)",
+                     (int)s_tx_page);
+            page_cancel_transfer(true);
+        }
+    }
+    if (invalidated_cached) {
+        s_ui_pages_dirty = true;
         s_ui_dirty = true;
     }
-
-    if (!meta_ok || sent > DSH_FINAL_ANSWER_MAX || total < sent ||
-        (truncated ? (total <= sent) : (total != sent))) {
-        ESP_LOGW(TAG, "DSH invalid final_answer_begin (turn=%lld)",
-                 (long long)turn);
-        return;
+    if (s_pending_page >= 0 && (uint32_t)s_pending_page >= new_pc)
+        s_pending_page = -1;
+    if (s_retry_page >= 0 && (uint32_t)s_retry_page >= new_pc) {
+        s_retry_page = -1;
+        s_retry_at_us = 0;
     }
-    s_model->answer_total_bytes = total;
-    s_model->answer_sent_bytes = sent;
-    s_model->answer_truncated = truncated;
-    s_model->answer_receiving = true;
-    ESP_LOGI(TAG, "DSH final answer begin turn=%lld sent=%u total=%u trunc=%d",
-             (long long)turn, (unsigned)sent, (unsigned)total,
-             truncated ? 1 : 0);
+
+    bool latest_changed = (new_latest != old_latest);
+    if (s_following_latest) {
+        if (s_newest_indicator) {
+            s_newest_indicator = false;
+            s_ui_hint_dirty = true;
+            s_ui_dirty = true;
+        }
+        if (new_pc > 0U && new_latest >= 0) {
+            bool latest_cached = page_is_cached(new_latest);
+            bool latest_inflight = s_page_tx_active &&
+                                   s_tx_page == new_latest;
+            if (!latest_cached && !latest_inflight &&
+                (latest_changed || invalidated_latest || new_pc != old_pc)) {
+                s_pending_page = new_latest;
+            }
+        }
+    } else {
+        if (has_changed || latest_changed) {
+            if (!s_newest_indicator) {
+                s_newest_indicator = true;
+                s_ui_hint_dirty = true;
+                s_ui_dirty = true;
+            }
+        }
+        if (first_invalidated >= 0 && s_pending_page < 0) {
+            if ((uint32_t)first_invalidated < new_pc &&
+                !page_is_cached(first_invalidated))
+                s_pending_page = first_invalidated;
+        }
+    }
+    ESP_LOGI(TAG, "DSH view_meta pages=%u latest=%d changed=%d follow=%d",
+             (unsigned)new_pc, (int)new_latest, has_changed ? 1 : 0,
+             s_following_latest ? 1 : 0);
 }
 
-static void handle_final_answer_chunk(uint8_t conn_id, const cJSON *root)
+static void handle_page_begin(uint8_t conn_id, const cJSON *root)
 {
     (void)conn_id;
-    if (!final_answer_turn_matches(root, NULL)) return;
-    if (!s_model || !s_model->answer_receiving) return;
-    uint32_t offset = 0;
-    const cJSON *text = cJSON_GetObjectItemCaseSensitive(root, "text");
-    if (!json_get_nonneg_u32(root, "offset", &offset) ||
-        !text || !cJSON_IsString(text) || !text->valuestring) {
-        ESP_LOGW(TAG, "DSH final answer chunk invalid; discarded");
-        answer_discard_receiving();
+    if (!view_binding_turn_match(root)) return;
+    uint32_t page = 0;
+    if (!json_get_nonneg_u32(root, "page", &page) ||
+        page > 2147483647U)
+        return;
+    if (!s_page_tx_active || !s_model || s_tx_slot < 0 ||
+        (int32_t)page != s_tx_page)
+        return;
+    uint32_t pc = 0;
+    int32_t lp = -1;
+    if (!json_get_page_meta(root, &pc, &lp)) {
+        ESP_LOGW(TAG, "DSH page_begin invalid pageCount/latestPage");
+        s_tx_discard = true;
         return;
     }
-    size_t n = strlen(text->valuestring);
-    if (n == 0 || n > 512U || offset != s_model->answer_len ||
-        s_model->answer_len > s_model->answer_sent_bytes ||
-        n > (size_t)(s_model->answer_sent_bytes - s_model->answer_len) ||
-        s_model->answer_len + n > DSH_FINAL_ANSWER_MAX ||
-        !utf8_valid(text->valuestring, n) || !s_answer_buf) {
-        ESP_LOGW(TAG, "DSH final answer chunk rejected (offset=%u len=%u); discarded",
-                 (unsigned)offset, (unsigned)n);
-        answer_discard_receiving();
+    if (pc != s_model->page_count || lp != s_model->latest_page ||
+        page >= pc) {
+        ESP_LOGW(TAG, "DSH page_begin meta mismatch (got %u/%d want %u/%d)",
+                 (unsigned)pc, (int)lp, (unsigned)s_model->page_count,
+                 (int)s_model->latest_page);
+        s_tx_discard = true;
         return;
     }
-    memcpy(s_answer_buf + s_model->answer_len, text->valuestring, n);
-    s_model->answer_len += (uint32_t)n;
-    s_answer_buf[s_model->answer_len] = '\0';
+    dsh_page_slot_t *slot = &s_model->pages[s_tx_slot];
+    if (slot->state != DSH_SLOT_RECEIVING ||
+        slot->page_index != (int32_t)page) {
+        s_tx_discard = true;
+        return;
+    }
+    slot->item_count = 0;
+    slot->step_count = 0;
+    slot->text_bytes = 0;
+    slot->pool_len = 0;
+    slot->pool[0] = '\0';
+    s_tx_started = true;
+    s_tx_discard = false;
 }
 
-static void handle_final_answer_end(uint8_t conn_id, const cJSON *root)
+static void handle_page_items(uint8_t conn_id, const cJSON *root)
 {
     (void)conn_id;
-    if (!final_answer_turn_matches(root, NULL)) return;
-    if (!s_model || !s_model->answer_receiving) return;
-    bool ok = s_model->answer_len == s_model->answer_sent_bytes &&
-              s_model->answer_len <= DSH_FINAL_ANSWER_MAX &&
-              s_answer_buf != NULL &&
-              (s_model->answer_truncated
-                   ? (s_model->answer_total_bytes > s_model->answer_sent_bytes)
-                   : (s_model->answer_total_bytes == s_model->answer_sent_bytes)) &&
-              utf8_valid(s_answer_buf, s_model->answer_len);
-    s_model->answer_receiving = false;
-    if (!ok) {
-        s_model->answer_len = 0;
-        if (s_answer_buf) s_answer_buf[0] = '\0';
-        ESP_LOGW(TAG, "DSH final answer validation failed; discarded");
+    if (!view_binding_turn_match(root)) return;
+    uint32_t page = 0;
+    if (!json_get_nonneg_u32(root, "page", &page) ||
+        page > 2147483647U)
+        return;
+    if (!s_page_tx_active || !s_model || s_tx_slot < 0 ||
+        !s_tx_started || s_tx_discard || (int32_t)page != s_tx_page)
+        return;
+    dsh_page_slot_t *slot = &s_model->pages[s_tx_slot];
+    if (slot->state != DSH_SLOT_RECEIVING ||
+        slot->page_index != (int32_t)page) {
+        s_tx_discard = true;
         return;
     }
-    if (s_answer_buf) s_answer_buf[s_model->answer_len] = '\0';
-    s_model->answer_visible = s_model->answer_len > 0;
-    s_ui_answer_dirty = true;
-    s_ui_dirty = true;
-    ESP_LOGI(TAG, "DSH final answer committed (%u bytes, truncated=%d)",
-             (unsigned)s_model->answer_len,
-             s_model->answer_truncated ? 1 : 0);
+    const cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "items");
+    if (!items || !cJSON_IsArray(items)) {
+        ESP_LOGW(TAG, "DSH page_items items not array; discard page %d",
+                 (int)page);
+        s_tx_discard = true;
+        return;
+    }
+    const cJSON *el = NULL;
+    cJSON_ArrayForEach(el, items) {
+        if (!cJSON_IsObject(el)) {
+            s_tx_discard = true;
+            return;
+        }
+        char kind[16];
+        if (!json_get_string(el, "kind", kind, sizeof(kind),
+                             sizeof(kind) - 1, true)) {
+            s_tx_discard = true;
+            return;
+        }
+        if (strcmp(kind, "text") == 0) {
+            char role_s[16];
+            if (!json_get_string(el, "role", role_s, sizeof(role_s),
+                                 sizeof(role_s) - 1, true)) {
+                s_tx_discard = true;
+                return;
+            }
+            uint8_t role = 0;
+            if (strcmp(role_s, "user") == 0) role = DSH_TEXT_USER;
+            else if (strcmp(role_s, "answer") == 0) role = DSH_TEXT_ANSWER;
+            else {
+                s_tx_discard = true;
+                return;
+            }
+            const cJSON *txt = cJSON_GetObjectItemCaseSensitive(el, "text");
+            if (!txt || !cJSON_IsString(txt) || !txt->valuestring) {
+                s_tx_discard = true;
+                return;
+            }
+            size_t tlen = strlen(txt->valuestring);
+            if (tlen > DSH_TEXT_ITEM_MAX ||
+                slot->text_bytes + tlen > DSH_PAGE_MAX_TEXT ||
+                slot->item_count >= DSH_PAGE_MAX_ITEMS ||
+                !utf8_valid(txt->valuestring, tlen) ||
+                slot->pool_len + tlen + 1U > sizeof(slot->pool)) {
+                ESP_LOGW(TAG, "DSH page %d text item rejected (len=%u)",
+                         (int)page, (unsigned)tlen);
+                s_tx_discard = true;
+                return;
+            }
+            dsh_page_item_t *it = &slot->items[slot->item_count++];
+            memset(it, 0, sizeof(*it));
+            it->kind = DSH_PITEM_TEXT;
+            it->role_or_state = role;
+            it->page = (int32_t)page;
+            it->text_off = slot->pool_len;
+            it->text_len = (uint16_t)tlen;
+            memcpy(slot->pool + slot->pool_len, txt->valuestring, tlen);
+            slot->pool[slot->pool_len + tlen] = '\0';
+            slot->pool_len = (uint16_t)(slot->pool_len + tlen + 1U);
+            slot->text_bytes += (uint32_t)tlen;
+        } else if (strcmp(kind, "step") == 0) {
+            dsh_parsed_step_t ps;
+            if (!parse_step_obj(el, &ps) || ps.page != (int32_t)page) {
+                ESP_LOGW(TAG, "DSH page %d invalid step item", (int)page);
+                s_tx_discard = true;
+                return;
+            }
+            size_t dlen = strlen(ps.detail);
+            if (slot->item_count >= DSH_PAGE_MAX_ITEMS ||
+                slot->step_count >= DSH_PAGE_MAX_STEPS ||
+                slot->text_bytes + dlen > DSH_PAGE_MAX_TEXT) {
+                ESP_LOGW(TAG, "DSH page %d step item rejected (limits)",
+                         (int)page);
+                s_tx_discard = true;
+                return;
+            }
+            dsh_page_item_t *it = &slot->items[slot->item_count++];
+            memset(it, 0, sizeof(*it));
+            it->kind = DSH_PITEM_STEP;
+            it->role_or_state = ps.state;
+            it->page = ps.page;
+            it->duration_ms = ps.duration_ms;
+            if (ps.state == DSH_STEP_RUNNING)
+                it->anchor_us = now_us() - (int64_t)ps.duration_ms * 1000LL;
+            memcpy(it->id, ps.id, strlen(ps.id) + 1);
+            memcpy(it->label, ps.label, strlen(ps.label) + 1);
+            memcpy(it->detail, ps.detail, strlen(ps.detail) + 1);
+            slot->step_count++;
+            slot->text_bytes += (uint32_t)dlen;
+        } else {
+            ESP_LOGW(TAG, "DSH page %d unknown item kind", (int)page);
+            s_tx_discard = true;
+            return;
+        }
+    }
+}
+
+static void handle_page_end(uint8_t conn_id, const cJSON *root)
+{
+    (void)conn_id;
+    if (!view_binding_turn_match(root)) return;
+    uint32_t page = 0;
+    if (!json_get_nonneg_u32(root, "page", &page) ||
+        page > 2147483647U)
+        return;
+    if (!s_page_tx_active || !s_model || s_tx_slot < 0 ||
+        (int32_t)page != s_tx_page)
+        return;
+
+    bool commit = false;
+    dsh_page_slot_t *slot = NULL;
+    if (s_tx_started && !s_tx_discard && s_tx_slot >= 0 &&
+        s_tx_slot < (int32_t)DSH_PAGE_SLOTS) {
+        slot = &s_model->pages[s_tx_slot];
+        if (slot->state == DSH_SLOT_RECEIVING &&
+            slot->page_index == (int32_t)page)
+            commit = true;
+    }
+    if (commit && slot) {
+        slot->state = DSH_SLOT_COMPLETE;
+        uint32_t rev = ++s_page_rev_seq;
+        if (rev == 0U) rev = ++s_page_rev_seq;
+        slot->revision = rev;
+        s_ui_pages_dirty = true;
+        s_ui_dirty = true;
+        ESP_LOGI(TAG,
+                 "DSH page %d committed: items=%u steps=%u text=%u bytes",
+                 (int)page, (unsigned)slot->item_count,
+                 (unsigned)slot->step_count, (unsigned)slot->text_bytes);
+    } else {
+        if (s_model && s_tx_slot >= 0 &&
+            s_tx_slot < (int32_t)DSH_PAGE_SLOTS)
+            page_slot_clear(&s_model->pages[s_tx_slot]);
+        ESP_LOGW(TAG, "DSH page %d transfer discarded", (int)page);
+    }
+    page_cancel_transfer(false);
+    if (!commit && s_model) {
+        if ((uint32_t)page < s_model->page_count &&
+            !page_is_cached((int32_t)page)) {
+            s_retry_page = (int32_t)page;
+            s_retry_at_us = now_us() + DSH_PAGE_RETRY_US;
+        }
+        if (s_following_latest && s_model->page_count > 0U &&
+            s_model->latest_page >= 0 &&
+            !page_is_cached(s_model->latest_page)) {
+            s_pending_page = s_model->latest_page;
+        }
+    }
+}
+
+static void handle_page_error(uint8_t conn_id, const cJSON *root)
+{
+    (void)conn_id;
+    if (!s_model || !s_page_tx_active) return;
+    if (!view_binding_turn_match(root)) return;
+    char code[32] = {0};
+    (void)json_get_string(root, "code", code, sizeof(code),
+                          sizeof(code) - 1, false);
+    const cJSON *p = cJSON_GetObjectItemCaseSensitive(root, "page");
+    if (p && cJSON_IsNumber(p)) {
+        double d = p->valuedouble;
+        if (d >= 0.0 && d <= 2147483647.0 && (double)(int32_t)d == d &&
+            (int32_t)d != s_tx_page)
+            return;
+    }
+    int32_t failed = s_tx_page;
+    bool retry = (strcmp(code, "send_failed") == 0 ||
+                  strcmp(code, "invalid_request") == 0);
+    ESP_LOGW(TAG, "DSH page_error page=%d code=%s", (int)failed,
+             code[0] ? code : "(unknown)");
+    page_cancel_transfer(true);
+    if (retry && failed >= 0 && (uint32_t)failed < s_model->page_count &&
+        !page_is_cached(failed)) {
+        s_retry_page = failed;
+        s_retry_at_us = now_us() + DSH_PAGE_RETRY_US;
+    }
 }
 
 static void handle_pc_error_msg(const cJSON *root)
@@ -1413,7 +1960,7 @@ static void process_message(uint8_t conn_id, dsh_conn_t *c, cJSON *root)
     int v = 0;
     if (!json_get_int(root, "v", &v) || v != DSH_PROTOCOL_VERSION) {
         (void)send_error_json(conn_id, "unsupported_protocol",
-                              "protocol version must be 4", true);
+                              "protocol version must be 5", true);
         return;
     }
     char type[32];
@@ -1457,12 +2004,20 @@ static void process_message(uint8_t conn_id, dsh_conn_t *c, cJSON *root)
         handle_reset_msg(conn_id, root);
     } else if (strcmp(type, "update") == 0) {
         handle_update_msg(conn_id, root);
-    } else if (strcmp(type, "final_answer_begin") == 0) {
-        handle_final_answer_begin(conn_id, root);
-    } else if (strcmp(type, "final_answer_chunk") == 0) {
-        handle_final_answer_chunk(conn_id, root);
-    } else if (strcmp(type, "final_answer_end") == 0) {
-        handle_final_answer_end(conn_id, root);
+    } else if (strcmp(type, "view_meta") == 0) {
+        handle_view_meta(conn_id, root);
+    } else if (strcmp(type, "page_begin") == 0) {
+        handle_page_begin(conn_id, root);
+    } else if (strcmp(type, "page_items") == 0) {
+        handle_page_items(conn_id, root);
+    } else if (strcmp(type, "page_end") == 0) {
+        handle_page_end(conn_id, root);
+    } else if (strcmp(type, "page_error") == 0) {
+        handle_page_error(conn_id, root);
+    } else if (strcmp(type, "final_answer_begin") == 0 ||
+               strcmp(type, "final_answer_chunk") == 0 ||
+               strcmp(type, "final_answer_end") == 0) {
+        /* v4 遗留消息：v5 不再使用，静默忽略。 */
     } else if (strcmp(type, "error") == 0) {
         handle_pc_error_msg(root);
     } else if (strcmp(type, "ack") == 0) {
@@ -1779,6 +2334,25 @@ static void service_tx(int64_t now)
 
 /* ============================ UI 刷新 ============================ */
 
+static unsigned collect_cached_slots(int out[DSH_PAGE_SLOTS])
+{
+    unsigned n = 0;
+    if (!s_model) return 0;
+    for (unsigned i = 0; i < DSH_PAGE_SLOTS; ++i) {
+        if (s_model->pages[i].state == DSH_SLOT_COMPLETE)
+            out[n++] = (int)i;
+    }
+    if (n == 2U) {
+        if (s_model->pages[out[0]].page_index >
+            s_model->pages[out[1]].page_index) {
+            int tmp = out[0];
+            out[0] = out[1];
+            out[1] = tmp;
+        }
+    }
+    return n;
+}
+
 static void compute_ui(char *title, size_t title_size, char *status,
                        size_t status_size, bool *stop_enabled)
 {
@@ -1811,11 +2385,18 @@ static void compute_ui(char *title, size_t title_size, char *status,
         snprintf(status, status_size, "%s", "空闲");
     } else {
         const char *task = NULL;
-        for (int i = (int)s_model->step_count - 1; i >= 0; --i) {
-            const dsh_step_t *st = &s_model->steps[i];
-            if (st->state == DSH_STEP_RUNNING && st->label[0]) {
-                task = st->label;
-                break;
+        int slot_idx[DSH_PAGE_SLOTS];
+        unsigned n = collect_cached_slots(slot_idx);
+        for (unsigned k = n; k > 0U && !task; --k) {
+            dsh_page_slot_t *slot = &s_model->pages[slot_idx[k - 1U]];
+            for (int j = (int)slot->item_count - 1; j >= 0; --j) {
+                const dsh_page_item_t *it = &slot->items[j];
+                if (it->kind == DSH_PITEM_STEP &&
+                    it->role_or_state == DSH_STEP_RUNNING &&
+                    it->label[0]) {
+                    task = it->label;
+                    break;
+                }
             }
         }
         if (!task) {
@@ -1832,7 +2413,9 @@ static void compute_ui(char *title, size_t title_size, char *status,
 
 static void apply_ui(void)
 {
-    if (!s_ui_dirty && s_applied_ui_valid) return;
+    if (!s_ui_dirty && !s_ui_reset_pending && !s_ui_view_dirty &&
+        !s_ui_pages_dirty && !s_ui_hint_dirty && s_applied_ui_valid)
+        return;
     char title[DSH_TITLE_MAX + 1];
     char status[128];
     bool stop_enabled = false;
@@ -1849,41 +2432,101 @@ static void apply_ui(void)
         snprintf(s_applied_status, sizeof(s_applied_status), "%s", status);
     }
 
-    /* 当前轮步骤与最终回答：仅在已认证活动连接时显示。reset/断线清空模型
-     * 时先显式清空 UI 内容与滚动位置，再发布可能已到达的新一轮快照。 */
     bool authed = s_active_conn >= 0 &&
                   conn_is_active((uint8_t)s_active_conn);
     if (s_ui_reset_pending) {
-        ui_dsh_monitor_set_final_answer(NULL, 0, false);
-        ui_dsh_monitor_set_turn_steps(NULL, 0, 0);
+        ui_dsh_monitor_reset_turn();
         s_ui_reset_pending = false;
     }
-    size_t ui_step_count = 0;
-    if (authed && s_model && s_ui_steps) {
-        ui_step_count = s_model->step_count;
-        if (ui_step_count > DSH_STEPS_MAX) ui_step_count = DSH_STEPS_MAX;
+    if (s_ui_view_dirty) {
+        uint32_t pc = 0;
+        int32_t lp = -1;
+        if (authed && s_model) {
+            pc = s_model->page_count;
+            lp = s_model->latest_page;
+        }
+        ui_dsh_monitor_set_view_info(pc, lp);
+        s_ui_view_dirty = false;
+    }
+
+    if (s_ui_pages_dirty) {
+        ui_dsh_page_view_t views[DSH_PAGE_SLOTS];
+        size_t vcount = 0;
+        if (authed && s_model && s_ui_page_items) {
+            int slot_idx[DSH_PAGE_SLOTS];
+            unsigned n = collect_cached_slots(slot_idx);
+            int64_t now = now_us();
+            size_t item_pos = 0;
+            for (unsigned k = 0; k < n; ++k) {
+                dsh_page_slot_t *slot = &s_model->pages[slot_idx[k]];
+                size_t start = item_pos;
+                for (uint16_t j = 0; j < slot->item_count; ++j) {
+                    dsh_page_item_t *src = &slot->items[j];
+                    ui_dsh_page_item_t *dst = &s_ui_page_items[item_pos++];
+                    memset(dst, 0, sizeof(*dst));
+                    if (src->kind == DSH_PITEM_TEXT) {
+                        dst->kind = UI_DSH_PAGE_ITEM_TEXT;
+                        dst->role = src->role_or_state == DSH_TEXT_ANSWER
+                                        ? UI_DSH_TEXT_ROLE_ANSWER
+                                        : UI_DSH_TEXT_ROLE_USER;
+                        dst->page = slot->page_index;
+                        dst->text = src->text_off < slot->pool_len
+                                        ? slot->pool + src->text_off : "";
+                    } else {
+                        dst->kind = UI_DSH_PAGE_ITEM_STEP;
+                        dst->state = src->role_or_state;
+                        dst->duration_ms = page_item_elapsed_ms(src, now);
+                        dst->page = src->page;
+                        dst->id = src->id;
+                        dst->label = src->label;
+                        dst->detail = src->detail[0] ? src->detail : NULL;
+                    }
+                    src->ui_dirty = false;
+                }
+                if (item_pos > start) {
+                    views[vcount].page_index = slot->page_index;
+                    views[vcount].revision = slot->revision;
+                    views[vcount].items = &s_ui_page_items[start];
+                    views[vcount].item_count = item_pos - start;
+                    vcount++;
+                }
+            }
+        }
+        ui_dsh_monitor_set_pages(vcount > 0 ? views : NULL, vcount);
+        if (s_model) {
+            for (unsigned i = 0; i < DSH_PAGE_SLOTS; ++i) {
+                dsh_page_slot_t *slot = &s_model->pages[i];
+                if (slot->state != DSH_SLOT_COMPLETE) continue;
+                for (uint16_t j = 0; j < slot->item_count; ++j)
+                    slot->items[j].ui_dirty = false;
+            }
+        }
+        s_ui_pages_dirty = false;
+    } else if (authed && s_model) {
         int64_t now = now_us();
-        for (size_t i = 0; i < ui_step_count; ++i) {
-            const dsh_step_t *src = &s_model->steps[i];
-            ui_dsh_step_t *dst = &s_ui_steps[i];
-            dst->label = src->label;
-            dst->state = (ui_dsh_step_state_t)src->state;
-            dst->duration_ms = step_elapsed_ms(src, now);
+        for (unsigned i = 0; i < DSH_PAGE_SLOTS; ++i) {
+            dsh_page_slot_t *slot = &s_model->pages[i];
+            if (slot->state != DSH_SLOT_COMPLETE) continue;
+            for (uint16_t j = 0; j < slot->item_count; ++j) {
+                dsh_page_item_t *it = &slot->items[j];
+                if (it->kind != DSH_PITEM_STEP || !it->ui_dirty) continue;
+                ui_dsh_step_view_t view = {
+                    .id = it->id,
+                    .label = it->label,
+                    .detail = it->detail[0] ? it->detail : NULL,
+                    .state = (ui_dsh_step_state_t)it->role_or_state,
+                    .duration_ms = page_item_elapsed_ms(it, now),
+                    .page = slot->page_index,
+                };
+                ui_dsh_monitor_upsert_step(&view);
+                it->ui_dirty = false;
+            }
         }
     }
-    ui_dsh_monitor_set_turn_steps(ui_step_count ? s_ui_steps : NULL,
-                                  ui_step_count,
-                                  (authed && s_model)
-                                      ? s_model->omitted_steps : 0U);
-    if (s_ui_answer_dirty) {
-        if (authed && s_model && s_model->answer_visible &&
-            s_answer_buf && s_model->answer_len > 0)
-            ui_dsh_monitor_set_final_answer(s_answer_buf,
-                                            s_model->answer_len,
-                                            s_model->answer_truncated);
-        else
-            ui_dsh_monitor_set_final_answer(NULL, 0, false);
-        s_ui_answer_dirty = false;
+    if (s_ui_hint_dirty) {
+        ui_dsh_monitor_set_new_content_hint(authed && s_model &&
+                                             s_newest_indicator);
+        s_ui_hint_dirty = false;
     }
 
     if (!s_applied_ui_valid || s_applied_stop_enabled != stop_enabled) {
@@ -2054,6 +2697,45 @@ static void drain_actions(void)
         handle_ui_action(action);
 }
 
+static void drain_view_msgs(void)
+{
+    if (!s_view_q) return;
+    dsh_view_msg_t msg;
+    while (xQueueReceive(s_view_q, &msg, 0) == pdTRUE) {
+        if (msg.type == UI_DSH_VIEW_EVENT_REQUEST_PAGE) {
+            if (!s_model) continue;
+            int32_t page = msg.value;
+            if (page < 0 || (uint32_t)page >= s_model->page_count) continue;
+            if (page_is_cached(page)) continue;
+            if (s_page_tx_active && s_tx_page == page) continue;
+            s_pending_page = page;
+        } else if (msg.type == UI_DSH_VIEW_EVENT_FOLLOWING_LATEST) {
+            bool follow = msg.value != 0;
+            if (follow == s_following_latest) continue;
+            s_following_latest = follow;
+            if (follow) {
+                if (s_newest_indicator) {
+                    s_newest_indicator = false;
+                    s_ui_hint_dirty = true;
+                    s_ui_dirty = true;
+                }
+                if (s_model && s_model->page_count > 0U &&
+                    s_model->latest_page >= 0 &&
+                    !page_is_cached(s_model->latest_page) &&
+                    !(s_page_tx_active &&
+                      s_tx_page == s_model->latest_page)) {
+                    s_pending_page = s_model->latest_page;
+                }
+            } else if (s_model &&
+                       s_pending_page == s_model->latest_page) {
+                /* 用户已离开底部：取消尚未发出的最新页请求，避免强制
+                 * 覆盖正在阅读的历史缓存页。在途请求完成后由 UI 保锚。 */
+                s_pending_page = -1;
+            }
+        }
+    }
+}
+
 static void dsh_task(void *arg)
 {
     (void)arg;
@@ -2091,8 +2773,10 @@ static void dsh_task(void *arg)
         s_net_active = want_active;
 
         drain_actions();
+        drain_view_msgs();
         service_events();
         now = now_us();
+        service_pages(now);
         service_timers(now);
         service_tx(now);
 
@@ -2136,23 +2820,21 @@ esp_err_t dsh_monitor_init(void)
     s_conns = heap_caps_calloc(DSH_CONN_COUNT, sizeof(*s_conns), DSH_PSRAM_CAPS);
     s_tx_slots = heap_caps_calloc(DSH_TX_SLOTS, sizeof(*s_tx_slots), DSH_PSRAM_CAPS);
     s_evt_slots = heap_caps_calloc(DSH_EVT_SLOTS, sizeof(*s_evt_slots), DSH_PSRAM_CAPS);
-    s_ui_steps = heap_caps_calloc(DSH_STEPS_MAX, sizeof(*s_ui_steps), DSH_PSRAM_CAPS);
-    s_answer_buf = heap_caps_calloc(DSH_FINAL_ANSWER_MAX + 1U, 1, DSH_PSRAM_CAPS);
-    if (!s_model || !s_conns || !s_tx_slots || !s_evt_slots || !s_ui_steps ||
-        !s_answer_buf) {
+    s_ui_page_items = heap_caps_calloc(DSH_PAGE_SLOTS * DSH_PAGE_MAX_ITEMS,
+                                       sizeof(*s_ui_page_items), DSH_PSRAM_CAPS);
+    if (!s_model || !s_conns || !s_tx_slots || !s_evt_slots ||
+        !s_ui_page_items) {
         ESP_LOGE(TAG, "PSRAM allocation failed");
         if (s_model) heap_caps_free(s_model);
         if (s_conns) heap_caps_free(s_conns);
         if (s_tx_slots) heap_caps_free(s_tx_slots);
         if (s_evt_slots) heap_caps_free(s_evt_slots);
-        if (s_ui_steps) heap_caps_free(s_ui_steps);
-        if (s_answer_buf) heap_caps_free(s_answer_buf);
+        if (s_ui_page_items) heap_caps_free(s_ui_page_items);
         s_model = NULL;
         s_conns = NULL;
         s_tx_slots = NULL;
         s_evt_slots = NULL;
-        s_ui_steps = NULL;
-        s_answer_buf = NULL;
+        s_ui_page_items = NULL;
         return ESP_ERR_NO_MEM;
     }
     atomic_init(&s_evt_used, 0);
@@ -2178,15 +2860,19 @@ esp_err_t dsh_monitor_init(void)
 
     s_evt_q = xQueueCreate(DSH_EVT_SLOTS, sizeof(uint8_t));
     s_action_q = xQueueCreate(8, sizeof(uint8_t));
-    if (!s_evt_q || !s_action_q) {
+    s_view_q = xQueueCreate(16, sizeof(dsh_view_msg_t));
+    if (!s_evt_q || !s_action_q || !s_view_q) {
         ESP_LOGE(TAG, "DSH queue allocation failed");
         return ESP_ERR_NO_MEM;
     }
     if (lvgl_port_lock(50)) {
         ui_dsh_monitor_set_action_callback(dsh_ui_action_cb);
+        ui_dsh_monitor_set_view_callback(dsh_ui_view_cb);
         ui_dsh_monitor_set_session_title("未连接");
         ui_dsh_monitor_set_task_status("等待连接");
         ui_dsh_monitor_set_stop_enabled(false);
+        ui_dsh_monitor_set_view_info(0, -1);
+        ui_dsh_monitor_reset_turn();
         lvgl_port_unlock();
     }
     snprintf(s_applied_title, sizeof(s_applied_title), "%s", "未连接");

@@ -1,23 +1,25 @@
 /**
  * @file ui_dsh_monitor.h
- * @brief “DSH 监控”模式页面：会话标题、总体状态、步骤/最终回答滚动区、停止键与审批弹窗。
+ * @brief “DSH 监控”模式页面：标题、总体状态、v5 分页转录滚动区、停止键与审批弹窗。
  *
  * 页面布局（460x460，深色不透明背景，不渲染壁纸）：
  *   - 顶部：当前会话标题（单行，超长省略）；
  *   - 总体状态行：等待连接/正在停止/空闲/思考中/工具步骤名等；没有转录内容时
  *     居中显示，有内容时固定在标题下方；
- *   - 中部滚动转录区：当前最新一轮的步骤行（“状态 步骤名 耗时”）以及该轮
- *     正常完成后追加的最终回答（纯文本按宽度折行）。固定只创建 11 个可见
- *     行标签，滚动时刷新窗口内容；running 行用本地单调时钟每 200ms 刷新。
+ *   - 中部滚动转录区：协议 v5 分页转录，最多缓存两页。页面内包含用户消息/
+ *     最终回答文本片段（按宽度折行，相邻同角色片段连续拼接）和步骤行；
+ *     运行命令带 detail 时显示两行（第一行末尾冒号，第二行缩进摘要）。
+ *     内部维护两页行缓冲，但只创建 11 个固定可见行标签；滚动/计时只刷新
+ *     窗口，running 行用本地单调时钟每 200ms 刷新。滚动到已加载边界时通过
+ *     回调请求相邻页；阅读历史期间有新页面时在滚动区内显示“有新内容”。
  *   - 底部中央：圆形白底停止按钮，内部为较小黑色圆角矩形；
  *   - 审批弹窗：lv_layer_top 模态层，卡片贴近屏幕下方，样式与关机/配网
  *     弹窗一致，显示工具/命令摘要/原因/目录以及“允许本次/拒绝”两个按键。
  *
- * 本文件负责 UI 骨架、行缓冲/折行/滚动与交互回调。网络、配对和协议解析由
- * DSH 后端模块通过下面的 setter/show/hide/callback 接口驱动。
- * 除 ui_manager 的创建/模式生命周期钩子（在 LVGL 锁内调用）外，所有
- * setter/show/hide 接口也必须在持有 LVGL 锁时调用；回调在 LVGL 任务中
- * 执行，后端只能投递命令，不能在其中阻塞等待网络或做 JSON/Flash 操作。
+ * 本文件负责 UI 骨架、页面折行/行缓冲/滚动与交互回调。网络、配对和协议
+ * 解析由 DSH 后端模块通过下面的接口驱动。除 ui_manager 的生命周期钩子外，
+ * 所有 setter/show/hide 接口都必须在持有 LVGL 锁时调用；回调在 LVGL 任务
+ * 中执行，后端只能投递命令/队列，不能在其中阻塞等待网络或做 JSON/Flash。
  */
 #ifndef UI_DSH_MONITOR_H
 #define UI_DSH_MONITOR_H
@@ -88,43 +90,86 @@ typedef enum {
     UI_DSH_STEP_CANCELLED,
 } ui_dsh_step_state_t;
 
-/**
- * @brief 一个步骤行（对应协议 v4 step 对象；不包含命令正文/工具结果）。
- *
- * label 已经由电脑端转换成中文，UI 原样显示；指针内容在函数返回前被复制。
- * duration_ms：running 时是电脑发送时的已执行时间种子（之后由 UI 本地
- * 单调时钟递增）；done/failed/cancelled 是最终耗时。
- */
+/** 页面条目类型：文本片段或步骤。 */
+typedef enum {
+    UI_DSH_PAGE_ITEM_TEXT = 0,
+    UI_DSH_PAGE_ITEM_STEP = 1,
+} ui_dsh_page_item_kind_t;
+
+/** 文本角色：本轮直接用户消息 / 最终回答。 */
+typedef enum {
+    UI_DSH_TEXT_ROLE_USER = 0,
+    UI_DSH_TEXT_ROLE_ANSWER = 1,
+} ui_dsh_text_role_t;
+
+/** 一页中的一个条目（对应协议 v5 页面 item；指针在函数返回前被复制）。 */
 typedef struct {
+    uint8_t kind;          /**< ui_dsh_page_item_kind_t */
+    uint8_t role;          /**< text：ui_dsh_text_role_t */
+    uint8_t state;         /**< step：ui_dsh_step_state_t */
+    uint32_t duration_ms;  /**< step：running 种子或最终耗时 */
+    int32_t page;          /**< step：所属页面 */
+    const char *id;        /**< step：匹配 update 用，<=96 字节 */
+    const char *label;     /**< step：中文步骤名，<=48 字节 */
+    const char *text;      /**< text：文本片段，<=1024 字节 */
+    const char *detail;    /**< step：可选摘要，<=200 字节 */
+} ui_dsh_page_item_t;
+
+/** 后端当前缓存的一页完整内容（最多两页，按 page_index 升序传入）。 */
+typedef struct {
+    int32_t page_index;
+    uint32_t revision;            /**< 页面内容版本；变化时 UI 重新折行 */
+    const ui_dsh_page_item_t *items;
+    size_t item_count;
+} ui_dsh_page_view_t;
+
+/** UI 发给后端的视图事件（在 LVGL 任务上下文回调，后端只投递队列）。 */
+typedef enum {
+    UI_DSH_VIEW_EVENT_REQUEST_PAGE = 0,   /**< value = 需要请求的页号 */
+    UI_DSH_VIEW_EVENT_FOLLOWING_LATEST,  /**< value = 1/0，用户是否位于最新页底部 */
+} ui_dsh_view_event_t;
+
+typedef void (*ui_dsh_view_cb_t)(ui_dsh_view_event_t event, int32_t value);
+
+/** 注册页面/滚动事件回调；NULL 表示没有后端处理。 */
+void ui_dsh_monitor_set_view_callback(ui_dsh_view_cb_t cb);
+
+/**
+ * @brief 重置当前轮页面视图（reset/断线时调用）。
+ *
+ * 清空 UI 侧两页缓存、行缓冲和滚动位置，恢复“跟随最新页”状态与默认提示。
+ * 调用后再通过 set_view_info / set_pages 发布新一轮元数据与页面。
+ */
+void ui_dsh_monitor_reset_turn(void);
+
+/** 更新当前视图元数据（page_count=0 表示无页面；latest_page=-1 表示 null）。 */
+void ui_dsh_monitor_set_view_info(uint32_t page_count, int32_t latest_page);
+
+/** 显示/隐藏滚动区内的“有新内容”提示（用户阅读历史期间有新页面）。 */
+void ui_dsh_monitor_set_new_content_hint(bool show);
+
+/**
+ * @brief 发布当前缓存的完整页面快照（最多两页，按页号升序）。
+ *
+ * 未完整接收的页面不应传入。UI 只在页面内容变化（新页/重载/淘汰）时调用，
+ * 每页文本按 18px 字体折行、步骤展开为 1-2 行（含 detail 摘要行）；只创建
+ * 固定 11 个可见行标签，滚动时刷新窗口。用户位于底部且跟随最新页时自动
+ * 滚到最新页（步骤页到底部，最终回答页到开头）；阅读历史时保持页内锚点。
+ * 最多缓存两页，新页到达由后端 evict 后再传入。
+ */
+void ui_dsh_monitor_set_pages(const ui_dsh_page_view_t *pages, size_t count);
+
+/** 增量更新已缓存页面中的一个步骤（update.upsert_step 命中缓存页时）。 */
+typedef struct {
+    const char *id;
     const char *label;
+    const char *detail;       /**< 可为 NULL/空字符串（无摘要行） */
     ui_dsh_step_state_t state;
     uint32_t duration_ms;
-} ui_dsh_step_t;
+    int32_t page;
+} ui_dsh_step_view_t;
 
-/**
- * @brief 发布当前最新一轮的步骤快照（最多 256 行）及被裁掉的较早步骤数。
- *
- * 新步骤按给定顺序逐行显示为“状态 步骤名 耗时”；running 行由 UI 每 200ms
- * 本地刷新可见行耗时，不要求后端周期调用。omitted_steps>0 时在步骤顶部
- * 显示“已省略 N 个较早步骤”。项目超过可视高度时可上下滚动；列表原本在
- * 底部时自动跟随最新步骤，用户上滑查看历史时保持当前位置。清空步骤请传
- * count=0（或 steps=NULL），重置滚动位置由 set_final_answer(NULL,0,false)
- * 与清空步骤共同完成。
- */
-void ui_dsh_monitor_set_turn_steps(const ui_dsh_step_t *steps, size_t count,
-                                   uint32_t omitted_steps);
-
-/**
- * @brief 发布当前轮已经完整接收的最终回答（纯文本，追加在步骤之后）。
- *
- * 只应在 final_answer_begin/chunk/end 全部校验通过后调用；UI 只在此时
- * 一次性按字体宽度折行并生成最终回答行。text=NULL 或 len=0 表示清空最终
- * 回答（reset/断线时调用）。len 固定上限 16 KiB；truncated=true 时在答案
- * 末尾追加“内容过长，已截断”。如果用户位于列表底部，新答案出现时自动滚
- * 到“最终回答”标题开头；用户已上翻时保持原位置。保留原始换行与空白。
- */
-void ui_dsh_monitor_set_final_answer(const char *text, size_t len,
-                                     bool truncated);
+void ui_dsh_monitor_upsert_step(const ui_dsh_step_view_t *step);
 
 /** 启用/禁用底部停止键（仅 runState=running 且有 binding 时启用）。 */
 void ui_dsh_monitor_set_stop_enabled(bool enabled);

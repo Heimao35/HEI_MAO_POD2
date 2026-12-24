@@ -1,5 +1,5 @@
 /*
- * U4 DSH device bridge network relay (protocol v4).
+ * U4 DSH device bridge network relay (protocol v5).
  *
  * Responsibilities on U4:
  * - UDP 47320 discovery responder: parse `discover`, reply unicast `announce`
@@ -209,10 +209,10 @@ static void handle_udp_packet(const uint8_t *buf, size_t len,
     cJSON *type = cJSON_GetObjectItemCaseSensitive(root, "type");
     cJSON *proto = cJSON_GetObjectItemCaseSensitive(root, "protocol");
     cJSON *nonce = cJSON_GetObjectItemCaseSensitive(root, "nonce");
-    if (!cJSON_IsNumber(v) || v->valueint != 4 ||
+    if (!cJSON_IsNumber(v) || v->valueint != 5 ||
         !cJSON_IsString(type) || strcmp(type->valuestring, "discover") != 0 ||
         !cJSON_IsString(proto) ||
-        strcmp(proto->valuestring, "dsh-device-bridge/4") != 0 ||
+        strcmp(proto->valuestring, "dsh-device-bridge/5") != 0 ||
         !cJSON_IsString(nonce) || !nonce->valuestring ||
         !nonce->valuestring[0]) {
         cJSON_Delete(root);
@@ -223,9 +223,9 @@ static void handle_udp_packet(const uint8_t *buf, size_t len,
         cJSON_Delete(root);
         return;
     }
-    cJSON_AddNumberToObject(rep, "v", 4);
+    cJSON_AddNumberToObject(rep, "v", 5);
     cJSON_AddStringToObject(rep, "type", "announce");
-    cJSON_AddStringToObject(rep, "protocol", "dsh-device-bridge/4");
+    cJSON_AddStringToObject(rep, "protocol", "dsh-device-bridge/5");
     cJSON_AddStringToObject(rep, "nonce", nonce->valuestring);
     cJSON_AddStringToObject(rep, "deviceId",
                             s_device_id[0] ? s_device_id : "hei-mao-pod");
