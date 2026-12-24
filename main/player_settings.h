@@ -9,6 +9,10 @@
 #define PLAYER_SETTINGS_BT_NAME_MAX 33
 /* U4 app descriptor 的 version 字段为 32 字节；缓存一个 NUL。 */
 #define PLAYER_SETTINGS_U4_VERSION_MAX 32
+/* DSH 配对凭据（仅 token/pcName/来源 IP，绝不保存会话或审批文本）。 */
+#define PLAYER_SETTINGS_DSH_TOKEN_MAX 96
+#define PLAYER_SETTINGS_DSH_NAME_MAX  64
+#define PLAYER_SETTINGS_DSH_IP_MAX    15
 /* 最近一次成功连接的 Wi-Fi：SSID 最多 32 字节、密码最多 64 字节。 */
 #define PLAYER_SETTINGS_WIFI_SSID_MAX 33
 #define PLAYER_SETTINGS_WIFI_PASS_MAX 65
@@ -90,6 +94,19 @@ void player_settings_get_u4_version(char *version, size_t version_size);
  * 不经过电源 worker 的 3 秒合并快照，避免 PMIC 重启丢失显示值；
  * 正常链路 FW_INFO 仍由 player_settings 快照持久化。 */
 esp_err_t player_settings_save_u4_version(const char *version);
+
+/* DSH 设备桥配对凭据：保存在既有 NVS "player" 命名空间的独立小 key
+ * "dshpair"（与 u4ver 相同做法），以便配对确认后立即落盘，避免与电源
+ * worker 的设置快照竞争，也不占用 1 KiB TLV 设置 blob。只保存 token、
+ * 电脑名称和来源 IP；不保存任何时间线、命令或审批内容。 */
+esp_err_t player_settings_save_dsh_pair(const char *token,
+                                        const char *pc_name,
+                                        const char *pc_ip);
+esp_err_t player_settings_load_dsh_pair(bool *paired, char *token,
+                                        size_t token_size, char *pc_name,
+                                        size_t name_size, char *pc_ip,
+                                        size_t ip_size);
+esp_err_t player_settings_clear_dsh_pair(void);
 void player_settings_capture(player_settings_t *out);
 /* 闹钟槽位：开机由 alarm_init() 在 player_settings_init() 后调用，只读
  * RAM 快照；不访问 Flash。 */

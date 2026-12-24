@@ -61,6 +61,8 @@ esp_err_t nvs_get_blob(nvs_handle_t h,const char *key,void *out,size_t *len)
 }
 esp_err_t nvs_set_blob(nvs_handle_t h,const char *key,const void *data,size_t len)
 { assert(opened && writable && h==1 && !strcmp(key,"settings") && len<=SETTINGS_MAX); memcpy(pending,data,len); pending_len=len; ++sets; return ESP_OK; }
+esp_err_t nvs_erase_key(nvs_handle_t h,const char *key)
+{ assert(opened && writable && h==1); (void)key; return ESP_ERR_NVS_NOT_FOUND; }
 esp_err_t nvs_commit(nvs_handle_t h)
 {
     assert(h==1 && opened && writable); ++commits;

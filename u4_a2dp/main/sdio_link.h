@@ -55,6 +55,17 @@ void link_send_wifi_scan_result(const char *ssid, uint8_t ssid_len,
 void link_send_wifi_connected(const char *ssid, uint8_t ssid_len);
 void link_send_wifi_disconnected(uint8_t reason);
 
+/* DSH v3 TCP relay: large events (up to LINK_DSH_DATA_MAX bytes) use a
+ * dedicated 4-slot SDIO event pool. Call link_dsh_event_available() before
+ * reading a socket to apply TCP backpressure; link_send_dsh_event() returns
+ * false when the pool is full or the host is absent. */
+bool link_dsh_event_available(void);
+bool link_send_dsh_event(uint8_t code, const void *payload, size_t len);
+void link_send_dsh_connected(uint8_t conn_id, const uint8_t ipv4[4], uint16_t port);
+void link_send_dsh_closed(uint8_t conn_id, uint8_t reason);
+void link_send_dsh_ack(uint8_t conn_id, uint16_t seq, uint8_t status);
+void link_send_dsh_error(uint8_t code);
+
 /* Update the negotiated SBC sample rate; resets the test-tone phase. */
 void link_set_audio_rate(uint32_t rate);
 

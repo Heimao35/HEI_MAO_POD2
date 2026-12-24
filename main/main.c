@@ -20,6 +20,7 @@
 #include "motion_sensor.h"
 #include "bt_audio.h"
 #include "wifi_audio.h"
+#include "dsh_monitor.h"
 #include "bt_link.h"
 #include "u4_power.h"
 
@@ -577,6 +578,12 @@ void app_main(void)
     esp_err_t bt_link_ret = bt_link_init();
     if (bt_link_ret != ESP_OK)
         ESP_LOGW(TAG, "Bluetooth link init failed: %s", esp_err_to_name(bt_link_ret));
+
+    /* DSH 监控后端：只创建队列/worker 与加载 NVS 配对凭据；网络监听仍由
+     * 用户进入 DSH 模式 + Wi-Fi 连接后按需启用，不在开机启动任何端口。 */
+    esp_err_t dsh_ret = dsh_monitor_init();
+    if (dsh_ret != ESP_OK)
+        ESP_LOGW(TAG, "DSH monitor init failed: %s", esp_err_to_name(dsh_ret));
 
     /* BMI270复用现有I2C1；8KiB功能配置由独立低优先级worker分块加载，
      * 不持有LVGL锁、不阻塞开机提示/音频/PMIC。先准备好显示与关机接口，

@@ -325,6 +325,103 @@ esp_err_t player_settings_save_u4_version(const char *version)
     nvs_close(handle);
     return ret;
 }
+
+/* ---- DSH pairing credential (separate small key in existing "player" NVS) ---- */
+
+esp_err_t player_settings_save_dsh_pair(const char *token,
+                                        const char *pc_name,
+                                        const char *pc_ip)
+{
+    if (!s_ready) return ESP_ERR_INVALID_STATE;
+    if (!token || !pc_name) return ESP_ERR_INVALID_ARG;
+    if (!pc_ip) pc_ip = "";
+    size_t tlen = strnlen(token, PLAYER_SETTINGS_DSH_TOKEN_MAX + 1);
+    size_t nlen = strnlen(pc_name, PLAYER_SETTINGS_DSH_NAME_MAX + 1);
+    size_t ilen = strnlen(pc_ip, PLAYER_SETTINGS_DSH_IP_MAX + 1);
+    if (tlen == 0 || tlen > PLAYER_SETTINGS_DSH_TOKEN_MAX ||
+        nlen == 0 || nlen > PLAYER_SETTINGS_DSH_NAME_MAX ||
+        ilen > PLAYER_SETTINGS_DSH_IP_MAX)
+        return ESP_ERR_INVALID_ARG;
+    uint8_t blob[8 + PLAYER_SETTINGS_DSH_TOKEN_MAX +
+                 PLAYER_SETTINGS_DSH_NAME_MAX + PLAYER_SETTINGS_DSH_IP_MAX];
+    memcpy(blob, "DPR1", 4);
+    blob[4] = (uint8_t)tlen;
+    blob[5] = (uint8_t)nlen;
+    blob[6] = (uint8_t)ilen;
+    blob[7] = 0;
+    memcpy(blob + 8, token, tlen);
+    memcpy(blob + 8 + tlen, pc_name, nlen);
+    memcpy(blob + 8 + tlen + nlen, pc_ip, ilen);
+    size_t total = 8 + tlen + nlen + ilen;
+    nvs_handle_t handle;
+    esp_err_t ret = nvs_open("player", NVS_READWRITE, &handle);
+    if (ret != ESP_OK) return ret;
+    ret = nvs_set_blob(handle, "dshpair", blob, total);
+    if (ret == ESP_OK) ret = nvs_commit(handle);
+    nvs_close(handle);
+    return ret;
+}
+
+esp_err_t player_settings_load_dsh_pair(bool *paired, char *token,
+                                        size_t token_size, char *pc_name,
+                                        size_t name_size, char *pc_ip,
+                                        size_t ip_size)
+{
+    if (paired) *paired = false;
+    if (token && token_size) token[0] = '\0';
+    if (pc_name && name_size) pc_name[0] = '\0';
+    if (pc_ip && ip_size) pc_ip[0] = '\0';
+    if (!s_ready) return ESP_ERR_INVALID_STATE;
+    nvs_handle_t handle;
+    esp_err_t ret = nvs_open("player", NVS_READONLY, &handle);
+    if (ret != ESP_OK) return ret;
+    uint8_t blob[8 + PLAYER_SETTINGS_DSH_TOKEN_MAX +
+                 PLAYER_SETTINGS_DSH_NAME_MAX + PLAYER_SETTINGS_DSH_IP_MAX];
+    size_t len = sizeof(blob);
+    ret = nvs_get_blob(handle, "dshpair", blob, &len);
+    nvs_close(handle);
+    if (ret == ESP_ERR_NVS_NOT_FOUND) return ESP_ERR_NOT_FOUND;
+    if (ret != ESP_OK) return ret;
+    if (len < 8 || len > sizeof(blob) || memcmp(blob, "DPR1", 4) != 0)
+        return ESP_ERR_INVALID_SIZE;
+    size_t tlen = blob[4], nlen = blob[5], ilen = blob[6];
+    if (tlen == 0 || tlen > PLAYER_SETTINGS_DSH_TOKEN_MAX ||
+        nlen == 0 || nlen > PLAYER_SETTINGS_DSH_NAME_MAX ||
+        ilen > PLAYER_SETTINGS_DSH_IP_MAX || 8 + tlen + nlen + ilen != len)
+        return ESP_ERR_INVALID_SIZE;
+    const uint8_t *p = blob + 8;
+    if (memchr(p, 0, tlen + nlen + ilen)) return ESP_ERR_INVALID_SIZE;
+    if (paired) *paired = true;
+    if (token && token_size) {
+        size_t n = tlen < token_size - 1 ? tlen : token_size - 1;
+        memcpy(token, p, n);
+        token[n] = '\0';
+    }
+    if (pc_name && name_size) {
+        size_t n = nlen < name_size - 1 ? nlen : name_size - 1;
+        memcpy(pc_name, p + tlen, n);
+        pc_name[n] = '\0';
+    }
+    if (pc_ip && ip_size) {
+        size_t n = ilen < ip_size - 1 ? ilen : ip_size - 1;
+        memcpy(pc_ip, p + tlen + nlen, n);
+        pc_ip[n] = '\0';
+    }
+    return ESP_OK;
+}
+
+esp_err_t player_settings_clear_dsh_pair(void)
+{
+    if (!s_ready) return ESP_ERR_INVALID_STATE;
+    nvs_handle_t handle;
+    esp_err_t ret = nvs_open("player", NVS_READWRITE, &handle);
+    if (ret != ESP_OK) return ret;
+    ret = nvs_erase_key(handle, "dshpair");
+    if (ret == ESP_ERR_NVS_NOT_FOUND) ret = ESP_OK;
+    if (ret == ESP_OK) ret = nvs_commit(handle);
+    nvs_close(handle);
+    return ret;
+}
 void player_settings_restore_ui(void)
 {
     ui_device_state_t *st=ui_get_device_state();

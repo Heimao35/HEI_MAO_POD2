@@ -12,6 +12,7 @@
 #define U4_WIFI_H
 
 #include <stdint.h>
+#include <stdbool.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -25,6 +26,12 @@ void u4_wifi_scan_stop(void);
 esp_err_t u4_wifi_connect(const char *ssid, uint8_t ssid_len,
                           const char *password, uint8_t pass_len);
 void u4_wifi_forget(void);
+
+/** 当前 STA 是否已获取 IP（供 U4 DSH 网络服务判断是否可用）。 */
+bool u4_wifi_is_connected(void);
+
+/** U4 内部拿到 STA netif 句柄（仅供同 Wi-Fi 栈任务查询；未初始化返回 NULL）。 */
+void *u4_wifi_get_netif(void);
 
 #ifdef __cplusplus
 }

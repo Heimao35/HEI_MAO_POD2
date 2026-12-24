@@ -48,6 +48,8 @@ typedef struct {
 
 /* Runtime state, touched only by the U4 application task. */
 static atomic_uint s_generation;
+static atomic_bool s_connected_flag;
+static esp_netif_t *s_sta_netif;
 static bool s_env_ready;
 static volatile bool s_wifi_inited;
 static bool s_wifi_started;
@@ -249,6 +251,7 @@ static void handle_sta_disconnected(int32_t reason)
 {
     s_assoc = false;
     s_got_ip = false;
+    atomic_store(&s_connected_flag, false);
     if (!s_wifi_inited) return;
 
     if (s_expect_disconnect_before_connect && s_connecting) {
@@ -317,6 +320,7 @@ static void handle_got_ip(void)
     if (!s_wifi_inited) return;
     s_assoc = true;
     s_got_ip = true;
+    atomic_store(&s_connected_flag, true);
     s_connecting = false;
     s_session_active = true;
     s_expect_disconnect_before_connect = false;
@@ -387,7 +391,8 @@ static esp_err_t wifi_init_env_once(void)
         ESP_LOGE(TAG, "event loop create: %s", esp_err_to_name(err));
         return err;
     }
-    if (!esp_netif_create_default_wifi_sta()) {
+    s_sta_netif = esp_netif_create_default_wifi_sta();
+    if (!s_sta_netif) {
         ESP_LOGE(TAG, "create default STA netif failed");
         return ESP_FAIL;
     }
@@ -423,6 +428,7 @@ esp_err_t u4_wifi_enable(void)
     s_wifi_started = false;
     s_assoc = false;
     s_got_ip = false;
+    atomic_store(&s_connected_flag, false);
     s_session_active = false;
     s_connecting = false;
     s_expect_disconnect_before_connect = false;
@@ -481,6 +487,7 @@ void u4_wifi_disable(void)
     s_wifi_started = false;
     s_assoc = false;
     s_got_ip = false;
+    atomic_store(&s_connected_flag, false);
     s_session_active = false;
     s_connecting = false;
     s_expect_disconnect_before_connect = false;
@@ -555,6 +562,16 @@ esp_err_t u4_wifi_connect(const char *ssid, uint8_t ssid_len,
     }
     wifi_start_pending_connect();
     return ESP_OK;
+}
+
+bool u4_wifi_is_connected(void)
+{
+    return atomic_load(&s_connected_flag);
+}
+
+void *u4_wifi_get_netif(void)
+{
+    return s_sta_netif;
 }
 
 void u4_wifi_forget(void)

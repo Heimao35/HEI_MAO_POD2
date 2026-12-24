@@ -91,6 +91,18 @@ esp_err_t bt_link_wifi_connect(const char *ssid, const char *password);
 /** 请求 U4 断开 Wi-Fi 并清除 STA 配置。 */
 void bt_link_wifi_forget(void);
 
+/* ---- DSH device bridge network relay (U4 UDP/TCP server) ---- */
+
+/** 同步 DSH 监听状态与发现应答元数据到 U4。 */
+esp_err_t bt_link_dsh_state(bool active, bool paired, bool pairing_open,
+                            uint16_t tcp_port, const char *device_id,
+                            const char *device_name);
+/** 向指定 TCP 连接发送一段数据（len <= LINK_DSH_DATA_MAX）。 */
+esp_err_t bt_link_dsh_send(uint8_t conn_id, uint16_t seq,
+                           const uint8_t *data, size_t len);
+/** 请求 U4 关闭指定 TCP 连接。 */
+esp_err_t bt_link_dsh_close(uint8_t conn_id);
+
 #ifdef __cplusplus
 }
 #endif

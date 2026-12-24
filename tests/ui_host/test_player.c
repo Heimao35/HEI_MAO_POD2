@@ -116,6 +116,7 @@ void ui_dsh_monitor_on_mode_enter(void) {}
 void ui_dsh_monitor_on_mode_leave(void) {}
 void ui_dsh_monitor_close_for_lock(void) {}
 bool ui_dsh_monitor_is_approval_visible(void) { return false; }
+bool ui_dsh_monitor_is_pair_request_visible(void) { return false; }
 void ui_notify_bar_create(void) {}
 void ui_lockscreen_create(lv_obj_t *p) { (void)p; }
 void ui_lockscreen_show(void) {}

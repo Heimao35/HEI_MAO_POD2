@@ -2,8 +2,9 @@
  *
  * 覆盖：
  *   - 页面深色不透明背景、EVENT_BUBBLE、默认隐藏；
- *   - 顶部会话标题、中央任务状态（18px 全字库）、底部 84px 白色圆形
- *     停止键（内部 28x22 黑色圆角矩形）；
+ *   - 顶部会话标题、中部可上下滚动的逐行状态列表（18px 全字库）、底部
+ *     84px 白色圆形停止键（内部 28x22 黑色圆角矩形）；
+ *   - 逐行状态格式化、滚动与“底部自动跟随/上滑保持位置”；
  *   - 停止键点击回调；
  *   - 审批弹窗位于 lv_layer_top、全屏 60% 黑色遮罩、底部 382x236 深色
  *     卡片（与关机/配网弹窗同配色/圆角/边框/按键样式）；字段显示、
@@ -56,14 +57,19 @@ int main(void)
     assert(lv_obj_get_child_count(page) == 3);
 
     lv_obj_t *title = lv_obj_get_child(page, 0);
-    lv_obj_t *status = lv_obj_get_child(page, 1);
+    lv_obj_t *status_list = lv_obj_get_child(page, 1);
     lv_obj_t *stop = lv_obj_get_child(page, 2);
     assert(lv_obj_check_type(title, &lv_label_class));
+    assert(lv_obj_check_type(status_list, &lv_obj_class));
+    assert(lv_obj_get_child_count(status_list) == 1);
+    lv_obj_t *status = lv_obj_get_child(status_list, 0);
     assert(lv_obj_check_type(status, &lv_label_class));
     assert(!strcmp(lv_label_get_text(title), "未连接"));
     assert(!strcmp(lv_label_get_text(status), "等待连接"));
     assert(lv_obj_get_style_text_font(title, 0) == ui_font_18());
     assert(lv_obj_get_style_text_font(status, 0) == ui_font_18());
+    assert(lv_obj_get_width(status_list) == 400 &&
+           lv_obj_get_height(status_list) == 242);
 
     /* 停止键：84px 白底圆形，按下反馈浅灰；内部 28x22 黑色圆角矩形；
      * 自定义按钮纳入触觉标记，子对象不拦截点击。 */
@@ -83,16 +89,18 @@ int main(void)
 
     lv_obj_remove_flag(page, LV_OBJ_FLAG_HIDDEN);
     lv_obj_update_layout(lv_screen_active());
-    lv_area_t area, page_area, stop_area;
+    lv_area_t area, page_area, stop_area, list_area;
     lv_obj_get_coords(page, &page_area);
     lv_obj_get_coords(stop, &stop_area);
     assert(stop_area.x1 + stop_area.x2 == UI_HOR_RES - 1); /* 底部水平居中 */
     assert(stop_area.y2 == UI_VER_RES - 1 - 34);           /* 底部留 34px */
-    /* 标题在状态栏下方；停止键不与状态文本重叠。 */
+    /* 标题在状态栏下方；状态列表位于标题与停止键之间且不重叠。 */
     lv_obj_get_coords(title, &area);
     assert(area.y1 >= UI_STATUSBAR_HEIGHT);
-    lv_obj_get_coords(status, &area);
-    assert(area.y2 < stop_area.y1);
+    lv_obj_get_coords(status_list, &list_area);
+    assert(area.y2 < list_area.y1);
+    assert(list_area.y2 < stop_area.y1);
+    assert(list_area.x1 + list_area.x2 == UI_HOR_RES - 1); /* 水平居中 */
 
     ui_dsh_monitor_set_action_callback(on_action);
     ui_dsh_monitor_set_session_title("修复构建脚本");
@@ -103,6 +111,97 @@ int main(void)
     ui_dsh_monitor_set_task_status("");
     assert(!strcmp(lv_label_get_text(title), "未连接"));
     assert(!strcmp(lv_label_get_text(status), "等待连接"));
+
+    /* 逐行状态列表：格式化、显示、原地更新与隐藏。 */
+    ui_dsh_monitor_set_task_status("运行命令");
+    ui_dsh_item_t demo[5] = {
+        { .kind = "user", .title = "用户", .text = "修复构建脚本" },
+        { .kind = "command", .title = "pwsh", .text = "npm test",
+          .state = "running" },
+        { .kind = "command", .title = "edit_file", .text = "main.c",
+          .state = "failed", .result = "permission denied" },
+        { .kind = "assistant", .title = "DSH", .text = "已定位问题" },
+        { .kind = "notice", .title = "状态", .text = "提示内容" },
+    };
+    ui_dsh_monitor_set_status_items(demo, 5);
+    lv_obj_update_layout(status_list);
+    assert(lv_obj_get_child_count(status_list) == 6);
+    assert(!strcmp(lv_label_get_text(status), "运行命令"));
+    assert(lv_obj_get_style_text_align(status, 0) == LV_TEXT_ALIGN_LEFT);
+    lv_obj_t *r1 = lv_obj_get_child(status_list, 1);
+    lv_obj_t *r2 = lv_obj_get_child(status_list, 2);
+    lv_obj_t *r3 = lv_obj_get_child(status_list, 3);
+    lv_obj_t *r4 = lv_obj_get_child(status_list, 4);
+    lv_obj_t *r5 = lv_obj_get_child(status_list, 5);
+    assert(!lv_obj_has_flag(r1, LV_OBJ_FLAG_HIDDEN));
+    assert(!strcmp(lv_label_get_text(r1), "用户：修复构建脚本"));
+    assert(!strcmp(lv_label_get_text(r2), "运行中 pwsh：npm test"));
+    assert(!strcmp(lv_label_get_text(r3),
+                   "失败 edit_file：main.c  |  结果：permission denied"));
+    assert(!strcmp(lv_label_get_text(r4), "DSH：已定位问题"));
+    assert(!strcmp(lv_label_get_text(r5), "状态：提示内容"));
+    assert(lv_obj_get_style_text_font(r1, 0) == ui_font_18());
+    assert(lv_color_eq(lv_obj_get_style_text_color(r1, 0),
+                       UI_COLOR_TEXT_SECONDARY));
+
+    /* 同一项目状态更新只改文本，不复用其它行对象。 */
+    demo[1].state = "done";
+    lv_obj_t *r2_before = r2;
+    ui_dsh_monitor_set_status_items(demo, 5);
+    lv_obj_update_layout(status_list);
+    r2 = lv_obj_get_child(status_list, 2);
+    assert(r2 == r2_before);
+    assert(!strcmp(lv_label_get_text(r2), "已完成 pwsh：npm test"));
+
+    /* 超过可视高度时可滚动；首次/位于底部时自动跟随最新一行。 */
+    ui_dsh_item_t many[25];
+    memset(many, 0, sizeof(many));
+    for (size_t i = 0; i < 25; ++i) {
+        many[i].kind = "command";
+        many[i].title = "pwsh";
+        many[i].text = (i == 24) ? "最新一行" : "历史命令";
+        many[i].state = "done";
+    }
+    ui_dsh_monitor_set_status_items(many, 24);
+    lv_obj_update_layout(status_list);
+    assert(lv_obj_get_scroll_bottom(status_list) > 0);
+    assert(lv_obj_get_scroll_y(status_list) > 0);
+    assert(lv_obj_get_scroll_bottom(status_list) <= 2);
+
+    /* 用户上滑到顶部后追加新条目：保持原滚动位置，不强制跳到底部。 */
+    lv_obj_scroll_to_y(status_list, 0, LV_ANIM_OFF);
+    lv_obj_update_layout(status_list);
+    assert(lv_obj_get_scroll_y(status_list) == 0);
+    ui_dsh_monitor_set_status_items(many, 25);
+    lv_obj_update_layout(status_list);
+    assert(lv_obj_get_scroll_y(status_list) == 0);
+    lv_obj_t *r25 = lv_obj_get_child(status_list, 25);
+    assert(!lv_obj_has_flag(r25, LV_OBJ_FLAG_HIDDEN));
+    assert(strstr(lv_label_get_text(r25), "最新一行"));
+
+    /* 回到列表底部后更新：继续自动跟随底部最新内容。 */
+    lv_obj_scroll_to_y(status_list, LV_COORD_MAX, LV_ANIM_OFF);
+    lv_obj_update_layout(status_list);
+    assert(lv_obj_get_scroll_bottom(status_list) <= 2);
+    many[24].text = "更新后的最新行";
+    ui_dsh_monitor_set_status_items(many, 25);
+    lv_obj_update_layout(status_list);
+    assert(lv_obj_get_scroll_bottom(status_list) <= 2);
+    assert(strstr(lv_label_get_text(r25), "更新后的最新行"));
+
+    /* 清空项目后只保留居中的总体状态，隐藏全部项目行。 */
+    ui_dsh_monitor_set_status_items(NULL, 0);
+    lv_obj_update_layout(status_list);
+    int visible_children = 0;
+    for (uint32_t i = 0; i < lv_obj_get_child_count(status_list); ++i) {
+        if (!lv_obj_has_flag(lv_obj_get_child(status_list, (int32_t)i),
+                             LV_OBJ_FLAG_HIDDEN))
+            visible_children++;
+    }
+    assert(visible_children == 1);
+    assert(lv_obj_get_style_text_align(status, 0) == LV_TEXT_ALIGN_CENTER);
+    assert(lv_obj_get_scroll_y(status_list) == 0);
+    assert(!strcmp(lv_label_get_text(status), "运行命令"));
 
     lv_obj_send_event(stop, LV_EVENT_CLICKED, NULL);
     assert(stop_count == 1 && last_action == UI_DSH_ACTION_STOP);
@@ -189,8 +288,50 @@ int main(void)
     assert(ui_dsh_monitor_is_approval_visible());
     ui_dsh_monitor_close_for_lock();
     assert(!ui_dsh_monitor_is_approval_visible());
-    ui_dsh_monitor_hide_approval();
-    assert(!ui_dsh_monitor_is_approval_visible());
+
+    /* 停止键启用/禁用与配对确认弹窗（电脑名称 + 来源 IP，同意/拒绝）。 */
+    ui_dsh_monitor_set_stop_enabled(false);
+    unsigned before_stop = stop_count;
+    lv_obj_send_event(stop, LV_EVENT_CLICKED, NULL);
+    assert(stop_count == before_stop);
+    assert(lv_obj_has_state(stop, LV_STATE_DISABLED));
+    ui_dsh_monitor_set_stop_enabled(true);
+    lv_obj_send_event(stop, LV_EVENT_CLICKED, NULL);
+    assert(stop_count == before_stop + 1);
+
+    assert(!ui_dsh_monitor_is_pair_request_visible());
+    ui_dsh_monitor_show_pair_request("DESKTOP-PC", "192.168.1.20");
+    lv_obj_update_layout(lv_layer_top());
+    assert(ui_dsh_monitor_is_pair_request_visible());
+    lv_obj_t *pair_overlay = NULL;
+    for (uint32_t i = 0; i < lv_obj_get_child_count(lv_layer_top()); ++i) {
+        lv_obj_t *child = lv_obj_get_child(lv_layer_top(), (int32_t)i);
+        if (!lv_obj_has_flag(child, LV_OBJ_FLAG_HIDDEN) &&
+            lv_obj_get_width(child) == UI_HOR_RES &&
+            lv_obj_get_height(child) == UI_VER_RES)
+            pair_overlay = child;
+    }
+    assert(pair_overlay);
+    lv_obj_t *pair_card = lv_obj_get_child(pair_overlay, 0);
+    assert(lv_obj_get_width(pair_card) == 382 &&
+           lv_obj_get_height(pair_card) == 204);
+    lv_obj_t *pair_pc = lv_obj_get_child(pair_card, 1);
+    lv_obj_t *pair_ip = lv_obj_get_child(pair_card, 2);
+    lv_obj_t *pair_accept = lv_obj_get_child(pair_card, 3);
+    lv_obj_t *pair_deny = lv_obj_get_child(pair_card, 4);
+    assert(strstr(lv_label_get_text(pair_pc), "DESKTOP-PC"));
+    assert(strstr(lv_label_get_text(pair_ip), "192.168.1.20"));
+    lv_obj_send_event(pair_accept, LV_EVENT_CLICKED, NULL);
+    assert(last_action == UI_DSH_ACTION_PAIR_ACCEPT);
+    assert(lv_obj_has_state(pair_accept, LV_STATE_DISABLED));
+    assert(lv_obj_has_state(pair_deny, LV_STATE_DISABLED));
+    ui_dsh_monitor_hide_pair_request();
+    assert(!ui_dsh_monitor_is_pair_request_visible());
+    ui_dsh_monitor_show_pair_request("PC-2", "10.0.0.5");
+    lv_obj_send_event(pair_deny, LV_EVENT_CLICKED, NULL);
+    assert(last_action == UI_DSH_ACTION_PAIR_DENY);
+    ui_dsh_monitor_close_for_lock();
+    assert(!ui_dsh_monitor_is_pair_request_visible());
 
     lv_deinit();
     puts("ALL DSH MONITOR UI TESTS PASSED");

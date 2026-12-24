@@ -27,6 +27,7 @@
 #include "link_protocol.h"
 #include "u4_ota.h"
 #include "u4_wifi.h"
+#include "u4_dsh.h"
 #include "sdio_link.h"
 
 /* log tags */
@@ -872,6 +873,9 @@ static void link_cmd_dispatch(const uint8_t *payload, size_t len)
     /* OTA data packets are up to 1024 bytes and must be written directly from
      * the SDIO receive buffer, before the fixed-size BT command queue copy. */
     if (u4_ota_handle_cmd(payload, len)) return;
+    /* DSH relay packets are up to ~1004 bytes; u4_dsh copies/enqueues them
+     * without blocking the SDIO receive task. */
+    if (u4_dsh_handle_host_cmd(payload, len)) return;
     if (len - 1 > sizeof(((app_link_cmd_t *)0)->data)) return;
     app_link_cmd_t cmd = {0};
     cmd.opcode = payload[0];
@@ -1078,6 +1082,7 @@ void app_main(void)
     /* Allocate the SDIO PCM ring before the Bluetooth stack fragments internal
      * RAM. Commands that arrive before the stack is ready are rejected and can
      * be retried by the P4. */
+    u4_dsh_init();
     link_init(link_cmd_dispatch);
 
     /*

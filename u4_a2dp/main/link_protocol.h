@@ -81,6 +81,14 @@ enum {
     LINK_CMD_WIFI_CONNECT   = 20, /* u8 ssid_len, u8 pass_len,
                                      ssid[ssid_len], pass[pass_len] */
     LINK_CMD_WIFI_FORGET    = 21, /* no args: disconnect + clear STA config */
+    /* DSH device bridge network relay (v3 plaintext TCP/UDP server on U4).
+     * P4 owns the DSH protocol/state machine/UI; U4 only runs discovery and
+     * relays raw TCP bytes tagged with a small connection id (0..3). */
+    LINK_CMD_DSH_STATE      = 22, /* u8 flags(active=1,paired=2,pairingOpen=4),
+                                     u16 tcpPort(LE), u8 id_len, id[id_len],
+                                     u8 name_len, name[name_len] */
+    LINK_CMD_DSH_SEND       = 23, /* u8 conn_id, u16 seq(LE), data[..] */
+    LINK_CMD_DSH_CLOSE      = 24, /* u8 conn_id */
 };
 
 /* Events (U4 -> P4). */
@@ -104,7 +112,37 @@ enum {
                                        i8 rssi, u8 authmode */
     LINK_EVT_WIFI_CONNECTED = 13, /* u8 ssid_len, char ssid[32] */
     LINK_EVT_WIFI_DISCONNECTED = 14, /* u8 reason */
+    /* DSH device bridge relay events. TCP data may be up to
+     * LINK_DSH_DATA_MAX bytes and uses the large SDIO event pool. */
+    LINK_EVT_DSH_CONNECTED  = 15, /* u8 conn_id, u8 ipv4[4] (network order),
+                                     u16 peer_port(LE) */
+    LINK_EVT_DSH_DATA       = 16, /* u8 conn_id, u8 data[..] */
+    LINK_EVT_DSH_CLOSED     = 17, /* u8 conn_id, u8 reason */
+    LINK_EVT_DSH_ACK        = 18, /* u8 conn_id, u16 seq(LE), u8 status */
+    LINK_EVT_DSH_ERROR      = 19, /* u8 code */
 };
+
+/* DSH bridge constants (protocol v3 JSON bridge, plaintext TCP/UDP). */
+#define LINK_DSH_UDP_PORT          47320U
+#define LINK_DSH_TCP_PORT_DEFAULT  47321U
+#define LINK_DSH_DEVICE_ID_MAX     64U
+#define LINK_DSH_DEVICE_NAME_MAX   64U
+#define LINK_DSH_CONN_MAX          4U
+#define LINK_DSH_DATA_MAX          1000U
+#define LINK_DSH_STATE_ACTIVE      0x01U
+#define LINK_DSH_STATE_PAIRED      0x02U
+#define LINK_DSH_STATE_PAIRING_OPEN 0x04U
+/* LINK_EVT_DSH_ACK.status */
+#define LINK_DSH_ACK_OK            0U
+#define LINK_DSH_ACK_BAD_CONN      1U
+#define LINK_DSH_ACK_IO_ERROR      2U
+#define LINK_DSH_ACK_TIMEOUT       3U
+#define LINK_DSH_ACK_BUSY          4U
+#define LINK_DSH_ACK_BAD_ARGS      5U
+/* LINK_EVT_DSH_CLOSED.reason */
+#define LINK_DSH_CLOSE_PEER        0U
+#define LINK_DSH_CLOSE_LOCAL       1U
+#define LINK_DSH_CLOSE_ERROR       2U
 
 /* LINK_EVT_FW_ACK.status */
 #define LINK_FW_STATUS_OK          0

@@ -28,6 +28,12 @@ static const char *TAG = "u4_link";
 #define LINK_EVENT_SLOTS     16U
 #define LINK_EVENT_MAX       64U
 #define LINK_EVENT_QUEUE     16U
+/* Large DSH TCP relay data events: 4 x 1032 bytes (8-byte header + 1 code +
+ * up to 1000 bytes of TCP payload + padding). Kept separate from the small
+ * event pool so Wi-Fi/BT event bursts keep their existing capacity. */
+#define LINK_DSH_EVENT_SLOTS 4U
+#define LINK_DSH_EVENT_MAX   LINK_MAX_PACKET
+#define LINK_SEND_QUEUE_SIZE (LINK_EVENT_QUEUE + LINK_DSH_EVENT_SLOTS)
 /* The receive task calls esp_ota_write() for SDIO OTA packets; 6 KiB covers
  * the FatFs-free but still non-trivial flash driver call chain. */
 #define LINK_TASK_STACK      6144U
@@ -41,8 +47,13 @@ static DMA_ATTR uint8_t s_event_buf[LINK_EVENT_SLOTS][LINK_EVENT_MAX];
 static size_t s_event_len[LINK_EVENT_SLOTS];
 static atomic_uint s_event_used;
 static atomic_uint s_event_seq;
+static DMA_ATTR uint8_t s_dsh_event_buf[LINK_DSH_EVENT_SLOTS][LINK_DSH_EVENT_MAX];
+static size_t s_dsh_event_len[LINK_DSH_EVENT_SLOTS];
+static atomic_uint s_dsh_event_used;
+static atomic_uint s_dsh_event_seq;
 
 static QueueHandle_t s_event_q;
+static QueueHandle_t s_dsh_event_q;
 static link_cmd_cb_t s_cmd_cb;
 static uint8_t *s_ring;
 static atomic_uint s_head;
@@ -322,6 +333,97 @@ void link_send_error(uint8_t code)
     send_event(LINK_EVT_ERROR, &code, 1);
 }
 
+void link_send_dsh_connected(uint8_t conn_id, const uint8_t ipv4[4],
+                             uint16_t port)
+{
+    uint8_t payload[7];
+    payload[0] = conn_id;
+    if (ipv4) memcpy(payload + 1, ipv4, 4);
+    else memset(payload + 1, 0, 4);
+    payload[5] = (uint8_t)(port & 0xFF);
+    payload[6] = (uint8_t)(port >> 8);
+    send_event(LINK_EVT_DSH_CONNECTED, payload, sizeof(payload));
+}
+
+void link_send_dsh_closed(uint8_t conn_id, uint8_t reason)
+{
+    uint8_t payload[2] = {conn_id, reason};
+    send_event(LINK_EVT_DSH_CLOSED, payload, sizeof(payload));
+}
+
+void link_send_dsh_ack(uint8_t conn_id, uint16_t seq, uint8_t status)
+{
+    uint8_t payload[4] = {
+        conn_id,
+        (uint8_t)(seq & 0xFF),
+        (uint8_t)(seq >> 8),
+        status,
+    };
+    send_event(LINK_EVT_DSH_ACK, payload, sizeof(payload));
+}
+
+void link_send_dsh_error(uint8_t code)
+{
+    send_event(LINK_EVT_DSH_ERROR, &code, 1);
+}
+
+bool link_dsh_event_available(void)
+{
+    if (!s_link_ready || !atomic_load(&s_host_present) || !s_dsh_event_q)
+        return false;
+    return atomic_load(&s_dsh_event_used) !=
+           (1U << LINK_DSH_EVENT_SLOTS) - 1U;
+}
+
+bool link_send_dsh_event(uint8_t code, const void *payload, size_t len)
+{
+    if (!s_link_ready || !atomic_load(&s_host_present) || !s_dsh_event_q)
+        return false;
+    /* payload max 1000 B (TCP payload) + 1 conn_id. */
+    if (len > LINK_MAX_PAYLOAD - 1U) return false;
+    unsigned used = atomic_load(&s_dsh_event_used);
+    int slot = -1;
+    while (used != (1U << LINK_DSH_EVENT_SLOTS) - 1U) {
+        for (unsigned i = 0; i < LINK_DSH_EVENT_SLOTS; ++i) {
+            unsigned bit = 1U << i;
+            if (!(used & bit)) {
+                unsigned next = used | bit;
+                if (atomic_compare_exchange_weak(&s_dsh_event_used, &used, next)) {
+                    slot = (int)i;
+                    break;
+                }
+            }
+        }
+        if (slot >= 0) break;
+    }
+    if (slot < 0) return false;
+
+    uint8_t *buf = s_dsh_event_buf[slot];
+    link_header_t *hdr = (link_header_t *)buf;
+    hdr->magic = LINK_MAGIC;
+    hdr->type = LINK_MSG_EVENT;
+    hdr->len = (uint16_t)(1U + len);
+    hdr->seq = (uint16_t)atomic_fetch_add(&s_dsh_event_seq, 1);
+    hdr->flags = 0;
+    buf[LINK_HEADER_BYTES] = code;
+    if (len && payload)
+        memcpy(buf + LINK_HEADER_BYTES + 1, payload, len);
+    hdr->crc = link_crc_packet(buf, buf + LINK_HEADER_BYTES, hdr->len);
+    size_t total = LINK_HEADER_BYTES + hdr->len;
+    size_t padded = (total + 3U) & ~(size_t)3U;
+    if (padded > LINK_DSH_EVENT_MAX) {
+        atomic_fetch_and(&s_dsh_event_used, ~(1U << slot));
+        return false;
+    }
+    if (padded > total) memset(buf + total, 0, padded - total);
+    s_dsh_event_len[slot] = padded;
+    if (xQueueSend(s_dsh_event_q, &(uint8_t){(uint8_t)slot}, 0) != pdTRUE) {
+        atomic_fetch_and(&s_dsh_event_used, ~(1U << slot));
+        return false;
+    }
+    return true;
+}
+
 static void mark_host_present(void)
 {
     if (!atomic_exchange(&s_host_present, true)) {
@@ -400,6 +502,23 @@ static void link_event_task(void *arg)
     }
 }
 
+static void link_dsh_event_task(void *arg)
+{
+    (void)arg;
+    uint8_t slot;
+    for (;;) {
+        if (xQueueReceive(s_dsh_event_q, &slot, portMAX_DELAY) != pdTRUE) continue;
+        if (slot >= LINK_DSH_EVENT_SLOTS) continue;
+        void *done_arg = NULL;
+        if (sdio_slave_send_queue(s_dsh_event_buf[slot], s_dsh_event_len[slot],
+                                  (void *)(uintptr_t)slot, portMAX_DELAY) == ESP_OK) {
+            sdio_slave_send_host_int(0);
+            sdio_slave_send_get_finished(&done_arg, portMAX_DELAY);
+        }
+        atomic_fetch_and(&s_dsh_event_used, ~(1U << slot));
+    }
+}
+
 void link_init(link_cmd_cb_t cmd_cb)
 {
     if (s_link_ready) return;
@@ -413,6 +532,8 @@ void link_init(link_cmd_cb_t cmd_cb)
     atomic_init(&s_tail, 0);
     atomic_init(&s_event_used, 0);
     atomic_init(&s_event_seq, 1);
+    atomic_init(&s_dsh_event_used, 0);
+    atomic_init(&s_dsh_event_seq, 1);
     s_last_bt_state = s_last_media_state = -1;
 
     for (unsigned i = 0; i < 64; ++i)
@@ -420,14 +541,15 @@ void link_init(link_cmd_cb_t cmd_cb)
 
     s_ring = heap_caps_malloc(LINK_RING_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     s_event_q = xQueueCreate(LINK_EVENT_QUEUE, sizeof(uint8_t));
-    if (!s_ring || !s_event_q) {
+    s_dsh_event_q = xQueueCreate(LINK_DSH_EVENT_SLOTS, sizeof(uint8_t));
+    if (!s_ring || !s_event_q || !s_dsh_event_q) {
         ESP_LOGE(TAG, "PCM ring/event queue allocation failed; Bluetooth stays standalone");
         return;
     }
 
     sdio_slave_config_t config = {
         .sending_mode = SDIO_SLAVE_SEND_PACKET,
-        .send_queue_size = LINK_EVENT_QUEUE,
+        .send_queue_size = LINK_SEND_QUEUE_SIZE,
         .recv_buffer_size = LINK_MAX_PACKET,
         .event_cb = NULL,
         .flags = 0, /* eFuse fixed VDD_SDIO=3.3V, DAT2 stays enabled */
@@ -460,6 +582,8 @@ void link_init(link_cmd_cb_t cmd_cb)
     if (xTaskCreate(link_recv_task, "u4_link_rx", LINK_TASK_STACK, NULL,
                     LINK_RECV_PRIO, NULL) != pdPASS ||
         xTaskCreate(link_event_task, "u4_link_tx", LINK_TASK_STACK, NULL,
+                    LINK_EVENT_PRIO, NULL) != pdPASS ||
+        xTaskCreate(link_dsh_event_task, "u4_dsh_tx", 3072U, NULL,
                     LINK_EVENT_PRIO, NULL) != pdPASS) {
         ESP_LOGE(TAG, "SDIO link task creation failed");
         s_link_ready = false;

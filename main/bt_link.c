@@ -32,6 +32,7 @@
 #include "bt_audio.h"
 #include "bt_audio_stream.h"
 #include "wifi_audio.h"
+#include "dsh_monitor.h"
 #include "link_protocol.h"
 #include "u4_power.h"
 #include "driver/gpio.h"
@@ -111,9 +112,20 @@ enum {
     BT_LINK_MSG_WIFI_SCAN_STOP,
     BT_LINK_MSG_WIFI_CONNECT,
     BT_LINK_MSG_WIFI_FORGET,
+    BT_LINK_MSG_DSH_TX_WAKE,
 };
 
 #define BT_LINK_CMD_DATA_MAX 100
+/* DSH relay TX: 4 PSRAM slots so large (~1 KB) TCP chunks do not consume
+ * internal RAM; the worker copies each slot into the DRAM s_tx_buf before
+ * sending. arg_len max: 8 header + 1 opcode + arg <= s_tx_buf 1024 padded. */
+#define BT_LINK_DSH_TX_SLOTS   4
+#define BT_LINK_DSH_ARG_MAX    1015
+typedef struct {
+    uint8_t opcode;
+    uint16_t len;
+    uint8_t data[BT_LINK_DSH_ARG_MAX];
+} bt_link_dsh_tx_t;
 typedef struct {
     uint8_t cmd;
     uint8_t len;
@@ -126,6 +138,9 @@ typedef struct {
 
 static QueueHandle_t s_queue;
 static TaskHandle_t s_task;
+static QueueHandle_t s_dsh_tx_q;
+static bt_link_dsh_tx_t *s_dsh_tx;
+static atomic_uint s_dsh_tx_used;
 static atomic_bool s_ready;      /**< 已收到 U4 的 READY 事件 */
 static atomic_bool s_enabled;    /**< 蓝牙用户开关意图（由 bt_audio 设置） */
 static atomic_bool s_wifi_enabled; /**< Wi-Fi 开关意图（由 wifi_audio 设置） */
@@ -224,6 +239,108 @@ static void send_cmd(uint8_t opcode, const void *arg, size_t arg_len)
         if (opcode == LINK_CMD_CONNECT)
             bt_audio_link_error(0xFF);
     }
+}
+
+/* ---- DSH relay TX slots (PSRAM-backed, drained by link_task) ---- */
+
+static int dsh_tx_alloc(uint8_t opcode)
+{
+    if (!s_dsh_tx || !s_dsh_tx_q) return -1;
+    unsigned used = atomic_load(&s_dsh_tx_used);
+    for (;;) {
+        for (int i = 0; i < BT_LINK_DSH_TX_SLOTS; ++i) {
+            unsigned bit = 1U << i;
+            if (!(used & bit)) {
+                unsigned next = used | bit;
+                if (atomic_compare_exchange_weak(&s_dsh_tx_used, &used, next)) {
+                    s_dsh_tx[i].opcode = opcode;
+                    s_dsh_tx[i].len = 0;
+                    return i;
+                }
+                break;
+            }
+        }
+        if (used == (1U << BT_LINK_DSH_TX_SLOTS) - 1U) return -1;
+    }
+}
+
+static void dsh_tx_free(int slot)
+{
+    if (slot >= 0 && slot < BT_LINK_DSH_TX_SLOTS)
+        atomic_fetch_and(&s_dsh_tx_used, ~(1U << slot));
+}
+
+static esp_err_t dsh_tx_submit(int slot, size_t len)
+{
+    if (slot < 0 || !s_dsh_tx || !s_dsh_tx_q || !s_queue)
+        return ESP_ERR_INVALID_STATE;
+    if (len > BT_LINK_DSH_ARG_MAX) {
+        dsh_tx_free(slot);
+        return ESP_ERR_INVALID_ARG;
+    }
+    s_dsh_tx[slot].len = (uint16_t)len;
+    uint8_t idx = (uint8_t)slot;
+    if (xQueueSend(s_dsh_tx_q, &idx, 0) != pdTRUE) {
+        dsh_tx_free(slot);
+        return ESP_ERR_TIMEOUT;
+    }
+    bt_link_msg_t wake = {.cmd = BT_LINK_MSG_DSH_TX_WAKE, .len = 0};
+    (void)xQueueSend(s_queue, &wake, 0);
+    return ESP_OK;
+}
+
+static void dsh_tx_clear(void)
+{
+    if (!s_dsh_tx_q) return;
+    uint8_t idx;
+    while (xQueueReceive(s_dsh_tx_q, &idx, 0) == pdTRUE) {
+        (void)idx;
+    }
+    atomic_store(&s_dsh_tx_used, 0);
+}
+
+static void dsh_tx_send_slot(uint8_t slot)
+{
+    if (slot >= BT_LINK_DSH_TX_SLOTS || !s_dsh_tx) return;
+    bt_link_dsh_tx_t *t = &s_dsh_tx[slot];
+    if (!s_essl) {
+        dsh_tx_free(slot);
+        return;
+    }
+    size_t payload_len = 1U + (size_t)t->len;
+    size_t total = LINK_HEADER_BYTES + payload_len;
+    size_t padded = (total + 3U) & ~(size_t)3U;
+    if (padded > sizeof(s_tx_buf)) {
+        ESP_LOGW(TAG, "DSH TX too large (%u)", (unsigned)payload_len);
+        dsh_tx_free(slot);
+        return;
+    }
+    link_header_t *hdr = (link_header_t *)s_tx_buf;
+    hdr->magic = LINK_MAGIC;
+    hdr->type = LINK_MSG_CMD;
+    hdr->len = (uint16_t)payload_len;
+    hdr->seq = s_tx_seq++;
+    hdr->flags = 0;
+    s_tx_buf[LINK_HEADER_BYTES] = t->opcode;
+    if (t->len) memcpy(s_tx_buf + LINK_HEADER_BYTES + 1, t->data, t->len);
+    hdr->crc = link_crc_packet(s_tx_buf, s_tx_buf + LINK_HEADER_BYTES,
+                               payload_len);
+    if (padded > total) memset(s_tx_buf + total, 0, padded - total);
+    esp_err_t err = essl_send_packet(s_essl, s_tx_buf, padded, 100);
+    if (err != ESP_OK) {
+        ++s_send_failures;
+        ESP_LOGW(TAG, "send DSH cmd %u failed: %s", (unsigned)t->opcode,
+                 esp_err_to_name(err));
+    }
+    dsh_tx_free(slot);
+}
+
+static void drain_dsh_tx(void)
+{
+    if (!s_dsh_tx_q) return;
+    uint8_t slot;
+    while (xQueueReceive(s_dsh_tx_q, &slot, 0) == pdTRUE)
+        dsh_tx_send_slot(slot);
 }
 
 static void send_hello(void)
@@ -463,6 +580,31 @@ static void handle_event(const uint8_t *payload, size_t len)
     case LINK_EVT_WIFI_DISCONNECTED:
         if (len >= 2) wifi_audio_link_disconnected(payload[1]);
         break;
+    case LINK_EVT_DSH_CONNECTED:
+        /* [event][conn][ip 4][port LE 2] */
+        if (len >= 8) {
+            uint16_t port = (uint16_t)(payload[6] | (payload[7] << 8));
+            dsh_monitor_link_connected(payload[1], payload + 2, port);
+        }
+        break;
+    case LINK_EVT_DSH_DATA:
+        /* [event][conn][data...] */
+        if (len >= 2)
+            dsh_monitor_link_data(payload[1], payload + 2, len - 2);
+        break;
+    case LINK_EVT_DSH_CLOSED:
+        if (len >= 3) dsh_monitor_link_closed(payload[1], payload[2]);
+        break;
+    case LINK_EVT_DSH_ACK:
+        /* [event][conn][seq LE 2][status] */
+        if (len >= 5) {
+            uint16_t seq = (uint16_t)(payload[2] | (payload[3] << 8));
+            dsh_monitor_link_ack(payload[1], seq, payload[4]);
+        }
+        break;
+    case LINK_EVT_DSH_ERROR:
+        if (len >= 2) dsh_monitor_link_error(payload[1]);
+        break;
     default:
         ESP_LOGW(TAG, "unknown event %u", (unsigned)payload[0]);
         break;
@@ -544,9 +686,12 @@ static void rx_poll(void)
             break;
         }
         rx_append(s_rx_chunk, got);
+        /* Large DSH data events up to ~1 KB can arrive back-to-back; parse
+         * after every chunk so s_rx_stream (4 KiB) never accumulates
+         * multiple whole events before being drained. */
+        rx_parse();
         if (got < want) break;
     }
-    rx_parse();
 }
 
 /* ============================ 链路初始化 ============================ */
@@ -556,6 +701,8 @@ static void link_close(void)
     atomic_store(&s_ready, false);
     bt_audio_link_set_ready(false);
     wifi_audio_link_set_ready(false);
+    dsh_monitor_link_reset();
+    dsh_tx_clear();
     s_hello_confirmed = false;
     s_wifi_cmd_sent = false;
     s_wifi_scan_req = false;
@@ -684,6 +831,7 @@ static esp_err_t link_open(void)
     s_wifi_cmd_sent = false;
     s_wifi_scan_req = false;
     s_applied_bt = atomic_load(&s_enabled);
+    dsh_tx_clear();
 
     /* 先读协议版本；U4 的 link_init 在 BT 初始化之前完成，正常情况下
      * 此时应为 1。版本不对不立即关闭链路，交给后续 HELLO/周期检查。 */
@@ -840,6 +988,9 @@ static void handle_msg(const bt_link_msg_t *msg)
     case BT_LINK_MSG_WIFI_FORGET:
         if (s_hello_confirmed && s_wifi_cmd_sent)
             send_cmd(LINK_CMD_WIFI_FORGET, NULL, 0);
+        break;
+    case BT_LINK_MSG_DSH_TX_WAKE:
+        drain_dsh_tx();
         break;
     default:
         break;
@@ -1133,6 +1284,7 @@ static void link_task(void *arg)
         /* 先处理主机命令，减少打开设置页/点击设备后的延迟。 */
         bt_link_msg_t msg;
         while (xQueueReceive(s_queue, &msg, 0) == pdTRUE) handle_msg(&msg);
+        drain_dsh_tx();
 
         esp_err_t err = essl_wait_int(s_essl, BT_LINK_WAIT_MS);
         if (err == ESP_OK) {
@@ -1180,6 +1332,14 @@ esp_err_t bt_link_init(void)
 
     s_queue = xQueueCreate(8, sizeof(bt_link_msg_t));
     if (!s_queue) return ESP_ERR_NO_MEM;
+
+    s_dsh_tx_q = xQueueCreate(BT_LINK_DSH_TX_SLOTS, sizeof(uint8_t));
+    s_dsh_tx = heap_caps_calloc(BT_LINK_DSH_TX_SLOTS, sizeof(*s_dsh_tx),
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    atomic_init(&s_dsh_tx_used, 0);
+    if (!s_dsh_tx_q || !s_dsh_tx) {
+        ESP_LOGW(TAG, "DSH link TX slots unavailable");
+    }
 
     esp_err_t stream_ret = bt_stream_init();
     if (stream_ret != ESP_OK)
@@ -1313,4 +1473,63 @@ esp_err_t bt_link_wifi_connect(const char *ssid, const char *password)
 void bt_link_wifi_forget(void)
 {
     (void)push_msg_ex(BT_LINK_MSG_WIFI_FORGET, NULL, 0);
+}
+
+esp_err_t bt_link_dsh_state(bool active, bool paired, bool pairing_open,
+                            uint16_t tcp_port, const char *device_id,
+                            const char *device_name)
+{
+    if (!atomic_load(&s_ready)) return ESP_ERR_INVALID_STATE;
+    if (!s_dsh_tx || !s_dsh_tx_q) return ESP_ERR_NO_MEM;
+    size_t id_len = device_id ? strnlen(device_id, LINK_DSH_DEVICE_ID_MAX) : 0;
+    size_t name_len = device_name ? strnlen(device_name, LINK_DSH_DEVICE_NAME_MAX) : 0;
+    if (id_len > 255 || name_len > 255) return ESP_ERR_INVALID_ARG;
+    size_t arg_len = 4 + id_len + 1 + name_len;
+    if (arg_len > BT_LINK_DSH_ARG_MAX) return ESP_ERR_INVALID_ARG;
+    int slot = dsh_tx_alloc(LINK_CMD_DSH_STATE);
+    if (slot < 0) return ESP_ERR_TIMEOUT;
+    bt_link_dsh_tx_t *t = &s_dsh_tx[slot];
+    uint8_t flags = (active ? LINK_DSH_STATE_ACTIVE : 0) |
+                    (paired ? LINK_DSH_STATE_PAIRED : 0) |
+                    (pairing_open ? LINK_DSH_STATE_PAIRING_OPEN : 0);
+    t->data[0] = flags;
+    t->data[1] = (uint8_t)(tcp_port & 0xFF);
+    t->data[2] = (uint8_t)(tcp_port >> 8);
+    t->data[3] = (uint8_t)id_len;
+    size_t off = 4;
+    if (id_len) memcpy(t->data + off, device_id, id_len);
+    off += id_len;
+    t->data[off++] = (uint8_t)name_len;
+    if (name_len) memcpy(t->data + off, device_name, name_len);
+    off += name_len;
+    esp_err_t err = dsh_tx_submit(slot, off);
+    if (err != ESP_OK) return err;
+    return ESP_OK;
+}
+
+esp_err_t bt_link_dsh_send(uint8_t conn_id, uint16_t seq,
+                           const uint8_t *data, size_t len)
+{
+    if (!atomic_load(&s_ready)) return ESP_ERR_INVALID_STATE;
+    if (!data || len == 0) return ESP_ERR_INVALID_ARG;
+    if (len > LINK_DSH_DATA_MAX) return ESP_ERR_INVALID_ARG;
+    if (!s_dsh_tx || !s_dsh_tx_q) return ESP_ERR_NO_MEM;
+    int slot = dsh_tx_alloc(LINK_CMD_DSH_SEND);
+    if (slot < 0) return ESP_ERR_TIMEOUT;
+    bt_link_dsh_tx_t *t = &s_dsh_tx[slot];
+    t->data[0] = conn_id;
+    t->data[1] = (uint8_t)(seq & 0xFF);
+    t->data[2] = (uint8_t)(seq >> 8);
+    memcpy(t->data + 3, data, len);
+    return dsh_tx_submit(slot, 3 + len);
+}
+
+esp_err_t bt_link_dsh_close(uint8_t conn_id)
+{
+    if (!atomic_load(&s_ready)) return ESP_ERR_INVALID_STATE;
+    if (!s_dsh_tx || !s_dsh_tx_q) return ESP_ERR_NO_MEM;
+    int slot = dsh_tx_alloc(LINK_CMD_DSH_CLOSE);
+    if (slot < 0) return ESP_ERR_TIMEOUT;
+    s_dsh_tx[slot].data[0] = conn_id;
+    return dsh_tx_submit(slot, 1);
 }

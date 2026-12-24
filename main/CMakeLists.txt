@@ -1,4 +1,4 @@
-idf_component_register(SRCS "wifi_audio.c" "microphone_module.c" "haptic.c" "alarm.c" "pomodoro.c" "module_manager.c" "speaker_module.c" "camera_preview.c" "camera_module.c" "usb_audio.c" "wallpaper.c" "sd_bulk_read.c" "ebook.c" "bt_audio.c" "jpeg_codec.c" "firmware_update.c" "u4_ota_host.c" "main.c"
+idf_component_register(SRCS "wifi_audio.c" "microphone_module.c" "haptic.c" "alarm.c" "pomodoro.c" "module_manager.c" "speaker_module.c" "camera_preview.c" "camera_module.c" "usb_audio.c" "wallpaper.c" "sd_bulk_read.c" "ebook.c" "bt_audio.c" "dsh_monitor.c" "jpeg_codec.c" "firmware_update.c" "u4_ota_host.c" "main.c"
                               "sd_card.c"
                               "lock_animation.c"
                               "video_mjpeg.c"
@@ -68,7 +68,7 @@ idf_component_register(SRCS "wifi_audio.c" "microphone_module.c" "haptic.c" "ala
                                   esp_cam_sensor
                                   esp_lvgl_port
                                   usb_device_uac tinyusb
-                                  esp_audio_codec spiffs nvs_flash esp_adc esp_driver_i2s)
+                                  esp_audio_codec spiffs nvs_flash esp_adc esp_driver_i2s json)
 
 # Font assets are packaged into a separate read-only-at-runtime SPIFFS image.
 # The image is flashed by `idf.py flash` together with the application.
