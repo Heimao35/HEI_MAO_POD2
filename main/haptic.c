@@ -22,12 +22,12 @@
  *   由 Active Acceleration 在 ABSMAX/IMAX 上限内做短时过驱动。
  *   波形内存的包络均按时间（ms）定义，暂由两颗马达共用；RAPID_STOP_LIM
  *   也是共用调参值，后续按新马达诊断结果单独调教。
- * - 所有波形都采用 FREQ_TRACK_EN + Active Acceleration + Rapid Stop；
- *   数据格式为 unsigned 0..15（TOP_CFG2.MEM_DATA_SIGNED=0）。点击按下
- *   （SNP1）为满幅 10.88 ms 短促强脉冲，>140 Hz 下 3 个半周期约
- *   10.71 ms，可使 Rapid Stop 生效；抬起（SNP2）为较低幅度的 6.8 ms
- *   短脉冲，明显轻于按下。另有一段约 206.72 ms 的三段渐强长震动用于
- *   开机/关机。
+ * - 所有波形都采用 FREQ_TRACK_EN + Rapid Stop（当前测试关闭 Active
+ *   Acceleration，点击波形改用二补码格式，上传时由无符号 0..15 映射到
+ *   0..7）。点击按下（SNP1）为 9 tb = 12.24 ms 脉冲（保持段与原 8 tb
+ *   相同，仅下降段延长 1 tb 以满足 137 Hz 下 Rapid Stop 的 >3 个半周期
+ *   条件）；抬起（SNP2）为 6.8 ms 短脉冲，明显轻于按下。开机/关机改用
+ *   下方 DRO 连续长震动。
  */
 
 #include "haptic.h"
@@ -54,20 +54,44 @@ static const char *TAG = "haptic";
  * 诊断期间暂时关闭 Embedded Mode，使警告/故障位保留到主机读取；每次
  * 触发前的 IRQ_EVENT1 W1C 仍会清除上一段事件。定位完成后改回 0 即可
  * 恢复原正式行为（Embedded Mode 开）。
- * 当前为调教新款 130 Hz / 8 Ω 马达已开启（1）；正式量产固件改回 0。 */
+ * 临时排查“装壳后短点击逐渐变散/杂音”：当前已关闭（0），需要抓串口
+ * 日志时再置 1（两个宏同时为 1 才会关闭 Embedded Mode 保留故障位）。 */
 #define HAPTIC_DIAG_LOG                0
 #define HAPTIC_DIAG_DISABLE_EMBEDDED   0
 
 /* Rapid Stop 实验：
- * 1) 先关闭 Rapid Stop（HAPTIC_TEST_RAPID_STOP_EN=0）验证：杂音明显减弱，
- *    说明反向制动过冲是主要杂音源；但失去制动后 LRA 自然衰减（规格
- *    下降时间最大 50 ms）导致手感仍然散。
- * 2) 现在重新开启 Rapid Stop，并通过 RAPID_STOP_LIM（TOP_INT_CFG8[6:4]，
- *    0..7）找“足够制动但不过冲”的阈值。数据手册 §5.7.2：过冲/反向时
- *    增大该值，制动不足时减小；当前从较保守的 7 开始，往下试 6/5/4...
+ * 1) 曾关闭 Rapid Stop：失去制动后 LRA 自然衰减导致手感偏散。
+ * 2) 曾与 Active Acceleration 一起开启：装壳后频率跟踪大幅振荡。
+ * 3) 关闭 Active Acceleration 后跟踪稳定（装壳从 ~141.5 Hz 缓慢收敛到
+ *    ~136.3 Hz，不再振荡），且每次点击都恢复 IRQ1=04。现重新打开 Rapid
+ *    Stop、保持 AA 关闭，单独验证 Rapid Stop 是否仍会扰动频率跟踪；注意
+ *    装壳谐振 ~136.5 Hz 下 10.88 ms 只有约 2.97 个半周期，低于手册 §5.7.2
+ *    Rapid Stop 所需的 >3 个半周期阈值，后续需加长点击脉冲。
  *    保留低 4 位 FRQ_TRACK_BEMF_LIM=3（必须小于 RAPID_STOP_LIM）。 */
 #define HAPTIC_TEST_RAPID_STOP_EN      1
 #define HAPTIC_TEST_RAPID_STOP_LIM     7
+
+/* Active Acceleration 实验：
+ * 0 = 关闭 ACCELERATION_EN，只保留频率跟踪；此时 PWL 波形使用二补码格式，
+ *     上传时把无符号幅度 0..15 按比例映射为有符号 0..7（满幅对应
+ *     ACTUATOR_ABSMAX）。实测关闭 AA 后：悬空稳定 ~210.3 Hz；装壳振荡完全
+ *     消失，ACT 从 ~141.5 Hz 平滑下降到 ~136.3 Hz 后稳定；IRQ1 全部恢复
+ *     04（说明之前缺失 E_SEQ_DONE 是 AA 相关，不是芯片复位）。
+ * 1 = 保持原无符号波形 + Active Acceleration（装壳会触发频率跟踪振荡）。 */
+#define HAPTIC_TEST_ACCEL_EN           0
+
+/* 频率跟踪自动增益实验（串口日志显示装壳后 ACT 在 ~144↔~170 Hz 间来回跳）：
+ * 0 = 清 FRQ_CTL[1] 关闭自动增益缩放，1 = 保持芯片默认。
+ * 实测 AUTO_ADJ=0 后装壳仍振荡（范围扩大到 ~149↔~184 Hz），悬空仍稳定在
+ * ~210 Hz，说明问题不在 Kp 自动缩放；已恢复默认 1。 */
+#define HAPTIC_TEST_FREQ_AUTO_ADJ      1
+
+/* Rapid Stop / 负向驱动期间暂停频率更新的实验：
+ * 1 = 置 TOP_CFG5[1] FRQ_PAUSE_ON_POLARITY_CHANGE（手册 §5.7.16）。
+ * 实测开启后装壳振荡从 ~149↔~184 Hz 收敛到 ~150~166 Hz 的缓变，但仍不
+ * 锁定；且部分点击 +25 ms 时 IRQ1=00（未见 E_SEQ_DONE），疑似影响序列
+ * 收尾，故先改回 0 恢复芯片默认，后续单独排查该副作用。 */
+#define HAPTIC_TEST_FRQ_PAUSE_ON_POLARITY_CHANGE 0
 
 /* ============================ 硬件/任务配置 ============================ */
 
@@ -123,6 +147,7 @@ static const char *TAG = "haptic";
 #define DA7280_REG_FRQ_LRA_PER_ACT_H 0x46
 #define DA7280_REG_FRQ_LRA_PER_ACT_L 0x47
 #define DA7280_REG_FRQ_CTL         0x4C
+#define DA7280_REG_TOP_CFG5        0x6E   /* D2602_TOP_CFG5：频率暂停/延迟配置 */
 #define DA7280_REG_IRQ_EVENT_ACTUATOR_FAULT 0x81
 #define DA7280_REG_IRQ_STATUS2     0x82
 #define DA7280_REG_SNP_MEM_0       0x84
@@ -158,6 +183,14 @@ static const char *TAG = "haptic";
 
 /* MEM_CTL2：bit7 WAV_MEM_LOCK(1=解锁，0=锁定) */
 #define DA7280_MEM_UNLOCK_BIT   (1U << 7)
+
+/* FRQ_CTL：bit1 FREQ_TRACKING_AUTO_ADJ（初始锁定后自动缩放频率跟踪 Kp） */
+#define DA7280_FRQ_CTL_AUTO_ADJ (1U << 1)
+
+/* TOP_CFG5 (0x6E)：bit1 FRQ_PAUSE_ON_POLARITY_CHANGE —— 驱动极性翻转
+ * （Rapid Stop、负向加速度/负向驱动）期间暂停频率更新，避免反向 BEMF
+ * 被频率跟踪环误判；bit0 V2I_FACTOR_OFFSET_EN 保留默认 1。 */
+#define DA7280_CFG5_FRQ_PAUSE_ON_POLARITY_CHANGE (1U << 1)
 
 /* ============================ 马达型号选择 ============================ */
 
@@ -249,9 +282,14 @@ static const char *TAG = "haptic";
 #else
 #define HAPTIC_TOP_CFG1_RAPID_STOP 0
 #endif
+#if HAPTIC_TEST_ACCEL_EN
+#define HAPTIC_TOP_CFG1_ACCEL DA7280_CFG1_ACCELERATION_EN
+#else
+#define HAPTIC_TOP_CFG1_ACCEL 0
+#endif
 #define HAPTIC_TOP_CFG1_VALUE \
     (HAPTIC_TOP_CFG1_EMBEDDED | DA7280_CFG1_BEMF_SENSE_EN | \
-     DA7280_CFG1_FREQ_TRACK_EN | DA7280_CFG1_ACCELERATION_EN | \
+     DA7280_CFG1_FREQ_TRACK_EN | HAPTIC_TOP_CFG1_ACCEL | \
      HAPTIC_TOP_CFG1_RAPID_STOP)
 
 /* 宽频 DRO 扫频（充电充能/泄放）临时配置：音调由 worker 周期性更新
@@ -265,8 +303,14 @@ static const char *TAG = "haptic";
     (HAPTIC_TOP_CFG1_VALUE & ~HAPTIC_CFG1_WIDEBAND_CLEAR)
 
 /* ACCELERATION_EN=0 时 OVERRIDE_VAL 按二补码解释（0x00..0x7F 为正幅度
- * 0..+100%），TOP_CFG2 的 MEM_DATA_SIGNED 置 1；普通 RTWM 序列恢复 0。 */
+ * 0..+100%），TOP_CFG2 的 MEM_DATA_SIGNED 置 1；普通 RTWM 序列恢复 0。
+ * 当测试宏关闭 Active Acceleration 时，标准 RTWM 波形也使用二补码格式。 */
 #define HAPTIC_CFG2_SIGNED_VALUE DA7280_CFG2_MEM_DATA_SIGNED
+#if HAPTIC_TEST_ACCEL_EN
+#define HAPTIC_CFG2_STANDARD_VALUE 0
+#else
+#define HAPTIC_CFG2_STANDARD_VALUE DA7280_CFG2_MEM_DATA_SIGNED
+#endif
 
 /* DRO 连续震动参数：
  * - 充电插入/结束：800 ms 连续宽频扫频，20 ms 更新一次（约 40 个连续
@@ -307,20 +351,23 @@ typedef enum {
  * 每个 PWL 字节：bit7=RMP(1 ramp/0 step)，bits6:4=TIME(时基数-1)，
  * bits3:0=AMP(加速度使能时为无符号 0..15，15=100%)。
  *
- * 下降沿拉长实验：历史版本曾在旧马达/旧波形上把保持段缩短 1 tb、
- * 下降沿加长 1 tb，当时主观手感变散、冲击变弱、杂音增大而撤回。本次按
- * 用户明确要求在新按下波形上再次尝试这一分配（保持 4→3 tb、下降
- * 2→3 tb），总时长仍保持 10.88 ms；若实机觉得变散，可把 SNP1 后两字节
- * 改回 0x3F, 0x90（上升段 0x9F 不变）恢复原比例。
+ * 装壳调参记录：关闭 Active Acceleration 后频率跟踪稳定，装壳谐振约
+ * 137.2~139 Hz。原点击/棘轮脉冲 8 tb=10.88 ms 在 139 Hz 下勉强满足
+ * >3 个半周期（10.78 ms），但跟踪继续收敛到 ~137.3 Hz 后 3 个半周期
+ * 约 10.93 ms，脉冲反而不够长，Rapid Stop 不触发，尾音偏散。
+ * 第一次把多加的 1 tb 放在保持段（2+4+3=9 tb）实测手感变差（满幅保持
+ * 变长、能量更大、嗡鸣更重）；现改为保持上升/保持段不变，只把下降段
+ * 加长 1 tb（2+3+4=9 tb，12.24 ms），在保留原有力度的同时跨过 3 个
+ * 半周期阈值（9 tb 可覆盖到约 122.5 Hz），让 Rapid Stop 有约 1.3 ms
+ * 制动窗口。
  *
- * Snippet 1 —— 点击按下 / 开关落位：短促、有力（10.88 ms，AMP 15=100%）
- *   ramp 0→15 over 2 tb   (0x9F，2.72 ms，保持不变)
- *   step hold 15 for 3 tb (0x2F，4.08 ms，原 4 tb 缩短 1 tb)
- *   ramp 15→0 over 3 tb   (0xA0，4.08 ms，原 2 tb 延长 1 tb)
- *   总 2+3+3=8 tb × 1.36 ms = 10.88 ms，上升沿、峰值和总时长都不变，
- *   只把保持段缩短、下降段延长。新马达 140 Hz 下 3 个半周期约
- *   10.71 ms，10.88 ms 仍刚超过该阈值，Rapid Stop 可生效；旧 176 Hz
- *   余量更大。
+ * Snippet 1 —— 点击按下 / 开关落位：短促、有力（12.24 ms，AMP 13，
+ *   当前数据 0x9D/0x2D/0xB0；测试关闭 AA 时上传映射为有符号 0x96/0x26/0xB0）
+ *   ramp 0→13 over 2 tb  (0x9D，2.72 ms)
+ *   step hold 13 for 3 tb (0x2D，4.08 ms，与 8 tb 版本相同)
+ *   ramp 13→0 over 4 tb  (0xB0，5.44 ms，比原 3 tb 延长 1 tb)
+ *   总 2+3+4=9 tb × 1.36 ms = 12.24 ms；保持段不变，仅延长衰减段以
+ *   满足 137.3 Hz 下 >3 个半周期的 Rapid Stop 条件。
  * Snippet 2 —— 点击抬起：较轻但同样短促（6.8 ms，AMP 8≈53%）
  *   ramp 0→8 over 1 tb (0x88，1.36 ms)
  *   step hold 8 for 3 tb (0x28，4.08 ms)
@@ -339,11 +386,13 @@ typedef enum {
  *   AMP 15：ramp 0→15 over 4 tb (0xBF)
  *           hold 15 for 4 tb    (0x3F)
  *           ramp 15→0 over 4 tb (0xB0)
- * Snippet 6 —— 滚轮棘轮：“咔哒”单档短震动 (~10.88 ms，AMP 10≈67%)
- *   ramp 0→10 over 1 tb   (0x8A)
- *   step hold 10 for 6 tb (0x5A)
- *   ramp 10→0 over 1 tb   (0x80)
- *   10.88 ms > 176 Hz 的 3 个半周期(8.52 ms)，Rapid Stop 生效，手感干脆。
+ * Snippet 6 —— 滚轮棘轮：“咔哒”单档短震动（12.24 ms，AMP 8，
+ *   当前数据 0x88/0x58/0x90；测试关闭 AA 时上传映射为有符号 0x84/0x44/0x90）
+ *   ramp 0→8 over 1 tb    (0x88)
+ *   step hold 8 for 6 tb  (0x58，与 8 tb 版本相同)
+ *   ramp 8→0 over 2 tb    (0x90，比原 1 tb 延长 1 tb)
+ *   总 1+6+2=9 tb × 1.36 ms = 12.24 ms。原 AMP 10 已按用户要求降低；
+ *   保持段不变，仅延长衰减段以跨过 3 个半周期阈值。
  * Snippet 7 —— 计时结束/通知展开“短”脉冲（20.4 ms，AMP 15，fast 1.36 ms 时基）
  *   ramp 0→15 over 2 tb   (0x9F)
  *   step hold 15 for 8 tb (0x7F)
@@ -377,9 +426,9 @@ typedef enum {
  *            Byte1=0x08(COMMAND_TYPE=0, GAIN=0, TIMEBASE=01, SNP=0)
  *            Byte2=0xC8(COMMAND_TYPE=1, SNP_ID_LOOP=9 → 10 次)
  *            10 × 2 × 5.44 ms = 108.8 ms
- *   frame 2: 复用 SNP1，fast 1.36 ms → 0x01（落位脉冲 10.88 ms）
+ *   frame 2: 复用 SNP1，fast 1.36 ms → 0x01（落位脉冲 12.24 ms）
  *   起始 5.44 ms + 静音 108.8 ms 后开始落位脉冲，落位脉冲中心约
- *   119.7 ms，加上 I2C/worker 触发延迟正好落在 120 ms 动画末尾附近。
+ *   120.4 ms，加上 I2C/worker 触发延迟正好落在 120 ms 动画末尾附近。
  * Sequence 3 —— 开机/关机长震动：三段“中—强—中”渐强波形，约 206.72 ms
  *   frame 0: SNP4，5.44 ms 时基 → 0x0C（48.96 ms）
  *   frame 1: 静音 SNP0，5.44 ms 时基，循环 2 次 → 0x08,0x88（21.76 ms）
@@ -389,7 +438,7 @@ typedef enum {
  *   总时长 206.72 ms；这是旧版三段式开关机序列（现已不再触发，
  *   开机/关机改用下方 DRO 连续长震动，仅保留波形内存布局兼容）。
  * Sequence 4 —— 滚轮棘轮：frame SNP6，gain 0 dB，fast 1.36 ms → 0x06
- *   （10.88 ms 单个轻短“咔哒”，时钟滚轮跨档时触发）
+ *   （12.24 ms 单个轻短“咔哒”，时钟滚轮跨档时触发）
  * Sequence 5 —— 计时结束“短”脉冲：frame SNP7，fast 1.36 ms → 0x07
  *   （20.4 ms；由 worker 在两短一长节拍和十轮循环中反复触发）
  * Sequence 6 —— 计时结束“长”脉冲：frame SNP8，5.44 ms 时基 → 0x08,0x81
@@ -424,8 +473,8 @@ static const uint8_t s_waveform_mem[100] = {
     0x14, 0x17, 0x1A, 0x1D, 0x20, 0x23, 0x27, 0x2C,
     /* sequence end pointers: SEQ0..SEQ7 */
     0x2D, 0x2E, 0x32, 0x39, 0x3A, 0x3B, 0x3D, 0x42,
-    /* index 0x12..0x14: SNP1 click-down / switch-end (AMP 13, 10.88 ms) */
-    0x9D, 0x2D, 0xA0,
+    /* index 0x12..0x14: SNP1 click-down / switch-end (AMP 13, 9 tb=12.24 ms, extended release) */
+    0x9D, 0x2D, 0xB0,
     /* index 0x15..0x17: SNP2 click-up (AMP 8, 6.8 ms) */
     0x88, 0x28, 0x80,
     /* index 0x18..0x1A: SNP3 switch-start (AMP 13) */
@@ -434,8 +483,8 @@ static const uint8_t s_waveform_mem[100] = {
     0xAC, 0x2C, 0xA0,
     /* index 0x1E..0x20: SNP5 long swell B (AMP 15 @5.44 ms) */
     0xBF, 0x3F, 0xB0,
-    /* index 0x21..0x23: SNP6 roller ratchet tick (AMP 10, 10.88 ms) */
-    0x8A, 0x5A, 0x80,
+    /* index 0x21..0x23: SNP6 roller ratchet tick (AMP 8, 9 tb=12.24 ms, extended release) */
+    0x88, 0x58, 0x90,
     /* index 0x24..0x27: SNP7 timer short pulse (AMP 15, 20.4 ms) */
     0x9F, 0x7F, 0x2F, 0x90,
     /* index 0x28..0x2C: SNP8 timer long pulse (AMP 15, 174.08 ms @5.44 ms) */
@@ -602,16 +651,31 @@ static esp_err_t da7280_upload_waveform(void)
                             DA7280_MEM_UNLOCK_BIT);
     if (ret != ESP_OK) return ret;
 
+    uint8_t payload[sizeof(s_waveform_mem)];
+    memcpy(payload, s_waveform_mem, sizeof(payload));
+#if !HAPTIC_TEST_ACCEL_EN
+    /* ACCELERATION_EN=0：PWL AMP 为 4 位二补码（+7=100%），将模板的
+     * 无符号 0..15 按比例映射为有符号正整数 0..7（仅片段数据区
+     * 0x12..0x2C；header/指针/sequence 帧不变）。 */
+    static const uint8_t signed_amp_map[16] = {
+        0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7,
+    };
+    for (size_t i = 0x12U; i <= 0x2CU; ++i) {
+        payload[i] = (uint8_t)((payload[i] & 0xF0U) |
+                               signed_amp_map[payload[i] & 0x0FU]);
+    }
+#endif
+
     uint8_t tx[1 + sizeof(s_waveform_mem)];
     tx[0] = base;
-    memcpy(tx + 1, s_waveform_mem, sizeof(s_waveform_mem));
+    memcpy(tx + 1, payload, sizeof(payload));
     ret = i2c_master_transmit(s_dev, tx, sizeof(tx), HAPTIC_I2C_TIMEOUT_MS);
 
     if (ret == ESP_OK) {
         uint8_t verify[sizeof(s_waveform_mem)];
         ret = i2c_master_transmit_receive(s_dev, &base, 1, verify,
                                           sizeof(verify), HAPTIC_I2C_TIMEOUT_MS);
-        if (ret == ESP_OK && memcmp(verify, s_waveform_mem, sizeof(verify)) != 0) {
+        if (ret == ESP_OK && memcmp(verify, payload, sizeof(verify)) != 0) {
             ESP_LOGW(TAG, "waveform memory readback mismatch");
             ret = ESP_ERR_INVALID_RESPONSE;
         }
@@ -661,12 +725,12 @@ static esp_err_t da7280_init_device(void)
                             HAPTIC_TOP_CFG1_VALUE);
     if (ret != ESP_OK) return ret;
 
-    /* 3) 加速度使能时必须使用无符号波形数据：清 MEM_DATA_SIGNED。 */
-    if (HAPTIC_TOP_CFG1_VALUE & DA7280_CFG1_ACCELERATION_EN) {
-        ret = da7280_update_reg(DA7280_REG_TOP_CFG2,
-                                DA7280_CFG2_MEM_DATA_SIGNED, 0);
-        if (ret != ESP_OK) return ret;
-    }
+    /* 3) 加速度使能时必须使用无符号波形数据（MEM_DATA_SIGNED=0）；
+     * 关闭加速度时使用二补码波形数据（MEM_DATA_SIGNED=1）。 */
+    ret = da7280_update_reg(DA7280_REG_TOP_CFG2,
+                            DA7280_CFG2_MEM_DATA_SIGNED,
+                            HAPTIC_CFG2_STANDARD_VALUE);
+    if (ret != ESP_OK) return ret;
 
     /* 4) 快速时基 1.36/5.44/21.76/43.52 ms；普通波形模式，不连续续播。 */
     ret = da7280_update_reg(DA7280_REG_SEQ_CTL1, DA7280_SEQ_CTL1_MASK,
@@ -680,6 +744,23 @@ static esp_err_t da7280_init_device(void)
                                 (uint8_t)((HAPTIC_TEST_RAPID_STOP_LIM & 7) << 4));
         if (ret != ESP_OK) return ret;
     }
+
+    /* 4c) 频率跟踪自动增益实验：AUTO_ADJ=0 时只清 FRQ_CTL[1]，保留 [0]
+     * FORCE_ON 与保留位。DRO 切换只改 TOP_CFG1/TOP_CFG2/LRA_PER，不会
+     * 改写 FRQ_CTL，因此初始化设置一次即可保持。 */
+#if !HAPTIC_TEST_FREQ_AUTO_ADJ
+    ret = da7280_update_reg(DA7280_REG_FRQ_CTL, DA7280_FRQ_CTL_AUTO_ADJ, 0);
+    if (ret != ESP_OK) return ret;
+#endif
+
+    /* 4d) 极性翻转时暂停频率更新实验：置 TOP_CFG5[1]；bit0 等保留位原样
+     * 保留（reset 0x01，V2I_FACTOR_OFFSET_EN=1）。 */
+#if HAPTIC_TEST_FRQ_PAUSE_ON_POLARITY_CHANGE
+    ret = da7280_update_reg(DA7280_REG_TOP_CFG5,
+                            DA7280_CFG5_FRQ_PAUSE_ON_POLARITY_CHANGE,
+                            DA7280_CFG5_FRQ_PAUSE_ON_POLARITY_CHANGE);
+    if (ret != ESP_OK) return ret;
+#endif
 
     /* 5) 默认 LRA 参数（等待实际马达规格后替换宏值）。 */
     ret = da7280_update_reg(DA7280_REG_ACTUATOR1, 0xFF,
@@ -722,9 +803,12 @@ static esp_err_t da7280_init_device(void)
              (unsigned)HAPTIC_ACTUATOR_IMAX,
              (72U * ((unsigned)HAPTIC_ACTUATOR_IMAX + 4U)) / 10U,
              (unsigned)HAPTIC_LRA_PER_H, (unsigned)HAPTIC_LRA_PER_L);
-    ESP_LOGI(TAG, "Experiment: RAPID_STOP_EN=%d (CFG1=0x%02X) RAPID_STOP_LIM=%d",
-             HAPTIC_TEST_RAPID_STOP_EN, HAPTIC_TOP_CFG1_VALUE,
-             HAPTIC_TEST_RAPID_STOP_LIM);
+    ESP_LOGI(TAG, "Experiment: ACCEL_EN=%d RAPID_STOP_EN=%d (CFG1=0x%02X) "
+             "RAPID_STOP_LIM=%d FREQ_AUTO_ADJ=%d FRQ_PAUSE=%d",
+             HAPTIC_TEST_ACCEL_EN, HAPTIC_TEST_RAPID_STOP_EN,
+             HAPTIC_TOP_CFG1_VALUE, HAPTIC_TEST_RAPID_STOP_LIM,
+             HAPTIC_TEST_FREQ_AUTO_ADJ,
+             HAPTIC_TEST_FRQ_PAUSE_ON_POLARITY_CHANGE);
     return ESP_OK;
 }
 
@@ -772,7 +856,8 @@ static esp_err_t da7280_restore_standard_mode(void)
     if (!s_wideband_mode) return ESP_OK;
     vTaskDelay(pdMS_TO_TICKS(12));
     esp_err_t ret = da7280_write_masked_no_readback(
-        DA7280_REG_TOP_CFG2, DA7280_CFG2_MEM_DATA_SIGNED, 0);
+        DA7280_REG_TOP_CFG2, DA7280_CFG2_MEM_DATA_SIGNED,
+        HAPTIC_CFG2_STANDARD_VALUE);
     if (ret == ESP_OK)
         ret = da7280_write_lra_period_dro(HAPTIC_LRA_PER_H, HAPTIC_LRA_PER_L);
     if (ret == ESP_OK)
@@ -1061,6 +1146,7 @@ static void haptic_diag_dump_config(void)
     uint8_t cfg2 = diag_get(DA7280_REG_TOP_CFG2, &ok);
     uint8_t cfg3 = diag_get(DA7280_REG_TOP_CFG3, &ok);
     uint8_t cfg4 = diag_get(DA7280_REG_TOP_CFG4, &ok);
+    uint8_t cfg5 = diag_get(DA7280_REG_TOP_CFG5, &ok);
     uint8_t seq1 = diag_get(DA7280_REG_SEQ_CTL1, &ok);
     uint8_t int1 = diag_get(DA7280_REG_TOP_INT_CFG1, &ok);
     uint8_t int8 = diag_get(DA7280_REG_TOP_INT_CFG8, &ok);
@@ -1072,9 +1158,9 @@ static void haptic_diag_dump_config(void)
     uint8_t lral = diag_get(DA7280_REG_FRQ_LRA_PER_L, &ok);
     uint8_t topctl = diag_get(DA7280_REG_TOP_CTL1, &ok);
     ESP_LOGI(TAG, "DIAG cfg ok=%d: CFG1=%02X CFG2=%02X CFG3=%02X CFG4=%02X "
-             "SEQ1=%02X INT1=%02X INT8=%02X FRQCTL=%02X TOPCTL=%02X "
+             "CFG5=%02X SEQ1=%02X INT1=%02X INT8=%02X FRQCTL=%02X TOPCTL=%02X "
              "ACT=%02X/%02X/%02X LRA=%02X/%02X",
-             ok ? 1 : 0, cfg1, cfg2, cfg3, cfg4, seq1, int1, int8,
+             ok ? 1 : 0, cfg1, cfg2, cfg3, cfg4, cfg5, seq1, int1, int8,
              frqctl, topctl, act1, act2, act3, lrah, lral);
 
     ok = true;
