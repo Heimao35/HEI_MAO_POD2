@@ -33,6 +33,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "haptic.h"
 #include "link_protocol.h"
 #include "player_settings.h"
 #include "screen_power.h"
@@ -383,6 +384,20 @@ static char s_applied_pair_ip[DSH_IP_MAX + 1];
 static bool s_applied_ap_shown;
 static char s_applied_ap_id[DSH_AP_ID_MAX + 1];
 
+/* 本轮任务计时：用户消息发出（新轮次 reset 或 idle→running）时从 0 开始，
+ * runState 变为 idle 时冻结；显示保留最终用时，下一轮重新开始。只保存在
+ * RAM；断线后保留最近一次计时，重连 reset 若仍是同一 binding/turn 则继续
+ * 使用，否则按新视图重建/清除。 */
+static bool s_timer_valid;
+static bool s_timer_running;
+static int64_t s_timer_start_us;
+static int64_t s_timer_stop_us;
+static int64_t s_timer_turn;
+static char s_timer_binding[DSH_BINDING_MAX + 1];
+static bool s_timer_has_view;
+static bool s_applied_timer_visible;
+static uint32_t s_applied_timer_secs;
+
 /* ============================ 小工具 ============================ */
 
 static void *psram_malloc(size_t size)
@@ -398,6 +413,60 @@ static void psram_free(void *ptr)
 static int64_t now_us(void)
 {
     return esp_timer_get_time();
+}
+
+/* ============================ 本轮计时 ============================ */
+
+/* 整秒向上取整前先截断到秒：计时最小单位为 1 秒，界面按与步骤相同的
+ * format_duration(MmSSs/HhMMm) 显示（不足 60s 时整秒显示为 Ns）。 */
+static uint32_t timer_elapsed_secs(int64_t now)
+{
+    if (!s_timer_valid) return 0U;
+    int64_t end = s_timer_running ? now : s_timer_stop_us;
+    int64_t delta = end - s_timer_start_us;
+    if (delta <= 0) return 0U;
+    uint64_t secs = (uint64_t)delta / 1000000ULL;
+    return secs > UINT32_MAX ? UINT32_MAX : (uint32_t)secs;
+}
+
+static void timer_capture_view(void)
+{
+    s_timer_has_view = false;
+    s_timer_binding[0] = '\0';
+    s_timer_turn = 0;
+    if (s_model && s_model->has_binding && s_model->has_turn) {
+        snprintf(s_timer_binding, sizeof(s_timer_binding), "%s",
+                 s_model->binding);
+        s_timer_turn = s_model->turn;
+        s_timer_has_view = true;
+    }
+}
+
+static void timer_start(int64_t now)
+{
+    s_timer_valid = true;
+    s_timer_running = true;
+    s_timer_start_us = now;
+    s_timer_stop_us = 0;
+    timer_capture_view();
+}
+
+static void timer_stop(int64_t now)
+{
+    if (!s_timer_valid || !s_timer_running) return;
+    s_timer_stop_us = now < s_timer_start_us ? s_timer_start_us : now;
+    s_timer_running = false;
+}
+
+static void timer_clear(void)
+{
+    s_timer_valid = false;
+    s_timer_running = false;
+    s_timer_start_us = 0;
+    s_timer_stop_us = 0;
+    s_timer_turn = 0;
+    s_timer_binding[0] = '\0';
+    s_timer_has_view = false;
 }
 
 static bool json_get_string(const cJSON *obj, const char *key, char *out,
@@ -1643,6 +1712,20 @@ static void handle_reset_msg(uint8_t conn_id, const cJSON *root)
         s_model->question.active = true;
         s_model->question.answer_pending = false;
     }
+    /* 同一 binding/turn 的重连/reset 保留之前的计时；新轮次 running 从 0
+     * 开始（用户消息发出），新空闲视图清除旧计时。 */
+    int64_t timer_now = now_us();
+    bool same_view = s_timer_valid && s_timer_has_view &&
+                     s_model->has_binding && s_model->has_turn &&
+                     s_timer_turn == s_model->turn &&
+                     strcmp(s_timer_binding, s_model->binding) == 0;
+    if (running) {
+        if (!(same_view && s_timer_running)) timer_start(timer_now);
+    } else if (same_view) {
+        timer_stop(timer_now);
+    } else {
+        timer_clear();
+    }
     s_question_model_rev++;
     s_stop_pending = false;
     s_stop_ack_until_us = 0;
@@ -1785,10 +1868,24 @@ static void handle_update_msg(uint8_t conn_id, const cJSON *root)
                                       "invalid state", false);
                 return;
             }
-            s_model->running = strcmp(state, "running") == 0;
-            if (!s_model->running) {
+            bool was_running = s_model->running;
+            bool new_running = strcmp(state, "running") == 0;
+            s_model->running = new_running;
+            if (!new_running) {
                 s_stop_pending = false;
                 s_stop_ack_until_us = 0;
+            }
+            if (new_running != was_running) {
+                int64_t state_now = now_us();
+                if (new_running) {
+                    /* 空闲→运行：若此前无 reset 计时，则以本轮为起点开始。 */
+                    timer_start(state_now);
+                } else {
+                    /* 任务运行结束：冻结本轮计时，并播放与闹钟相同的
+                     * “两短一长”一轮震动（非阻塞投递）。 */
+                    timer_stop(state_now);
+                    (void)haptic_start_alarm_rounds(1U);
+                }
             }
         } else if (strcmp(name, "open_approval") == 0) {
             const cJSON *ap = cJSON_GetObjectItemCaseSensitive(op, "approval");
@@ -2841,10 +2938,21 @@ static bool fill_question_views(const dsh_question_data_t *q, size_t *out_count)
     return true;
 }
 
+static bool timer_ui_changed(void)
+{
+    bool authed = s_active_conn >= 0 &&
+                  conn_is_active((uint8_t)s_active_conn) && s_model;
+    bool visible = authed && s_timer_valid && s_model->has_session;
+    uint32_t secs = visible ? timer_elapsed_secs(now_us()) : 0U;
+    return visible != s_applied_timer_visible ||
+           (visible && secs != s_applied_timer_secs);
+}
+
 static void apply_ui(void)
 {
     if (!s_ui_dirty && !s_ui_reset_pending && !s_ui_view_dirty &&
-        !s_ui_pages_dirty && !s_ui_hint_dirty && s_applied_ui_valid)
+        !s_ui_pages_dirty && !s_ui_hint_dirty && s_applied_ui_valid &&
+        !timer_ui_changed())
         return;
     char title[DSH_TITLE_MAX + 1];
     char status[128];
@@ -2866,6 +2974,16 @@ static void apply_ui(void)
 
     bool authed = s_active_conn >= 0 &&
                   conn_is_active((uint8_t)s_active_conn);
+    bool timer_visible = authed && s_timer_valid && s_model &&
+                         s_model->has_session;
+    uint32_t timer_secs =
+        timer_visible ? timer_elapsed_secs(now_us()) : 0U;
+    if (!s_applied_ui_valid || s_applied_timer_visible != timer_visible ||
+        (timer_visible && s_applied_timer_secs != timer_secs)) {
+        ui_dsh_monitor_set_turn_timer(timer_visible, timer_secs);
+        s_applied_timer_visible = timer_visible;
+        s_applied_timer_secs = timer_secs;
+    }
     if (s_ui_reset_pending) {
         ui_dsh_monitor_reset_turn();
         s_ui_reset_pending = false;
@@ -2996,7 +3114,8 @@ static void apply_ui(void)
     }
 
     /* 选项问答弹窗：与审批共用队列；内容/版本变化时重建，错误重试时仅解除忙碌。 */
-    bool show_q = authed && s_model && s_model->question.active;
+    bool show_q = s_ui_visible && authed && s_model &&
+                  s_model->question.active;
     if (show_q) {
         if (!s_applied_q_shown ||
             s_applied_q_rev != s_question_model_rev ||
@@ -3023,8 +3142,8 @@ static void apply_ui(void)
     }
 
     /* 权限审批弹窗：只在已认证活动连接且模型有审批时显示（问答与审批互斥）。 */
-    bool show_ap = authed && s_model && s_model->approval_active &&
-                   !s_model->question.active;
+    bool show_ap = s_ui_visible && authed && s_model &&
+                   s_model->approval_active && !s_model->question.active;
     if (show_ap) {
         if (!s_applied_ap_shown ||
             strcmp(s_applied_ap_id, s_model->approval.id) != 0 ||
@@ -3365,6 +3484,7 @@ esp_err_t dsh_monitor_init(void)
         ui_dsh_monitor_set_session_title("未连接");
         ui_dsh_monitor_set_task_status("等待连接");
         ui_dsh_monitor_set_stop_enabled(false);
+        ui_dsh_monitor_set_turn_timer(false, 0);
         ui_dsh_monitor_set_view_info(0, -1);
         ui_dsh_monitor_reset_turn();
         lvgl_port_unlock();
@@ -3372,6 +3492,8 @@ esp_err_t dsh_monitor_init(void)
     snprintf(s_applied_title, sizeof(s_applied_title), "%s", "未连接");
     snprintf(s_applied_status, sizeof(s_applied_status), "%s", "等待连接");
     s_applied_stop_enabled = false;
+    s_applied_timer_visible = false;
+    s_applied_timer_secs = 0;
     s_applied_ui_valid = true;
     s_ui_dirty = false;
 

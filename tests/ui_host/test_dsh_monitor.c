@@ -8,14 +8,23 @@
  *   - 右侧停止键默认隐藏、非空闲滑入/空闲滑出动画与加高后的内容区；
  *   - 加载占位、“有新内容”徽标、边界页请求回调与跟随最新页；
  *   - 页缓存换页（插入旧页）时保持阅读锚点；
+ *   - 总体状态右侧本轮计时（整秒精度、“用时：1m20s”格式）；
+ *   - 审批/问答弹窗显示时播放通知栏展开震动；
  *   - 审批弹窗与配对确认弹窗原有行为。
  * 不访问网络、SD、Flash 或物理显示。 */
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
+#define UI_HOST_HAPTIC_RECORD 1
 #include "../../main/ui/ui_common.c"
 #include "../../main/ui/ui_dsh_monitor.c"
+
+static unsigned notify_events;
+void ui_host_haptic_record(haptic_event_t event)
+{
+    if (event == HAPTIC_EVENT_NOTIFY) ++notify_events;
+}
 
 const lv_font_t *ui_font_18(void) { return &lv_font_montserrat_18; }
 const lv_font_t *ui_font_22(void) { return &lv_font_montserrat_22; }
@@ -165,7 +174,9 @@ int main(void)
     assert(lv_obj_get_child_count(page) == 8);
 
     lv_obj_t *title = lv_obj_get_child(page, 0);
-    lv_obj_t *status = lv_obj_get_child(page, 1);
+    lv_obj_t *status_row = lv_obj_get_child(page, 1);
+    lv_obj_t *status = lv_obj_get_child(status_row, 0);
+    lv_obj_t *timer = lv_obj_get_child(status_row, 1);
     lv_obj_t *list = lv_obj_get_child(page, 2);
     lv_obj_t *bubble_layer = lv_obj_get_child(page, 3);
     lv_obj_t *rows_layer = lv_obj_get_child(page, 4);
@@ -173,7 +184,10 @@ int main(void)
     lv_obj_t *new_hint = lv_obj_get_child(page, 6);
     lv_obj_t *stop = lv_obj_get_child(page, 7);
     assert(lv_obj_check_type(title, &lv_label_class));
+    assert(lv_obj_check_type(status_row, &lv_obj_class));
+    assert(lv_obj_get_child_count(status_row) == 2);
     assert(lv_obj_check_type(status, &lv_label_class));
+    assert(lv_obj_check_type(timer, &lv_label_class));
     assert(lv_obj_check_type(list, &lv_obj_class));
     assert(lv_obj_check_type(rows_layer, &lv_obj_class));
     assert(!strcmp(lv_label_get_text(title), "未连接"));
@@ -181,6 +195,13 @@ int main(void)
     assert(lv_obj_get_style_text_font(title, 0) == ui_font_18());
     assert(lv_obj_get_style_text_font(status, 0) == ui_font_18());
     assert(lv_obj_get_width(status) == 400 && lv_obj_get_height(status) == 22);
+    assert(lv_obj_get_width(status_row) == 400 &&
+           lv_obj_get_height(status_row) == 22);
+    assert(lv_obj_get_width(timer) == DSH_STATUS_TIMER_WIDTH &&
+           lv_obj_get_height(timer) == 22);
+    assert(lv_obj_get_style_text_font(timer, 0) == ui_font_18());
+    assert(lv_obj_get_style_text_align(timer, 0) == LV_TEXT_ALIGN_RIGHT);
+    assert(lv_obj_has_flag(timer, LV_OBJ_FLAG_HIDDEN));
     assert(lv_obj_get_width(list) == 400 && lv_obj_get_height(list) == 342);
     assert(lv_obj_get_child_count(list) == 1);
     assert(lv_obj_get_width(rows_layer) == 392 &&
@@ -232,6 +253,29 @@ int main(void)
     ui_dsh_monitor_set_task_status("");
     assert(!strcmp(lv_label_get_text(title), "未连接"));
     assert(!strcmp(lv_label_get_text(status), "等待连接"));
+
+    /* ---- 状态右侧本轮计时：整秒精度、与步骤相同格式、隐藏恢复整行 ---- */
+    ui_dsh_monitor_set_turn_timer(true, 80);
+    assert(!lv_obj_has_flag(timer, LV_OBJ_FLAG_HIDDEN));
+    assert(!strcmp(lv_label_get_text(timer), "用时：1m20s"));
+    assert(lv_obj_get_width(status) == DSH_STATUS_WIDTH); /* 始终整行居中 */
+    lv_obj_update_layout(lv_screen_active());
+    lv_area_t timer_area, status_area, row_area;
+    lv_obj_get_coords(timer, &timer_area);
+    lv_obj_get_coords(status, &status_area);
+    lv_obj_get_coords(status_row, &row_area);
+    assert(status_area.x1 + status_area.x2 == row_area.x1 + row_area.x2);
+    assert(timer_area.x1 > status_area.x1);
+    assert(timer_area.x2 == row_area.x2); /* 计时标签右对齐到状态行右缘 */
+    ui_dsh_monitor_set_turn_timer(true, 12);
+    assert(!strcmp(lv_label_get_text(timer), "用时：12s"));
+    ui_dsh_monitor_set_turn_timer(true, 3720);
+    assert(!strcmp(lv_label_get_text(timer), "用时：1h02m"));
+    ui_dsh_monitor_set_turn_timer(true, 0);
+    assert(!strcmp(lv_label_get_text(timer), "用时：0s"));
+    ui_dsh_monitor_set_turn_timer(false, 0);
+    assert(lv_obj_has_flag(timer, LV_OBJ_FLAG_HIDDEN));
+    assert(lv_obj_get_width(status) == DSH_STATUS_WIDTH);
 
     /* ---- reset + 元数据：页面未到达时显示滚动区加载占位 ---- */
     lv_tick_inc(1000);
@@ -651,7 +695,9 @@ int main(void)
         .reason = "需要在工作区外运行测试",
         .cwd = "C:\\work\\project",
     };
+    unsigned notify_before = notify_events;
     ui_dsh_monitor_show_approval(&info);
+    assert(notify_events == notify_before + 1);
     lv_obj_update_layout(lv_layer_top());
     assert(ui_dsh_monitor_is_approval_visible());
     lv_obj_t *overlay = lv_obj_get_child(lv_layer_top(), 0);
@@ -704,7 +750,9 @@ int main(void)
     assert(deny_count == 0);
 
     ui_dsh_approval_t info2 = { .tool = "edit_file", .text = "main.c" };
+    notify_before = notify_events;
     ui_dsh_monitor_show_approval(&info2);
+    assert(notify_events == notify_before + 1);
     assert(!lv_obj_has_state(allow_btn, LV_STATE_DISABLED));
     assert(!lv_obj_has_state(deny_btn, LV_STATE_DISABLED));
     assert(lv_obj_has_flag(reason_line, LV_OBJ_FLAG_HIDDEN));
@@ -716,9 +764,13 @@ int main(void)
     ui_dsh_monitor_on_mode_leave();
     assert(!ui_dsh_monitor_is_approval_visible());
     assert(!lv_obj_has_state(allow_btn, LV_STATE_DISABLED));
+    notify_before = notify_events;
     ui_dsh_monitor_show_approval(&info);
+    assert(notify_events == notify_before + 1);
     assert(ui_dsh_monitor_is_approval_visible());
+    notify_before = notify_events;
     ui_dsh_monitor_close_for_lock();
+    assert(notify_events == notify_before); /* 隐藏不播放提示震动 */
     assert(!ui_dsh_monitor_is_approval_visible());
 
     /* ---- 停止键启用/禁用与配对确认弹窗（原有行为保持） ---- */
@@ -795,7 +847,9 @@ int main(void)
         },
     };
     assert(!ui_dsh_monitor_is_question_visible());
+    notify_before = notify_events;
     ui_dsh_monitor_show_question("uq_test_1", qs, 2);
+    assert(notify_events == notify_before + 1);
     lv_obj_update_layout(lv_layer_top());
     lv_obj_update_layout(lv_screen_active());
     assert(ui_dsh_monitor_is_question_visible());
@@ -880,7 +934,9 @@ int main(void)
     assert(s_q_masks[0] == 0x0002); /* 提交中选项也不可改 */
 
     /* invalid_question_answer 后由后端解除忙碌，保留选择可修正重试。 */
+    notify_before = notify_events;
     ui_dsh_monitor_question_set_busy(false);
+    assert(notify_events == notify_before); /* 重试不重复播放提示震动 */
     assert(!lv_obj_has_state(s_q_submit, LV_STATE_DISABLED));
     lv_obj_send_event(opt00, LV_EVENT_CLICKED, NULL);
     assert(s_q_masks[0] == 0x0001);
@@ -890,7 +946,9 @@ int main(void)
     /* 关闭/锁屏/离开模式会隐藏问答弹窗。 */
     ui_dsh_monitor_close_for_lock();
     assert(!ui_dsh_monitor_is_question_visible());
+    notify_before = notify_events;
     ui_dsh_monitor_show_question("uq_test_2", qs, 1);
+    assert(notify_events == notify_before + 1);
     assert(ui_dsh_monitor_is_question_visible());
     ui_dsh_monitor_on_mode_leave();
     assert(!ui_dsh_monitor_is_question_visible());

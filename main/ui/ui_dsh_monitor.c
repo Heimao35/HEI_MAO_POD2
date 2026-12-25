@@ -8,6 +8,7 @@
  * - 顶部显示会话标题（18px 全字库，超长用省略号）；
  * - 总体状态行：没有转录内容时居中显示等待/连接提示，有内容时固定在
  *   标题下方，显示当前总体状态（思考中/工具步骤名/正在停止/空闲等）；
+ *   右侧可选显示本轮计时（“用时：1m20s”，整秒精度、与步骤耗时相同格式）；
  * - 用户消息渲染为右侧圆角气泡：气泡整体靠右、宽度按最长行自适应（不超过
  *   约 80% 内容宽度），文字在气泡内左对齐；气泡与下方步骤之间自动空出一行；
  * - 中部滚动转录区（协议 v5 分页）：最多缓存两页中的条目。文本条目
@@ -23,7 +24,8 @@
  * - 审批弹窗在首次显示时惰性创建于 lv_layer_top：全屏 60% 黑色遮罩 +
  *   底部 382px 宽深色圆角卡片，配色/圆角/边框/按键样式与关机、配网等
  *   弹窗一致。卡片贴近屏幕下沿，会覆盖停止键；弹窗打开时由
- *   ui_manager 拦截全局手势。
+ *   ui_manager 拦截全局手势。审批弹窗与选项问答弹窗显示时播放
+ *   HAPTIC_EVENT_NOTIFY（与通知栏展开相同的一长一短震动）。
  *
  * 所有 setter/show/hide 接口由 DSH 后端在 LVGL 锁内调用；按钮与滚动
  * 回调运行在 LVGL 任务中，后端只应投递异步命令/队列，不能阻塞。
@@ -37,6 +39,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "haptic.h"
 #include "ui_fonts.h"
 
 /* ============================ 页面布局参数 ============================ */
@@ -51,6 +54,10 @@
 #define DSH_STATUS_HEIGHT       22
 #define DSH_STATUS_Y            82
 #define DSH_STATUS_EMPTY_Y      198
+/* 状态行右侧计时标签：宽度容纳“用时：1h02m”，右对齐显示；状态文本始终
+ * 占满整行并保持屏幕居中，计时标签叠加在右侧，不改变状态文本的位置。 */
+#define DSH_STATUS_TIMER_WIDTH  132
+#define DSH_STATUS_TIMER_X      (DSH_STATUS_WIDTH - DSH_STATUS_TIMER_WIDTH)
 
 /* 中部转录滚动区：加高后视口内容区 336px（15 个完整行 + 滚动余量），
  * 使用 17 个固定可见行标签（每行 22px，与 18px 字库行高一致）覆盖平滑
@@ -140,7 +147,11 @@
 
 static lv_obj_t *s_page;       /**< 全屏不透明模式页面 */
 static lv_obj_t *s_title;      /**< 顶部会话标题 */
-static lv_obj_t *s_status;     /**< 总体状态行（空转录居中，有内容固定在顶部） */
+static lv_obj_t *s_status_row; /**< 总体状态行容器（状态文本 + 右侧计时） */
+static lv_obj_t *s_status;     /**< 总体状态文本（空转录居中，有内容固定在顶部） */
+static lv_obj_t *s_timer;      /**< 本轮计时标签（状态右侧，可隐藏） */
+static bool s_timer_visible;   /**< 计时标签当前是否显示 */
+static uint32_t s_timer_seconds; /**< 最近一次设置的整秒数（调试/测试） */
 static lv_obj_t *s_list;       /**< 中部纵向滚动容器（只承载滚动/滚动条） */
 static lv_obj_t *s_tray;       /**< s_list 内的透明撑高对象，决定虚拟总行高 */
 static lv_obj_t *s_bubble_layer; /**< 气泡背景层（在行标签层下方） */
@@ -803,8 +814,8 @@ static void update_layout_state(void)
 {
     size_t total = ui_total_lines();
     bool has_content = (s_view_page_count > 0U) || (total > 0U);
-    if (s_status) {
-        lv_obj_align(s_status, LV_ALIGN_TOP_MID, 0,
+    if (s_status_row) {
+        lv_obj_align(s_status_row, LV_ALIGN_TOP_MID, 0,
                      has_content ? DSH_STATUS_Y : DSH_STATUS_EMPTY_Y);
     }
     if (s_tray) {
@@ -1409,6 +1420,8 @@ void ui_dsh_monitor_show_question(const char *prompt_id,
     lv_obj_scroll_to_y(s_q_scroll, 0, LV_ANIM_OFF);
     lv_obj_remove_flag(s_q_overlay, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_q_overlay);
+    /* 新的设备选项问答出现时播放与通知栏展开相同的一长一短震动。 */
+    haptic_play(HAPTIC_EVENT_NOTIFY);
 }
 
 void ui_dsh_monitor_hide_question(void)
@@ -1458,16 +1471,39 @@ void ui_dsh_monitor_create(lv_obj_t *parent)
     lv_obj_align(s_title, LV_ALIGN_TOP_MID, 0, DSH_TITLE_Y);
     lv_label_set_text(s_title, DSH_DEFAULT_TITLE);
 
-    /* ---- 总体状态行：空转录居中，有内容时固定在标题下方 ---- */
-    s_status = lv_label_create(s_page);
+    /* ---- 总体状态行：空转录居中，有内容时固定在标题下方。
+     * 状态文本始终保持 400px 宽度并居中（与加入计时前一致）；右侧“用时：”
+     * 标签作为独立层右对齐显示，不改变状态文本的宽度与水平位置。 ---- */
+    s_status_row = lv_obj_create(s_page);
+    lv_obj_remove_style_all(s_status_row);
+    lv_obj_set_size(s_status_row, DSH_STATUS_WIDTH, DSH_STATUS_HEIGHT);
+    lv_obj_align(s_status_row, LV_ALIGN_TOP_MID, 0, DSH_STATUS_EMPTY_Y);
+    lv_obj_remove_flag(s_status_row, LV_OBJ_FLAG_CLICKABLE |
+                                          LV_OBJ_FLAG_SCROLLABLE |
+                                          LV_OBJ_FLAG_EVENT_BUBBLE |
+                                          LV_OBJ_FLAG_GESTURE_BUBBLE);
+
+    s_status = lv_label_create(s_status_row);
+    lv_obj_set_pos(s_status, 0, 0);
     lv_obj_set_width(s_status, DSH_STATUS_WIDTH);
     lv_obj_set_height(s_status, DSH_STATUS_HEIGHT);
     lv_label_set_long_mode(s_status, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(s_status, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(s_status, UI_COLOR_TEXT, 0);
     lv_obj_set_style_text_font(s_status, ui_font_18(), 0);
-    lv_obj_align(s_status, LV_ALIGN_TOP_MID, 0, DSH_STATUS_EMPTY_Y);
     lv_label_set_text(s_status, DSH_DEFAULT_STATUS);
+
+    s_timer = lv_label_create(s_status_row);
+    lv_obj_set_pos(s_timer, DSH_STATUS_TIMER_X, 0);
+    lv_obj_set_size(s_timer, DSH_STATUS_TIMER_WIDTH, DSH_STATUS_HEIGHT);
+    lv_label_set_long_mode(s_timer, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(s_timer, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_style_text_color(s_timer, UI_COLOR_TEXT_SECONDARY, 0);
+    lv_obj_set_style_text_font(s_timer, ui_font_18(), 0);
+    lv_label_set_text(s_timer, "");
+    lv_obj_add_flag(s_timer, LV_OBJ_FLAG_HIDDEN);
+    s_timer_visible = false;
+    s_timer_seconds = 0;
 
     /* ---- 中部：虚拟高度滚动容器（只承载滚动/滚动条） ---- */
     s_list = lv_obj_create(s_page);
@@ -1677,6 +1713,36 @@ void ui_dsh_monitor_set_task_status(const char *status)
     if (!s_status) return;
     if (!status || status[0] == '\0') status = DSH_DEFAULT_STATUS;
     set_label_if_changed(s_status, status);
+}
+
+void ui_dsh_monitor_set_turn_timer(bool visible, uint32_t elapsed_seconds)
+{
+    if (!s_timer || !s_status) return;
+    s_timer_seconds = elapsed_seconds;
+    if (visible) {
+        /* 以整秒传入，不显示小数；复用步骤计时的 MmSSs/HhMMm 格式。 */
+        char dur[24];
+        char text[48];
+        uint64_t ms = (uint64_t)elapsed_seconds * 1000ULL;
+        if (ms > UINT32_MAX) ms = UINT32_MAX;
+        /* format_duration 对 <100ms 返回 "0.0s"；计时最小单位为秒，
+         * 0 秒单独显示为 "0s"，其余整秒值复用同一 MmSSs/HhMMm 格式。 */
+        if (elapsed_seconds == 0U)
+            snprintf(dur, sizeof(dur), "%s", "0s");
+        else
+            format_duration((uint32_t)ms, dur, sizeof(dur));
+        snprintf(text, sizeof(text), "用时：%s", dur);
+        set_label_if_changed(s_timer, text);
+        if (!s_timer_visible) {
+            /* 状态文本宽度保持不变，始终在屏幕水平居中；计时标签仅叠加
+             * 显示在右侧，不挤压或移动状态文本。 */
+            lv_obj_remove_flag(s_timer, LV_OBJ_FLAG_HIDDEN);
+            s_timer_visible = true;
+        }
+    } else if (s_timer_visible) {
+        lv_obj_add_flag(s_timer, LV_OBJ_FLAG_HIDDEN);
+        s_timer_visible = false;
+    }
 }
 
 void ui_dsh_monitor_set_view_callback(ui_dsh_view_cb_t cb)
@@ -2092,6 +2158,8 @@ void ui_dsh_monitor_show_approval(const ui_dsh_approval_t *info)
 
     lv_obj_remove_flag(s_ap_overlay, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_ap_overlay);
+    /* 审批弹窗显示时播放与通知栏展开相同的一长一短震动。 */
+    haptic_play(HAPTIC_EVENT_NOTIFY);
 }
 
 void ui_dsh_monitor_hide_approval(void)
