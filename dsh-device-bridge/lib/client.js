@@ -36,6 +36,7 @@ window.__ModuleLoader__.load({
       "page.loading": "正在读取设备状态…",
       "page.loadError": "无法读取设备状态：{message}",
       "common.retry": "重试",
+      "common.cancel": "取消",
       "session.heading": "当前镜像会话",
       "session.title": "标题",
       "session.runState": "状态",
@@ -46,6 +47,7 @@ window.__ModuleLoader__.load({
       "session.sourceUi": "DSH 界面当前选中的会话",
       "session.sourceUiNone": "DSH 界面未选中会话",
       "session.sourceFallback": "尚无 DSH 界面报告（回退选择）",
+      "session.sourceTest": "设备测试（模拟会话）",
       "device.heading": "已配对设备",
       "device.name": "名称",
       "device.id": "设备 ID",
@@ -103,7 +105,24 @@ window.__ModuleLoader__.load({
       "computer.discoveryPort": "发现端口",
       "computer.connectionMode": "连接方式",
       "computer.connectionModeValue": "电脑主动连接设备；本机不监听设备端口",
+      "test.heading": "设备测试",
+      "test.status": "状态",
+      "test.idle": "未运行",
+      "test.starting": "正在启动…",
+      "test.running": "正在发送测试步骤",
+      "test.approval": "等待设备处理审批",
+      "test.question": "等待设备选择选项",
+      "test.completed": "测试回合已完成；设备保持测试画面",
+      "test.button": "测试按键",
+      "test.stop": "停止测试",
+      "test.hint": "点击后由插件模拟一轮完整会话，不调用真实模型、不消耗 token。包含用户消息、步骤、行数统计、权限审批、选项问答和最终回答分页；选项问答需要设备声明 user-question-options。",
+      "test.runningHint": "测试会话正在设备上运行。请在设备上完成审批和选项问答；需要退出时点击“停止测试”。",
+      "test.completedHint": "测试回合已完成，设备保持测试内容。检查完毕后点击“停止测试”返回当前会话。",
+      "test.pendingPrompt": "当前有等待中的审批或选项问答，暂时不能开始测试。",
+      "test.noDevice": "设备未连接，连接后才能开始测试。",
+      "test.questionUnsupported": "当前设备未声明 user-question-options，本次不会出现选项问答弹窗。",
       "notes.deviceError": "设备连接：{message}",
+      "notes.testError": "上次设备测试失败：{message}",
       "notes.needsRepair": "本机配对已失效：请先在设备上解除配对，再重新配对。",
       "notes.lastPairError": "上次配对失败：{message}",
       "notes.lastUnpairError": "上次解除配对失败：{message}",
@@ -118,6 +137,8 @@ window.__ModuleLoader__.load({
       "errors.revokeFailed": "删除本机记录失败：{message}",
       "errors.refreshFailed": "刷新失败：{message}",
       "errors.searchFailed": "搜索失败：{message}",
+      "errors.testFailed": "启动测试失败：{message}",
+      "errors.testStopFailed": "停止测试失败：{message}",
     };
 
     const EN = {
@@ -129,6 +150,7 @@ window.__ModuleLoader__.load({
       "page.loading": "Reading device state…",
       "page.loadError": "Cannot read device state: {message}",
       "common.retry": "Retry",
+      "common.cancel": "Cancel",
       "session.heading": "Current mirrored session",
       "session.title": "Title",
       "session.runState": "State",
@@ -139,6 +161,7 @@ window.__ModuleLoader__.load({
       "session.sourceUi": "Session selected in the DSH UI",
       "session.sourceUiNone": "No session selected in the DSH UI",
       "session.sourceFallback": "No DSH UI report yet (fallback selection)",
+      "session.sourceTest": "Device test (simulated session)",
       "device.heading": "Paired device",
       "device.name": "Name",
       "device.id": "Device ID",
@@ -196,6 +219,23 @@ window.__ModuleLoader__.load({
       "computer.discoveryPort": "Discovery port",
       "computer.connectionMode": "Connection mode",
       "computer.connectionModeValue": "The PC connects to the device; this PC listens on no device port",
+      "test.heading": "Device test",
+      "test.status": "Status",
+      "test.idle": "Not running",
+      "test.starting": "Starting…",
+      "test.running": "Sending test steps",
+      "test.approval": "Waiting for device approval",
+      "test.question": "Waiting for option selection",
+      "test.completed": "Test turn completed; the test view stays on the device",
+      "test.button": "Test button",
+      "test.stop": "Stop test",
+      "test.hint": "Click to simulate one complete turn without a real model or token usage. It includes user prompts, steps, line counts, permission approval, option questions and final-answer paging; option questions require the device to declare user-question-options.",
+      "test.runningHint": "The test session is running on the device. Complete the approval and option prompts there, then click Stop test to exit.",
+      "test.completedHint": "The test turn is complete and the test content stays on the device. Click Stop test to return to the current session when finished.",
+      "test.pendingPrompt": "An approval or option prompt is pending; the test cannot start yet.",
+      "test.noDevice": "No device is connected. Connect a device before starting the test.",
+      "test.questionUnsupported": "The device has not declared user-question-options, so this test will not show an option prompt.",
+      "notes.testError": "Last device test failed: {message}",
       "notes.deviceError": "Device connection: {message}",
       "notes.needsRepair": "The local pairing is invalid: unpair on the device, then pair again.",
       "notes.lastPairError": "Last pairing failed: {message}",
@@ -211,6 +251,8 @@ window.__ModuleLoader__.load({
       "errors.revokeFailed": "Deleting the local record failed: {message}",
       "errors.refreshFailed": "Refresh failed: {message}",
       "errors.searchFailed": "Search failed: {message}",
+      "errors.testFailed": "Starting the test failed: {message}",
+      "errors.testStopFailed": "Stopping the test failed: {message}",
     };
 
     const CSS = `
@@ -324,6 +366,18 @@ window.__ModuleLoader__.load({
         case "needs_repair": return t("status.needs_repair");
         case "unpaired": return t("status.unpaired");
         default: return status == null || status === "" ? "—" : String(status);
+      }
+    }
+
+    function testPhaseLabel(t, test) {
+      if (!test || !test.active) return t("test.idle");
+      switch (test.phase) {
+        case "starting": return t("test.starting");
+        case "running": return t("test.running");
+        case "approval": return t("test.approval");
+        case "question": return t("test.question");
+        case "completed": return t("test.completed");
+        default: return test.phase == null || test.phase === "" ? "—" : String(test.phase);
       }
     }
 
@@ -531,6 +585,7 @@ window.__ModuleLoader__.load({
 
         const notes = [];
         if (device.error) notes.push(t("notes.deviceError", { message: device.error }));
+        if (state.lastTestError) notes.push(t("notes.testError", { message: state.lastTestError }));
         if (device.needsRepair) notes.push(t("notes.needsRepair"));
         if (state.lastPairError) notes.push(t("notes.lastPairError", { message: state.lastPairError }));
         if (state.lastUnpairError) notes.push(t("notes.lastUnpairError", { message: state.lastUnpairError }));
@@ -556,9 +611,13 @@ window.__ModuleLoader__.load({
         } else {
           sessionRows.push(renderRow(t("session.title"), t("session.none")));
         }
-        const source = focus.known
-          ? (focus.sessionId ? t("session.sourceUi") : t("session.sourceUiNone"))
-          : t("session.sourceFallback");
+        const test = state.test || {};
+        const testActive = Boolean(test.active);
+        const source = testActive
+          ? t("session.sourceTest")
+          : focus.known
+            ? (focus.sessionId ? t("session.sourceUi") : t("session.sourceUiNone"))
+            : t("session.sourceFallback");
         sessionRows.push(renderRow(t("session.source"), source));
         const sessionCard = h("section", { className: "dbx-card" },
           h("h2", null, t("session.heading")),
@@ -641,6 +700,37 @@ window.__ModuleLoader__.load({
           ),
           confirmBlock,
           h("p", { className: "dbx-hint" }, t("device.unpairHint"))
+        );
+
+        const testCanStart = Boolean(test.canStart);
+        const testHint = testActive
+          ? (test.completed ? t("test.completedHint") : t("test.runningHint"))
+          : (!device.connected
+            ? t("test.noDevice")
+            : (test.pendingPrompt ? t("test.pendingPrompt") : t("test.hint")));
+        const testCard = h("section", { className: "dbx-card" },
+          h("h2", null, t("test.heading")),
+          renderRow(t("test.status"), testPhaseLabel(t, test)),
+          h("div", { className: "dbx-actions" },
+            h("button", {
+              type: "button",
+              className: "dbx-btn dbx-primary",
+              disabled: networkBusy || !testCanStart,
+              onClick: () => { void perform("test", "test", {}, "errors.testFailed"); },
+            }, t("test.button")),
+            testActive
+              ? h("button", {
+                type: "button",
+                className: "dbx-btn",
+                disabled: Boolean(busy),
+                onClick: () => { void perform("testStop", "testStop", {}, "errors.testStopFailed"); },
+              }, t("test.stop"))
+              : null
+          ),
+          testActive && test.questionSupported === false
+            ? h("p", { className: "dbx-hint" }, t("test.questionUnsupported"))
+            : null,
+          h("p", { className: "dbx-hint" }, testHint)
         );
 
         const discoveryRows = [
@@ -738,7 +828,7 @@ window.__ModuleLoader__.load({
 
         content = h("div", null,
           notesBlock,
-          h("div", { className: "dbx-grid" }, sessionCard, deviceCard, discoveryCard, computerCard)
+          h("div", { className: "dbx-grid" }, sessionCard, deviceCard, testCard, discoveryCard, computerCard)
         );
       }
 

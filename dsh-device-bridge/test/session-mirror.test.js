@@ -69,10 +69,11 @@ function toolCallEvent(turn, step, seq, time, callId, name, args = {}) {
   }, seq, time);
 }
 
-function toolResultEvent(turn, step, seq, time, callId, { isError = false, text = 'result' } = {}) {
+function toolResultEvent(turn, step, seq, time, callId, { isError = false, text = 'result', meta } = {}) {
   return event('tool/result', {
     turn,
     step,
+    ...(meta !== undefined ? { meta } : {}),
     message: {
       role: 'tool',
       toolCallId: callId,
@@ -388,6 +389,93 @@ test('a tool call with oversized arguments is not offered for device approval', 
   const context = mirror.getApprovalContext('s1', 'big', 'write');
   assert.equal(context.ok, false);
   assert.equal(context.reason, 'tool_context_incomplete');
+});
+
+test('successful edit and write results publish line counts, while failed edits do not', () => {
+  const ops = [];
+  const mirror = new SessionMirror({ hooks: { onOps: (value) => ops.push(...value) } });
+  const agent = makeAgent('s1');
+  mirror.seedAgents([agent]);
+  const base = Date.now();
+  mirror.handleSessionEvent(agent.session, event('turn/start', { turn: 1 }, 1, base));
+
+  mirror.handleSessionEvent(agent.session, toolCallEvent(1, 1, 2, base + 10, 'edit-1', 'edit', {
+    file_path: 'src/a.js',
+    old_string: 'SECRET_OLD',
+    new_string: 'SECRET_OLD\nSECRET_NEW',
+  }));
+  let view = mirror.getView();
+  assert.equal(view.steps.find((step) => step.id === 'tool:edit-1').diff, undefined);
+
+  mirror.handleSessionEvent(agent.session, toolResultEvent(1, 1, 3, base + 1_010, 'edit-1', {
+    meta: {
+      diffs: [
+        { path: 'src/a.js', oldText: 'SECRET_OLD', newText: 'SECRET_OLD\nSECRET_NEW' },
+        { path: 'src/a.js', oldText: 'x\ny\nz', newText: 'x\nq\nz' },
+      ],
+    },
+  }));
+  view = mirror.getView();
+  const edit = view.steps.find((step) => step.id === 'tool:edit-1');
+  assert.equal(edit.state, 'done');
+  assert.deepEqual(edit.diff, { added: 2, removed: 1 });
+  const editPage = getAllPages(mirror).flat().find((item) => item.id === 'tool:edit-1');
+  assert.deepEqual(editPage.diff, { added: 2, removed: 1 });
+  assert.ok(ops.some((op) => op.op === 'upsert_step'
+    && op.step.id === 'tool:edit-1'
+    && op.step.diff?.added === 2
+    && op.step.diff?.removed === 1));
+
+  mirror.handleSessionEvent(agent.session, toolCallEvent(1, 1, 4, base + 1_100, 'write-1', 'write', {
+    file_path: 'notes.txt',
+    content: 'write-one\nwrite-two\n',
+  }));
+  mirror.handleSessionEvent(agent.session, toolResultEvent(1, 1, 5, base + 2_000, 'write-1', {
+    // Current DSH reports an explicit create with no hunk metadata. The bridge
+    // must derive the added line count from the requested content instead.
+    meta: { operation: 'create', path: 'notes.txt', diffs: [] },
+  }));
+  view = mirror.getView();
+  const write = view.steps.find((step) => step.id === 'tool:write-1');
+  assert.equal(write.label, '写入文件');
+  assert.deepEqual(write.diff, { added: 2, removed: 0 });
+
+  mirror.handleSessionEvent(agent.session, toolCallEvent(1, 1, 6, base + 2_100, 'write-update', 'write', {
+    file_path: 'notes.txt',
+    content: 'write-one\nwrite-two-changed\n',
+  }));
+  mirror.handleSessionEvent(agent.session, toolResultEvent(1, 1, 7, base + 3_000, 'write-update', {
+    meta: {
+      operation: 'update',
+      path: 'notes.txt',
+      diffs: [{ path: 'notes.txt', oldText: 'write-one\nwrite-two', newText: 'write-one\nwrite-two-changed' }],
+    },
+  }));
+  view = mirror.getView();
+  const writeUpdate = view.steps.find((step) => step.id === 'tool:write-update');
+  assert.deepEqual(writeUpdate.diff, { added: 1, removed: 1 });
+
+  mirror.handleSessionEvent(agent.session, toolCallEvent(1, 1, 8, base + 3_100, 'edit-fail', 'edit', {
+    file_path: 'src/a.js',
+  }));
+  mirror.handleSessionEvent(agent.session, toolResultEvent(1, 1, 9, base + 4_000, 'edit-fail', {
+    isError: true,
+    meta: { diffs: [{ path: 'src/a.js', oldText: 'before', newText: 'after' }] },
+  }));
+  view = mirror.getView();
+  const failed = view.steps.find((step) => step.id === 'tool:edit-fail');
+  assert.equal(failed.state, 'failed');
+  assert.equal(failed.diff, undefined);
+  assert.deepEqual(view.steps.map((step) => step.diff).filter(Boolean), [
+    { added: 2, removed: 1 },
+    { added: 2, removed: 0 },
+    { added: 1, removed: 1 },
+  ]);
+
+  const serialized = JSON.stringify({ ops, pages: getAllPages(mirror) });
+  assert.equal(serialized.includes('SECRET_OLD'), false);
+  assert.equal(serialized.includes('SECRET_NEW'), false);
+  assert.equal(serialized.includes('write-one'), false);
 });
 
 test('removing the current session falls back and run/title updates are projected', () => {

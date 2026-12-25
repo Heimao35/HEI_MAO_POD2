@@ -7,6 +7,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { DeviceBridge } from '../lib/bridge.js';
+import { DEVICE_TEST_FILLER_STEPS, DEVICE_TEST_SESSION_TITLE } from '../lib/device-test.js';
 import { DiscoveryClient, PROTOCOL_ID } from '../lib/discovery.js';
 import { encodeMessage, FrameParser, PROTOCOL_VERSION } from '../lib/frames.js';
 
@@ -19,7 +20,7 @@ async function waitFor(predicate, timeoutMs = 4000) {
   throw new Error('condition was not reached');
 }
 
-async function startFakeDevice({ unpairMode = 'ok', closeAfterUnpair = true } = {}) {
+async function startFakeDevice({ unpairMode = 'ok', closeAfterUnpair = true, features = [] } = {}) {
   const state = {
     deviceId: 'device-1',
     deviceName: 'HEI MAO POD',
@@ -34,6 +35,7 @@ async function startFakeDevice({ unpairMode = 'ok', closeAfterUnpair = true } = 
     pairResult: 'ok',
     udpEnabled: true,
     tcpEnabled: true,
+    features,
   };
   const messages = [];
   const connections = [];
@@ -71,6 +73,7 @@ async function startFakeDevice({ unpairMode = 'ok', closeAfterUnpair = true } = 
             ok: true,
             deviceId: state.deviceId,
             deviceName: state.deviceName,
+            ...(behavior.features.length > 0 ? { features: behavior.features } : {}),
           });
         } else if (message.type === 'auth') {
           const ok = state.paired && message.token === state.token;
@@ -79,6 +82,7 @@ async function startFakeDevice({ unpairMode = 'ok', closeAfterUnpair = true } = 
             v: PROTOCOL_VERSION,
             type: 'auth_result',
             ok,
+            ...(ok && behavior.features.length > 0 ? { features: behavior.features } : {}),
             ...(ok ? {} : { reason: 'auth_failed' }),
           });
         } else if (message.type === 'ping') {
@@ -180,10 +184,11 @@ function toolCallEvent(turn, step, seq, time, callId, name, args = {}) {
   }, seq, time);
 }
 
-function toolResultEvent(turn, step, seq, time, callId, { isError = false, text = 'result' } = {}) {
+function toolResultEvent(turn, step, seq, time, callId, { isError = false, text = 'result', meta } = {}) {
   return sessionEvent('tool/result', {
     turn,
     step,
+    ...(meta !== undefined ? { meta } : {}),
     message: {
       role: 'tool',
       toolCallId: callId,
@@ -894,6 +899,364 @@ test('pairingOpen:false is reported as a normal unavailable state, not a protoco
     fake.state.pairingOpen = true;
     await bridge.searchDevices({ timeoutMs: 300 });
     assert.equal(bridge.adminState().discovered[0].canPair, true);
+  } finally {
+    await bridge.close();
+    await fake.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the device test button simulates a full turn, uses the prompt queue and restores the real focus', { timeout: 30_000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-device-bridge-device-test-'));
+  const fake = await startFakeDevice({ features: ['user-question-options'] });
+  const { bridge } = makeTestBridge(dir, fake, {
+    autoReconnect: false,
+    authTimeoutMs: 600,
+    heartbeatIntervalMs: 5_000,
+    testDelayScale: 0,
+  });
+  const realA = {
+    id: 'session-real-a',
+    status: 'idle',
+    session: { id: 'session-real-a', seq: 0, title: 'Real Session A', header: { cwd: '/real-a' } },
+    cancel() {},
+  };
+  const realB = {
+    id: 'session-real-b',
+    status: 'idle',
+    session: { id: 'session-real-b', seq: 0, title: 'Real Session B', header: { cwd: '/real-b' } },
+    cancel() {},
+  };
+  try {
+    bridge.seedAgents([realA, realB]);
+    bridge.mirror.setFocusedSession('session-real-a');
+    await bridge.start();
+    assert.equal(bridge.adminState().test.canStart, false);
+    assert.throws(() => bridge.startDeviceTest(), (error) => error.code === 'not_connected');
+    await bridge.searchDevices({ timeoutMs: 300 });
+    bridge.startPairing('device-1');
+    await waitFor(() => bridge.isDeviceConnected());
+    await waitFor(() => fake.messages.some((message) => message.type === 'reset'));
+    assert.equal(bridge.mirror.getCurrentId(), 'session-real-a');
+    assert.equal(bridge.adminState().test.active, false);
+    assert.equal(bridge.adminState().test.canStart, true);
+
+    const started = bridge.startDeviceTest();
+    assert.equal(started.test.active, true);
+    assert.equal(started.test.canStart, false);
+    assert.equal(started.test.questionSupported, true);
+    assert.throws(() => bridge.startDeviceTest(), (error) => error.code === 'test_in_progress');
+    const testId = bridge.testRun.id;
+    assert.equal(bridge.mirror.getCurrentId(), testId);
+
+    await waitFor(() => updateWithOp(fake.messages, (op) => op.op === 'open_approval'));
+    const approvalFrame = updateWithOp(fake.messages, (op) => op.op === 'open_approval');
+    const approvalPrompt = approvalFrame.ops.find((op) => op.op === 'open_approval').approval;
+    assert.equal(approvalPrompt.tool, 'pwsh');
+    assert.match(approvalPrompt.text, /device-test-approval/);
+    assert.match(approvalPrompt.reason, /设备测试/);
+
+    // A real DSH focus report during the test is deferred until the test ends.
+    const focusResponse = await bridge.handleFocusRequest(new Request('http://127.0.0.1/api/dsh-device-bridge/focus', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'session-real-b' }),
+    }));
+    assert.equal(focusResponse.status, 204);
+    assert.equal(bridge.mirror.getCurrentId(), testId);
+
+    fake.send({ v: PROTOCOL_VERSION, type: 'approval', id: approvalPrompt.id, decision: 'deny' });
+    await waitFor(() => updateWithOp(fake.messages, (op) => op.op === 'open_question'));
+    const questionFrame = updateWithOp(fake.messages, (op) => op.op === 'open_question');
+    const questionPrompt = questionFrame.ops.find((op) => op.op === 'open_question').question;
+    assert.equal(questionPrompt.questions.length, 2);
+    assert.equal(questionPrompt.questions[0].options[0].label, '继续测试');
+    const answers = questionPrompt.questions.map((question) => ({
+      id: question.id,
+      selected: question.multiSelect
+        ? question.options.slice(0, 2).map((option) => option.label)
+        : [question.options[0].label],
+    }));
+    fake.send({ v: PROTOCOL_VERSION, type: 'question_answer', id: questionPrompt.id, answers });
+
+    await waitFor(() => bridge.adminState().test.phase === 'completed');
+    const view = bridge.mirror.getView();
+    assert.equal(view.session.title, DEVICE_TEST_SESSION_TITLE);
+    assert.equal(view.turn, 1);
+    assert.ok(view.pageCount >= 3);
+    assert.ok(view.steps.length >= DEVICE_TEST_FILLER_STEPS + 5);
+    assert.equal(view.steps.find((step) => step.id === 'tool:device-test-approval').state, 'failed');
+    assert.deepEqual(view.steps.find((step) => step.id === 'tool:device-test-write').diff, { added: 3, removed: 0 });
+    assert.equal(view.steps.find((step) => step.id === 'tool:device-test-write-failed').diff, undefined);
+    assert.ok(view.steps.some((step) => step.state === 'cancelled'));
+    assert.ok(view.finalAnswer.text.includes('权限审批结果：拒绝'));
+    assert.ok(view.finalAnswer.text.includes('回答摘要：问题 1：继续测试；问题 2：步骤与耗时、行数统计'));
+
+    // The reduced step list still goes through the normal update path, and the
+    // final answer still adds its own pages.
+    await waitFor(() => {
+      const fillerIds = new Set();
+      for (const message of fake.messages) {
+        if (message.type !== 'update') continue;
+        for (const op of message.ops) {
+          if (op.op === 'upsert_step'
+            && typeof op.step?.id === 'string'
+            && op.step.id.startsWith('tool:device-test-filler-')) {
+            fillerIds.add(op.step.id);
+          }
+        }
+      }
+      return fillerIds.size >= DEVICE_TEST_FILLER_STEPS;
+    });
+    await waitFor(() => fake.messages.some((message) => (
+      message.type === 'view_meta' && message.pageCount >= 3
+    )));
+
+    const page = await fetchPage(fake.current(), view.binding, 1, 0);
+    assert.ok(page.items.some((item) => item.kind === 'text' && item.role === 'user' && item.text.includes('测试按键')));
+    assert.ok(page.items.some((item) => item.kind === 'step' && item.id === 'tool:device-test-write' && item.diff?.added === 3));
+    await waitFor(() => updateWithOp(fake.messages, (op) => (
+      op.op === 'close_approval' && op.id === approvalPrompt.id
+      && op.outcome === 'denied'
+    )));
+    await waitFor(() => updateWithOp(fake.messages, (op) => (
+      op.op === 'close_question' && op.id === questionPrompt.id && op.outcome === 'answered'
+    )));
+
+    assert.equal(bridge.mirror.getCurrentId(), testId, 'focus report stayed deferred while the test was active');
+    const stopped = bridge.stopDeviceTest();
+    assert.equal(stopped.test.active, false);
+    assert.equal(stopped.test.canStart, true);
+    assert.equal(bridge.mirror.getCurrentId(), 'session-real-b');
+    await waitFor(() => fake.messages.some((message) => (
+      message.type === 'reset' && message.session?.title === 'Real Session B'
+    )));
+    assert.equal(bridge.mirror.sessions.has(testId), false);
+  } finally {
+    await bridge.close();
+    await fake.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a device stop request ends an active simulated turn and restores focus', { timeout: 20_000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-device-bridge-device-test-stop-'));
+  const fake = await startFakeDevice({ features: ['user-question-options'] });
+  const { bridge } = makeTestBridge(dir, fake, {
+    autoReconnect: false,
+    authTimeoutMs: 600,
+    heartbeatIntervalMs: 5_000,
+    testDelayScale: 0,
+  });
+  const real = {
+    id: 'session-real-stop',
+    status: 'idle',
+    session: { id: 'session-real-stop', seq: 0, title: 'Real Before Stop', header: { cwd: '/real' } },
+    cancel() {},
+  };
+  try {
+    bridge.seedAgents([real]);
+    bridge.mirror.setFocusedSession('session-real-stop');
+    await bridge.start();
+    await bridge.searchDevices({ timeoutMs: 300 });
+    bridge.startPairing('device-1');
+    await waitFor(() => bridge.isDeviceConnected());
+    await waitFor(() => fake.messages.some((message) => message.type === 'reset'));
+    bridge.startDeviceTest();
+    await waitFor(() => updateWithOp(fake.messages, (op) => op.op === 'open_approval'));
+    const testId = bridge.testRun.id;
+    const binding = bridge.mirror.getCurrentBinding();
+    fake.send({ v: PROTOCOL_VERSION, type: 'stop', binding, requestId: 'test-stop-1' });
+    await waitFor(() => fake.messages.some((message) => (
+      message.type === 'ack' && message.for === 'stop' && message.requestId === 'test-stop-1'
+    )));
+    const ack = fake.messages.find((message) => (
+      message.type === 'ack' && message.for === 'stop' && message.requestId === 'test-stop-1'
+    ));
+    assert.equal(ack.ok, true);
+    await waitFor(() => bridge.adminState().test.active === false);
+    assert.equal(bridge.mirror.getCurrentId(), 'session-real-stop');
+    assert.equal(bridge.mirror.sessions.has(testId), false);
+    await waitFor(() => fake.messages.some((message) => (
+      message.type === 'reset' && message.session?.title === 'Real Before Stop'
+    )));
+  } finally {
+    await bridge.close();
+    await fake.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a capable device takes over option questions and accepts a validated answer batch', { timeout: 20_000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-device-bridge-questions-'));
+  const fake = await startFakeDevice({ features: ['user-question-options'] });
+  const { bridge } = makeTestBridge(dir, fake, {
+    autoReconnect: false,
+    authTimeoutMs: 600,
+    heartbeatIntervalMs: 500,
+  });
+  const agent = {
+    id: 'session-questions',
+    status: 'running',
+    session: { id: 'session-questions', seq: 0, title: 'Question task', header: { cwd: '/workspace' } },
+    cancel() {},
+  };
+  try {
+    bridge.seedAgents([agent]);
+    await bridge.start();
+    await bridge.searchDevices({ timeoutMs: 300 });
+    bridge.startPairing('device-1');
+    await waitFor(() => bridge.isDeviceConnected());
+    await waitFor(() => fake.messages.some((message) => message.type === 'reset'));
+
+    let desktopCalls = 0;
+    const desktopNext = () => {
+      desktopCalls += 1;
+      return Promise.resolve({ answers: [] });
+    };
+    const questions = [
+      {
+        id: 'mode',
+        header: 'Choose mode',
+        question: 'Which path?',
+        options: [
+          { label: 'Fast', description: 'Do the quick path' },
+          { label: 'Safe' },
+        ],
+      },
+      {
+        id: 'checks',
+        question: 'Which checks?',
+        multiSelect: true,
+        options: [{ label: 'A' }, { label: 'B' }],
+      },
+    ];
+    const request = {
+      agent,
+      wait: { callId: 'ask-1' },
+      signal: new AbortController().signal,
+      questions,
+    };
+    const pending = bridge.handleUserQuestion(request, desktopNext);
+    await waitFor(() => updateWithOp(fake.messages, (op) => op.op === 'open_question'));
+    const openFrame = updateWithOp(fake.messages, (op) => op.op === 'open_question');
+    const prompt = openFrame.ops.find((op) => op.op === 'open_question').question;
+    assert.equal(desktopCalls, 0);
+    assert.match(prompt.id, /^uq_[a-f0-9]{32}$/);
+    assert.equal(prompt.questions.length, 2);
+    assert.equal(prompt.questions[0].header, 'Choose mode');
+    assert.equal(prompt.questions[0].options[0].description, 'Do the quick path');
+    assert.equal(prompt.questions[1].multiSelect, true);
+    assert.equal(JSON.stringify(prompt).includes('custom'), false);
+    assert.equal(JSON.stringify(prompt).includes('free-text'), false);
+
+    // A reset while the prompt is active repeats the prompt in the same shape
+    // used after a session/turn reset; only one blocking prompt is active.
+    bridge.sendCurrentView();
+    await waitFor(() => fake.messages.some((message) => (
+      message.type === 'reset' && message.question?.id === prompt.id
+    )));
+    const questionReset = fake.messages.filter((message) => message.type === 'reset' && message.question?.id === prompt.id).at(-1);
+    assert.equal(questionReset.approval, null);
+    assert.equal(questionReset.question.questions[0].question, 'Which path?');
+
+    fake.send({
+      v: PROTOCOL_VERSION,
+      type: 'question_answer',
+      id: prompt.id,
+      answers: [
+        { id: 'mode', selected: ['Not offered'] },
+        { id: 'checks', selected: ['B'] },
+      ],
+    });
+    await waitFor(() => fake.messages.some((message) => (
+      message.type === 'error' && message.code === 'invalid_question_answer'
+    )));
+    assert.equal(desktopCalls, 0);
+
+    fake.send({
+      v: PROTOCOL_VERSION,
+      type: 'question_answer',
+      id: prompt.id,
+      answers: [
+        { id: 'mode', selected: ['Fast'] },
+        { id: 'checks', selected: ['B', 'A'] },
+      ],
+    });
+    assert.deepEqual(await pending, {
+      answers: [
+        { id: 'mode', selected: ['Fast'] },
+        { id: 'checks', selected: ['A', 'B'] },
+      ],
+    });
+    assert.equal(desktopCalls, 0);
+    await waitFor(() => updateWithOp(fake.messages, (op) => (
+      op.op === 'close_question' && op.id === prompt.id && op.outcome === 'answered'
+    )));
+
+    const ineligible = bridge.handleUserQuestion({
+      agent,
+      wait: { callId: 'ask-2' },
+      signal: new AbortController().signal,
+      questions: [{ id: 'free', question: 'Type anything', options: [] }],
+    }, desktopNext);
+    assert.deepEqual(await ineligible, { answers: [] });
+    assert.equal(desktopCalls, 1);
+    assert.equal(fake.messages.filter((message) => message.type === 'update'
+      && message.ops.some((op) => op.op === 'open_question')).length, 1);
+
+    const timed = bridge.handleUserQuestion({
+      agent,
+      wait: { callId: 'ask-3', timed: true },
+      signal: new AbortController().signal,
+      questions: [{ id: 't', question: 'Timed?', options: [{ label: 'Yes' }] }],
+    }, desktopNext);
+    assert.deepEqual(await timed, { answers: [] });
+    assert.equal(desktopCalls, 2);
+  } finally {
+    await bridge.close();
+    await fake.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a device without the option-question feature leaves questions on the desktop chain', { timeout: 15_000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-device-bridge-no-question-feature-'));
+  const fake = await startFakeDevice();
+  const { bridge } = makeTestBridge(dir, fake, {
+    autoReconnect: false,
+    authTimeoutMs: 600,
+    heartbeatIntervalMs: 500,
+  });
+  const agent = {
+    id: 'session-no-question-feature',
+    status: 'running',
+    session: { id: 'session-no-question-feature', seq: 0, title: 'Older device', header: { cwd: '/workspace' } },
+    cancel() {},
+  };
+  try {
+    bridge.seedAgents([agent]);
+    await bridge.start();
+    await bridge.searchDevices({ timeoutMs: 300 });
+    bridge.startPairing('device-1');
+    await waitFor(() => bridge.isDeviceConnected());
+    await waitFor(() => fake.messages.some((message) => message.type === 'reset'));
+    let desktopCalls = 0;
+    const answer = { answers: [{ id: 'mode', selected: ['Yes'] }] };
+    const desktopNext = () => {
+      desktopCalls += 1;
+      return Promise.resolve(answer);
+    };
+    const result = bridge.handleUserQuestion({
+      agent,
+      wait: { callId: 'ask-old' },
+      signal: new AbortController().signal,
+      questions: [{ id: 'mode', question: 'Proceed?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+    }, desktopNext);
+    assert.deepEqual(await result, answer);
+    assert.equal(desktopCalls, 1);
+    assert.equal(fake.messages.some((message) => message.type === 'update'
+      && message.ops.some((op) => op.op === 'open_question')), false);
   } finally {
     await bridge.close();
     await fake.close();

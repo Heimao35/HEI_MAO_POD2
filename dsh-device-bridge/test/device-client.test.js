@@ -13,10 +13,10 @@ async function waitFor(predicate, timeoutMs = 2000) {
   throw new Error('timed out');
 }
 
-async function startFakeDevice({ unpairMode = 'ok' } = {}) {
+async function startFakeDevice({ unpairMode = 'ok', features = [] } = {}) {
   const messages = [];
   const connections = [];
-  const behavior = { unpairMode };
+  const behavior = { unpairMode, features };
   const server = net.createServer((socket) => {
     const parser = new FrameParser();
     const conn = {
@@ -38,12 +38,14 @@ async function startFakeDevice({ unpairMode = 'ok' } = {}) {
             ok: true,
             deviceId: 'pod-1',
             deviceName: 'HEI MAO POD',
+            ...(behavior.features.length > 0 ? { features: behavior.features } : {}),
           });
         } else if (message.type === 'auth') {
           conn.send({
             v: PROTOCOL_VERSION,
             type: 'auth_result',
             ok: message.token === 'auth-good',
+            ...(message.token === 'auth-good' && behavior.features.length > 0 ? { features: behavior.features } : {}),
             ...(message.token === 'auth-good' ? {} : { reason: 'auth_failed' }),
           });
         } else if (message.type === 'ping') {
@@ -134,6 +136,44 @@ test('DeviceClient pairs, sends frames, receives device actions and keeps heartb
     await waitFor(() => closed.length === 1);
     assert.equal(closed[0], 'test_done');
     assert.equal(client.isConnected(), false);
+  } finally {
+    client.close('cleanup');
+    await fake.close();
+  }
+});
+
+test('DeviceClient records advertised handshake features and routes question answers', async () => {
+  const fake = await startFakeDevice({ features: ['user-question-options'] });
+  const answers = [];
+  const client = new DeviceClient({
+    log: { info() {}, warn() {} },
+    pcName: 'Test PC',
+    heartbeatIntervalMs: 1000,
+    heartbeatTimeoutMs: 5000,
+    hooks: { onQuestionAnswer: (message) => answers.push(message) },
+  });
+  try {
+    await client.open({
+      host: '127.0.0.1',
+      port: fake.port,
+      mode: 'pair',
+      token: 'pair-token',
+      timeoutMs: 500,
+    });
+    assert.equal(client.supports('user-question-options'), true);
+    assert.equal(client.supports('something-else'), false);
+    assert.equal(client.supports(123), false);
+
+    const connection = fake.connections[0];
+    connection.send({
+      v: PROTOCOL_VERSION,
+      type: 'question_answer',
+      id: 'uq_1',
+      answers: [{ id: 'mode', selected: ['Yes'] }],
+    });
+    await waitFor(() => answers.length === 1);
+    assert.equal(answers[0].id, 'uq_1');
+    assert.deepEqual(answers[0].answers, [{ id: 'mode', selected: ['Yes'] }]);
   } finally {
     client.close('cleanup');
     await fake.close();

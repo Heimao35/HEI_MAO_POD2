@@ -39,10 +39,11 @@ function resolveDataDir(log) {
 /**
  * DSH Host plugin entry.
  *
- * The plugin registers its approval listener immediately, with `prepend`, so
- * that it runs before DSH's browser approval forwarder. It only takes over a
- * request while a device is authenticated and the request belongs to the
- * mirrored root session; otherwise it returns `next()` unchanged.
+ * The plugin registers its approval and user-question listeners immediately,
+ * with `prepend`, so that they run before DSH's browser forwarders. It only
+ * takes over a request while a device is authenticated, the request belongs to
+ * the mirrored root session, and (for questions) the device advertises the
+ * option-prompt feature; otherwise it returns `next()` unchanged.
  *
  * Protocol v5: this PC is the TCP client. It discovers devices on UDP, opens
  * the device's TCP listener, asks the device to confirm a new pairing, and
@@ -79,9 +80,10 @@ export function apply(ctx) {
     }
   };
 
-  // Prepend is load-bearing: this listener must wrap DSH's browser approval
-  // forwarder so that a device-owned request never opens the desktop popup.
+  // Prepend is load-bearing: these listeners must wrap DSH's browser
+  // forwarders so that a device-owned request never opens the desktop popup.
   register('approval/request', (request, next) => bridge.handleApproval(request, next), { prepend: true });
+  register('user-questions/request', (request, next) => bridge.handleUserQuestion(request, next), { prepend: true });
   register('agent/created', (payload) => bridge.observeAgentCreated(payload));
   register('agent/status', (payload) => bridge.observeAgentStatus(payload));
   register('agent/error', (payload) => bridge.observeAgentError(payload));

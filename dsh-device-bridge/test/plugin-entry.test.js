@@ -68,6 +68,10 @@ test('host entrypoint registers approvals, the focus route, the in-DSH console r
     assert.ok(approval, 'approval listener was not registered');
     assert.equal(approval.options.prepend, true);
     assert.equal(approval.options.global, true);
+    const questions = events.find((event) => event.name === 'user-questions/request');
+    assert.ok(questions, 'user-question listener was not registered');
+    assert.equal(questions.options.prepend, true);
+    assert.equal(questions.options.global, true);
     assert.ok(events.some((event) => event.name === 'session/event'));
     assert.equal(routes.length, CONSOLE_ROUTES.length + 1);
     const focus = routes.find((route) => route.path === '/api/dsh-device-bridge/focus');

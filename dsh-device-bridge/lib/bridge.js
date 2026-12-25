@@ -10,6 +10,16 @@ import { ApprovalBroker } from './approval-broker.js';
 import { AdminServer } from './admin-server.js';
 import { encodeMessage, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION } from './frames.js';
 import { boundedText, sanitizeText, oneLine } from './text.js';
+import {
+  USER_QUESTION_OPTIONS_FEATURE,
+  prepareUserQuestionPrompt,
+} from './user-question.js';
+import {
+  DEVICE_TEST_FILLER_STEPS,
+  DEVICE_TEST_SESSION_TITLE,
+  deviceTestAbortError,
+  runDeviceTestSequence,
+} from './device-test.js';
 
 const APPROVAL_TEXT_MAX = 2000;
 const APPROVAL_REASON_MAX = 800;
@@ -57,6 +67,8 @@ export class DeviceBridge {
     unpairTimeoutMs = 8_000,
     heartbeatIntervalMs = 15_000,
     heartbeatTimeoutMs = 45_000,
+    testDelayScale = 1,
+    testFillerSteps = DEVICE_TEST_FILLER_STEPS,
   }) {
     this.ctx = ctx;
     this.dataDir = dataDir;
@@ -77,6 +89,12 @@ export class DeviceBridge {
     this.heartbeatTimeoutMs = heartbeatTimeoutMs;
     this.outSeq = 0;
     this.warnedRootFallback = false;
+    this.testDelayScale = Number.isFinite(testDelayScale) && testDelayScale >= 0 ? testDelayScale : 1;
+    this.testFillerSteps = Number.isSafeInteger(testFillerSteps) && testFillerSteps >= 0
+      ? testFillerSteps
+      : DEVICE_TEST_FILLER_STEPS;
+    this.testRun = null;
+    this.lastTestError = null;
 
     this.currentClient = null;
     this.pendingClient = null;
@@ -113,6 +131,9 @@ export class DeviceBridge {
       buildPrompt: (request, sessionId) => this.buildApprovalPrompt(request, sessionId),
       sendPrompt: (prompt) => this.sendPrompt(prompt),
       closePrompt: (id, outcome) => this.sendCloseApproval(id, outcome),
+      buildQuestionPrompt: (request, sessionId) => this.buildUserQuestionPrompt(request, sessionId),
+      sendQuestionPrompt: (prompt) => this.sendQuestionPrompt(prompt),
+      closeQuestionPrompt: (id, outcome) => this.sendCloseQuestion(id, outcome),
       log,
     });
     this.mirror.hooks = {
@@ -176,6 +197,7 @@ export class DeviceBridge {
     if (this.closed) return;
     this.closed = true;
     this.autoReconnect = false;
+    if (this.testRun) this.finishDeviceTest(this.testRun, 'bridge_closed');
     if (this.startPromise) {
       try { await this.startPromise; } catch { /* startup failure already logged */ }
     }
@@ -277,6 +299,11 @@ export class DeviceBridge {
     return this.broker.handleRequest(request, next);
   }
 
+  handleUserQuestion(request, next) {
+    if (this.closed) return next();
+    return this.broker.handleQuestionRequest(request, next);
+  }
+
   getSessionTitle(session) {
     const service = this.ctx?.get?.('sessionTitle');
     if (service && typeof service.get === 'function') {
@@ -369,6 +396,7 @@ export class DeviceBridge {
       heartbeatTimeoutMs: this.heartbeatTimeoutMs,
       hooks: {
         onApproval: (message) => this.handleDeviceApproval(clientRef(), message),
+        onQuestionAnswer: (message) => this.handleDeviceQuestionAnswer(clientRef(), message),
         onStop: (message) => this.handleDeviceStop(clientRef(), message),
         onPageRequest: (message) => this.handleDevicePageRequest(clientRef(), message),
         onClosed: (reason) => this.handleClientClosed(clientRef(), reason),
@@ -589,6 +617,7 @@ export class DeviceBridge {
       ? (this.needsRepair ? 'needs_repair' : 'searching')
       : 'unpaired';
     this.log.info?.(`device disconnected: ${String(reason)}`);
+    if (this.testRun) this.finishDeviceTest(this.testRun, 'device_disconnected');
     void this.broker.delegateAll('device_disconnected');
     this.scheduleReconnect();
   }
@@ -675,6 +704,7 @@ export class DeviceBridge {
       this.pendingClient = null;
     }
     if (deviceId) this.discovered = this.discovered.filter((device) => device.deviceId !== deviceId);
+    if (this.testRun) this.finishDeviceTest(this.testRun, 'device_unpaired');
     if (!this.closed) void this.broker.delegateAll('device_unpaired');
   }
 
@@ -774,6 +804,10 @@ export class DeviceBridge {
     if (this.closed || !client?.isConnected()) return;
     const view = this.mirror.getView();
     const approval = view.session ? this.broker.activePromptForView() : null;
+    const question = view.session
+      && this.currentClient?.supports?.(USER_QUESTION_OPTIONS_FEATURE) === true
+      ? this.broker.activeQuestionForView()
+      : null;
     const reset = {
       v: PROTOCOL_VERSION,
       type: 'reset',
@@ -785,6 +819,7 @@ export class DeviceBridge {
       pageCount: view.pageCount,
       latestPage: view.latestPage,
       approval,
+      question,
       serverTime: Date.now(),
     };
     client.send(reset);
@@ -986,6 +1021,21 @@ export class DeviceBridge {
     return this.sendOps([{ op: 'close_approval', id, outcome }]);
   }
 
+  sendQuestionPrompt(prompt) {
+    const client = this.currentClient;
+    if (this.closed || !client?.isConnected()) return false;
+    // Re-check at activation time: a replacement connection from a device that
+    // does not advertise option prompts must delegate rather than receive an
+    // unanswerable modal.
+    if (client.supports?.(USER_QUESTION_OPTIONS_FEATURE) !== true) return false;
+    return this.sendOps([{ op: 'open_question', question: prompt }]);
+  }
+
+  sendCloseQuestion(id, outcome) {
+    if (this.closed) return false;
+    return this.sendOps([{ op: 'close_question', id, outcome }]);
+  }
+
   // ------------------------------------------------------------------
   // UI focus bridge
   // ------------------------------------------------------------------
@@ -1025,9 +1075,222 @@ export class DeviceBridge {
       && (sessionId.length === 0 || sessionId.length > 512 || /[\u0000-\u001f\u007f]/.test(sessionId))) {
       return new Response('sessionId is invalid', { status: 400 });
     }
+    if (this.testRun) {
+      // The test owns the device view. Keep the latest real UI focus for the
+      // moment the test ends instead of switching the mirror mid-test.
+      this.testRun.deferredFocus = sessionId;
+      return new Response(null, { status: 204 });
+    }
     const changed = this.mirror.setFocusedSession(sessionId);
     if (changed) this.log.info?.(sessionId ? 'DSH UI focus changed' : 'DSH UI has no focused session');
     return new Response(null, { status: 204 });
+  }
+
+  // ------------------------------------------------------------------
+  // Device test turn
+  // ------------------------------------------------------------------
+
+  deviceTestStatus() {
+    const run = this.testRun;
+    const pendingPrompt = this.broker.hasPending();
+    return {
+      active: Boolean(run),
+      phase: run?.phase ?? null,
+      completed: Boolean(run?.completed),
+      canStart: this.canStartDeviceTest(),
+      canStop: Boolean(run),
+      pendingPrompt,
+      questionSupported: run ? run.questionSupported : null,
+      startedAt: run?.startedAt ?? null,
+    };
+  }
+
+  canStartDeviceTest() {
+    return !this.closed
+      && !this.testRun
+      && this.isDeviceConnected()
+      && !this.unpairInProgress
+      && !this.pairingInProgress
+      && !this.broker.hasPending();
+  }
+
+  /**
+   * Start a synthetic DSH turn on the device. It temporarily becomes the
+   * current mirrored session, runs entirely from an in-memory event script and
+   * uses the normal page/approval/question paths; no DSH model or user session
+   * is involved. The view is kept after the final answer until stopDeviceTest()
+   * or a device disconnect.
+   */
+  startDeviceTest() {
+    if (this.closed) throw new BridgeError('closed', '插件正在关闭');
+    if (this.testRun) throw new BridgeError('test_in_progress', '设备测试正在进行中');
+    if (!this.isDeviceConnected() || this.unpairInProgress || this.pairingInProgress) {
+      throw new BridgeError('not_connected', '设备未连接');
+    }
+    if (this.broker.hasPending()) {
+      throw new BridgeError('prompts_pending', '当前有等待中的审批或选项问答，请稍后再测试');
+    }
+
+    this.lastTestError = null;
+    const id = `device-test-${randomBytes(12).toString('hex')}`;
+    const controller = new AbortController();
+    let run = null;
+    const agent = {
+      id,
+      status: 'running',
+      session: {
+        id,
+        seq: 0,
+        title: DEVICE_TEST_SESSION_TITLE,
+        header: { cwd: '/device-test' },
+      },
+      cancel: () => {
+        if (run && this.testRun === run) {
+          controller.abort(deviceTestAbortError('device test stopped by device'));
+        }
+      },
+    };
+    run = {
+      id,
+      agent,
+      session: agent.session,
+      controller,
+      phase: 'starting',
+      seq: 0,
+      startedAt: Date.now(),
+      previousFocus: this.mirror.focusSessionId,
+      deferredFocus: undefined,
+      questionSupported: this.currentClient?.supports?.(USER_QUESTION_OPTIONS_FEATURE) === true,
+      cleaned: false,
+      completed: false,
+    };
+    this.testRun = run;
+    try {
+      this.mirror.addAgent(agent, { select: false });
+      this.mirror.focusSessionId = id;
+      this.mirror.applyFocusedSelection();
+    } catch (error) {
+      this.finishDeviceTest(run, 'start_failed');
+      throw error instanceof BridgeError
+        ? error
+        : new BridgeError('test_start_failed', String(error?.message ?? error));
+    }
+    this.log.info?.('device test turn started');
+    void this.runDeviceTest(run);
+    return this.adminState();
+  }
+
+  stopDeviceTest() {
+    if (!this.testRun) return this.adminState();
+    this.finishDeviceTest(this.testRun, 'console_stop');
+    return this.adminState();
+  }
+
+  async runDeviceTest(run) {
+    const activity = {
+      emit: (type, data) => {
+        if (this.testRun !== run || run.controller.signal.aborted) throw deviceTestAbortError();
+        run.seq += 1;
+        run.session.seq = run.seq;
+        this.mirror.handleSessionEvent(run.session, {
+          type,
+          seq: run.seq,
+          time: Date.now(),
+          data,
+        });
+      },
+      requestApproval: (spec) => {
+        if (this.testRun !== run || run.controller.signal.aborted) {
+          return Promise.reject(deviceTestAbortError());
+        }
+        return this.handleApproval({
+          agent: run.agent,
+          toolName: spec.toolName,
+          callId: spec.callId,
+          reason: spec.reason,
+          signal: run.controller.signal,
+        }, () => Promise.resolve('rejected'));
+      },
+      requestQuestion: (spec) => {
+        if (this.testRun !== run || run.controller.signal.aborted) {
+          return Promise.reject(deviceTestAbortError());
+        }
+        const questions = Array.isArray(spec.questions) ? spec.questions : [];
+        const fallback = {
+          answers: questions.map((question) => ({
+            id: question.id,
+            selected: question.multiSelect === true
+              ? []
+              : [question.options?.[0]?.label].filter((label) => typeof label === 'string'),
+          })),
+        };
+        return this.handleUserQuestion({
+          agent: run.agent,
+          wait: { callId: spec.waitCallId },
+          signal: run.controller.signal,
+          questions,
+        }, () => Promise.resolve(fallback));
+      },
+      setPhase: (phase) => {
+        if (this.testRun === run) run.phase = phase;
+      },
+      signal: run.controller.signal,
+      delayScale: this.testDelayScale,
+      fillerSteps: this.testFillerSteps,
+      questionSupported: run.questionSupported,
+    };
+
+    try {
+      await runDeviceTestSequence(activity);
+      if (this.testRun !== run) return;
+      if (run.controller.signal.aborted) {
+        this.finishDeviceTest(run, 'aborted');
+        return;
+      }
+      run.agent.status = 'idle';
+      this.mirror.handleAgentStatus(run.agent, 'idle');
+      if (this.testRun !== run) return;
+      run.phase = 'completed';
+      run.completed = true;
+      this.log.info?.('device test turn completed; test view is kept until stopped');
+    } catch (error) {
+      if (this.testRun !== run) return;
+      if (run.controller.signal.aborted) {
+        this.finishDeviceTest(run, 'stopped');
+        return;
+      }
+      this.lastTestError = safeErrorMessage(error, 400);
+      this.log.warn?.(`device test failed: ${this.lastTestError}`);
+      this.finishDeviceTest(run, 'error');
+    }
+  }
+
+  finishDeviceTest(run, reason = 'stopped') {
+    if (!run || run.cleaned) return;
+    run.cleaned = true;
+    if (this.testRun === run) this.testRun = null;
+    if (!run.controller.signal.aborted) {
+      try { run.controller.abort(deviceTestAbortError(`device test stopped (${reason})`)); } catch { /* ignore */ }
+    }
+    try {
+      this.broker.cancelForSession(run.id, 'cancelled');
+    } catch (error) {
+      this.log.warn?.(`cannot cancel device test prompts: ${String(error?.message ?? error)}`);
+    }
+    this.restoreMirrorAfterDeviceTest(run);
+    this.log.info?.(`device test stopped (${String(reason)})`);
+  }
+
+  restoreMirrorAfterDeviceTest(run) {
+    const focus = run.deferredFocus !== undefined ? run.deferredFocus : run.previousFocus;
+    if (focus === undefined) {
+      this.mirror.focusSessionId = undefined;
+      this.mirror.removeSession(run.id);
+      return;
+    }
+    this.mirror.focusSessionId = focus;
+    this.mirror.applyFocusedSelection();
+    this.mirror.removeSession(run.id);
   }
 
   // ------------------------------------------------------------------
@@ -1049,6 +1312,25 @@ export class DeviceBridge {
         message: result.code === 'stale_approval' ? 'this approval is no longer pending' : 'approval decision was rejected',
       });
     }
+  }
+
+  handleDeviceQuestionAnswer(client, message) {
+    if (!client || client !== this.currentClient || !client.isConnected?.()) return;
+    if (typeof message.id !== 'string' || message.id.length === 0 || message.id.length > 96) {
+      client.send({ v: PROTOCOL_VERSION, type: 'error', code: 'invalid_question', message: 'question id is missing or invalid' });
+      return;
+    }
+    const result = this.broker.handleDeviceQuestionAnswer(message.id, message.answers);
+    if (result.ok) return;
+    let description;
+    if (result.code === 'stale_question') description = 'this question is no longer pending';
+    else description = `question answer was rejected${result.reason ? ` (${result.reason})` : ''}`;
+    client.send({
+      v: PROTOCOL_VERSION,
+      type: 'error',
+      code: result.code,
+      message: description,
+    });
   }
 
   handleDeviceStop(client, message) {
@@ -1138,6 +1420,67 @@ export class DeviceBridge {
     return { ok: true, prompt };
   }
 
+  /**
+   * Build one device prompt for an ordinary blocking `ask_user_question` batch.
+   * Only option-based questions with no DSH special intent are taken over. The
+   * device must first advertise the optional feature; otherwise the request
+   * stays on the normal desktop chain. The generated id is stable for this
+   * pending request, including across device reconnects.
+   */
+  buildUserQuestionPrompt(request, sessionId) {
+    const client = this.currentClient;
+    if (!client?.isConnected?.() || client.supports?.(USER_QUESTION_OPTIONS_FEATURE) !== true) {
+      this.log.info?.('user question stays on desktop (device does not advertise option-prompt support)');
+      return { ok: false };
+    }
+    if (request?.wait?.timed === true) {
+      this.log.info?.('user question stays on desktop (timed question)');
+      return { ok: false };
+    }
+    const id = `uq_${randomBytes(16).toString('hex')}`;
+    const prepared = prepareUserQuestionPrompt(request?.questions, { id });
+    if (!prepared.ok) {
+      this.log.info?.(`user question stays on desktop (${prepared.reason})`);
+      return { ok: false };
+    }
+    const prompt = prepared.prompt;
+
+    // The prompt is sent inside one update op and repeated in reset after a
+    // reconnect, so both frames must fit the protocol payload bound.
+    const update = {
+      v: PROTOCOL_VERSION,
+      type: 'update',
+      seq: 999999,
+      ops: [{ op: 'open_question', question: prompt }],
+    };
+    const view = this.mirror.getView();
+    const reset = {
+      v: PROTOCOL_VERSION,
+      type: 'reset',
+      seq: 999999,
+      session: view.session,
+      binding: view.binding,
+      runState: view.runState,
+      turn: view.turn,
+      pageCount: view.pageCount,
+      latestPage: view.latestPage,
+      approval: null,
+      question: prompt,
+      serverTime: Date.now(),
+    };
+    try {
+      if (encodeMessage(update).length - 4 > MAX_FRAME_PAYLOAD
+        || encodeMessage(reset).length - 4 > MAX_FRAME_PAYLOAD) {
+        this.log.info?.('user question stays on desktop (prompt does not fit one device frame)');
+        return { ok: false };
+      }
+    } catch {
+      this.log.info?.('user question stays on desktop (prompt could not be encoded)');
+      return { ok: false };
+    }
+    return { ok: true, prompt };
+  }
+
   // ------------------------------------------------------------------
   // Local administration
   // ------------------------------------------------------------------
@@ -1191,6 +1534,8 @@ export class DeviceBridge {
       },
       pairingInProgress: this.publicPairingJob(this.pairingInProgress),
       unpairInProgress: Boolean(this.unpairInProgress),
+      test: this.deviceTestStatus(),
+      lastTestError: this.lastTestError,
       lastPairError: this.lastPairError,
       lastUnpairError: this.lastUnpairError,
       autoReconnect: this.autoReconnect,

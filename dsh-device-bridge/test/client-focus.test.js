@@ -118,6 +118,8 @@ test('client half reports mainView selection, preserves it in its own console an
   assert.deepEqual(localeRegistrations.map((entry) => entry.namespace), ['dshDeviceBridge']);
   assert.ok(localeRegistrations[0].dictionaries.zh['panel.label']);
   assert.ok(localeRegistrations[0].dictionaries.en['panel.label']);
+  assert.equal(localeRegistrations[0].dictionaries.zh['test.button'], '测试按键');
+  assert.equal(localeRegistrations[0].dictionaries.en['test.button'], 'Test button');
   const mainRegistration = slotRegistrations.find((entry) => entry.registration.name === 'main');
   const sidebarRegistration = slotRegistrations.find((entry) => entry.registration.name === 'sidebar.panellist');
   assert.equal(mainRegistration.registration.key, 'dsh-device-bridge-console');

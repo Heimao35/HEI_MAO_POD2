@@ -4,6 +4,7 @@ import {
   describeToolCall,
   directUserMessage,
   messageText,
+  parseToolArguments,
   titleFromSession,
   toolCommandSummary,
   toolResultCallId,
@@ -11,6 +12,7 @@ import {
   turnEndReasonKind,
 } from './timeline.js';
 import { COMMAND_LABEL, THINK_LABEL, toolStepLabel } from './step-labels.js';
+import { countTextLines, diffStatsFromMeta } from './diff-stats.js';
 import { buildTranscriptPages } from './transcript-pages.js';
 import { boundedText, errorText, oneLine, sanitizeText } from './text.js';
 
@@ -58,6 +60,16 @@ function thinkStepId(turn, stepKey) {
   return boundedStepId('think', `${turn}:${stepKey}`);
 }
 
+function writeCreateStats(toolName, rawArguments) {
+  const name = typeof toolName === 'string' ? toolName.trim().toLowerCase() : '';
+  if (name !== 'write' && name !== 'write_file') return null;
+  const parsed = parseToolArguments(rawArguments);
+  if (typeof parsed.value?.content !== 'string') return null;
+  const added = countTextLines(parsed.value.content);
+  if (added <= 0) return null;
+  return { added, removed: 0 };
+}
+
 function makeTurn(turn) {
   return {
     id: turn,
@@ -87,6 +99,9 @@ function stepDto(step, now = Date.now()) {
     durationMs: Math.max(0, Math.round(durationMs)),
   };
   if (typeof step.detail === 'string' && step.detail) dto.detail = step.detail;
+  if (step.diff && Number.isFinite(step.diff.added) && Number.isFinite(step.diff.removed)) {
+    dto.diff = { added: step.diff.added, removed: step.diff.removed };
+  }
   return dto;
 }
 
@@ -104,7 +119,8 @@ function messageIdOf(message) {
  * exposed as bounded pages (protocol v5): direct user prompts, all thinking and
  * tool step rows, and the full final answer. Intermediate assistant text, raw
  * command arguments and tool results are never sent to the device. Command steps
- * may carry one short human `description` line.
+ * may carry one short human `description` line, and successful file-mutation
+ * steps may carry line-change counts derived from DSH's applied diff metadata.
  *
  * The approval broker still needs tool argument context. That context stays in
  * `toolCalls` and is deliberately not part of the device transcript.
@@ -694,6 +710,10 @@ export class SessionMirror {
       callId,
       name: toolName,
       description,
+      // DSH's write create result carries an empty `meta.diffs`; keep only the
+      // line count from the requested content, never the content itself, so the
+      // completed step can still report its additions.
+      writeCreateStats: writeCreateStats(toolName, data.arguments),
       running: true,
     });
     while (record.toolCalls.size > MAX_TOOL_RECORDS) {
@@ -727,11 +747,30 @@ export class SessionMirror {
 
     const stepId = toolStepId(key);
     const step = turn.stepById.get(stepId);
-    if (step && step.state === 'running') {
-      this.updateStep(record, stepId, {
-        state: failed ? 'failed' : 'done',
-        durationMs: Math.max(0, eventTime(event) - step.startedAt),
-      });
+    if (step) {
+      const patch = {};
+      let changed = false;
+      if (step.state === 'running') {
+        patch.state = failed ? 'failed' : 'done';
+        patch.durationMs = Math.max(0, eventTime(event) - step.startedAt);
+        changed = true;
+      }
+      // Only an applied, successful file mutation may report line counts. DSH
+      // exposes no stats field; derive them from the applied hunk texts. A
+      // write that creates a file returns no hunk metadata in current DSH, so
+      // fall back to the content line count for that explicit operation.
+      if (!failed) {
+        const meta = event.data?.meta;
+        let diff = diffStatsFromMeta(meta);
+        if (!diff && meta?.operation === 'create' && tool?.writeCreateStats) {
+          diff = { ...tool.writeCreateStats };
+        }
+        if (diff) {
+          patch.diff = diff;
+          changed = true;
+        }
+      }
+      if (changed) this.updateStep(record, stepId, patch);
     }
   }
 

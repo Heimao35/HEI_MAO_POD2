@@ -14,6 +14,7 @@ function jsonRequest(method, body, path = '/api/dsh-device-bridge/console/test')
 function makeBridge() {
   const calls = [];
   let paired = false;
+  let testActive = false;
   const bridge = {
     closed: false,
     admin: {
@@ -21,7 +22,23 @@ function makeBridge() {
         device: { paired, status: paired ? 'connected' : 'unpaired' },
         pcName: 'Test PC',
         network: { discoveryPort: 47320, addresses: ['192.168.1.10'] },
+        test: { active: testActive },
       }),
+    },
+    startDeviceTest() {
+      calls.push({ action: 'test' });
+      if (!paired) {
+        const error = new Error('设备未连接');
+        error.code = 'not_connected';
+        throw error;
+      }
+      testActive = true;
+      return bridge.admin.state();
+    },
+    stopDeviceTest() {
+      calls.push({ action: 'testStop' });
+      testActive = false;
+      return bridge.admin.state();
     },
     async searchDevices(options) {
       calls.push({ action: 'discover', options });
@@ -94,6 +111,23 @@ test('console routes mirror the admin API and validate requests', async () => {
   response = await handleConsoleRequest(bridge, 'revoke', jsonRequest('POST'));
   assert.equal(response.status, 200);
   assert.ok(calls.some((call) => call.action === 'revoke'));
+
+  response = await handleConsoleRequest(bridge, 'test', jsonRequest('GET'));
+  assert.equal(response.status, 405);
+  response = await handleConsoleRequest(bridge, 'test', jsonRequest('POST', {}));
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).error, 'not_connected');
+
+  await handleConsoleRequest(bridge, 'pair', jsonRequest('POST', { deviceId: 'device-1' }));
+  response = await handleConsoleRequest(bridge, 'test', jsonRequest('POST', {}));
+  assert.equal(response.status, 202);
+  assert.equal((await response.json()).test.active, true);
+  response = await handleConsoleRequest(bridge, 'testStop', jsonRequest('POST', {}));
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).test.active, false);
+  assert.ok(calls.some((call) => call.action === 'test'));
+  assert.ok(calls.some((call) => call.action === 'testStop'));
+  assert.equal((await handleConsoleRequest(bridge, 'testStop', jsonRequest('GET'))).status, 405);
 
   response = await handleConsoleRequest(bridge, 'discover', jsonRequest('POST', 'x'.repeat(9_000)));
   assert.equal(response.status, 413);

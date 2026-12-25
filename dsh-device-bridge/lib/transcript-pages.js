@@ -135,6 +135,7 @@ export function buildTranscriptPages({ prompts = [], steps = [], finalAnswer = n
       page: index,
     };
     if (detail) item.detail = detail;
+    if (step.diff) item.diff = { added: step.diff.added, removed: step.diff.removed };
     target.items.push(item);
     target.stepCount += 1;
     target.textBytes += detailBytes;

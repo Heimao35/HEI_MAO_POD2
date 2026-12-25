@@ -9,6 +9,8 @@ export const CONSOLE_ROUTES = Object.freeze([
   { action: 'pair', path: '/api/dsh-device-bridge/console/pair', methods: ['POST'] },
   { action: 'unpair', path: '/api/dsh-device-bridge/console/unpair', methods: ['POST'] },
   { action: 'revoke', path: '/api/dsh-device-bridge/console/revoke', methods: ['POST'] },
+  { action: 'test', path: '/api/dsh-device-bridge/console/test', methods: ['POST'] },
+  { action: 'testStop', path: '/api/dsh-device-bridge/console/testStop', methods: ['POST'] },
 ]);
 
 function jsonResponse(value, status = 200) {
@@ -138,6 +140,26 @@ export async function handleConsoleRequest(bridge, action, request) {
     try {
       bridge.revokeDevice();
       return jsonResponse(bridge.admin.state());
+    } catch (error) {
+      return bridgeErrorResponse(error);
+    }
+  }
+
+  if (action === 'test') {
+    const body = await readJson(request, { allowEmpty: true });
+    if (!body.ok) return body.response;
+    try {
+      return jsonResponse(bridge.startDeviceTest(), 202);
+    } catch (error) {
+      return bridgeErrorResponse(error);
+    }
+  }
+
+  if (action === 'testStop') {
+    const body = await readJson(request, { allowEmpty: true });
+    if (!body.ok) return body.response;
+    try {
+      return jsonResponse(bridge.stopDeviceTest());
     } catch (error) {
       return bridgeErrorResponse(error);
     }

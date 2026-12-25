@@ -57,6 +57,10 @@ export class DeviceClient {
     this.connectedHost = null;
     this.connectedPort = null;
     this.lastSeenAt = 0;
+    // Features are advertised by the device in a successful pair_result or
+    // auth_result. They describe optional extensions implemented on top of the
+    // current protocol version and are renegotiated on every connection.
+    this.features = new Set();
 
     this.connectTimer = null;
     this.handshakeTimer = null;
@@ -68,6 +72,11 @@ export class DeviceClient {
 
   isConnected() {
     return Boolean(this.opened && this.authenticated && this.connected && this.socket && !this.socket.destroyed);
+  }
+
+  /** True when the connected device's handshake advertised an optional feature. */
+  supports(feature) {
+    return typeof feature === 'string' && this.features.has(feature);
   }
 
   /**
@@ -96,6 +105,7 @@ export class DeviceClient {
     this.authenticated = false;
     this.opened = false;
     this.lastSeenAt = Date.now();
+    this.features = new Set();
     this.parser = new FrameParser();
 
     const connectWaiter = Promise.withResolvers();
@@ -181,6 +191,10 @@ export class DeviceClient {
     }
     this.authenticated = true;
     this.opened = true;
+    const advertised = Array.isArray(result?.features) ? result.features : [];
+    this.features = new Set(advertised.filter((feature) => (
+      typeof feature === 'string' && feature.length > 0 && feature.length <= 64
+    )));
     this.startHeartbeat();
     return result;
   }
@@ -340,6 +354,10 @@ export class DeviceClient {
     }
     if (message.type === 'approval') {
       this.callHook('onApproval', message);
+      return;
+    }
+    if (message.type === 'question_answer') {
+      this.callHook('onQuestionAnswer', message);
       return;
     }
     if (message.type === 'stop') {
