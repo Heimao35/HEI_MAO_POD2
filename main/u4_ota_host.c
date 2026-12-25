@@ -108,6 +108,12 @@ static void link_close(u4_link_t *l)
         l->slot_inited = false;
     }
     if (l->card) {
+        /* sdmmc_card_init(ALLOC_ALIGNED_BUF) 的 512B DMA 对齐缓冲不由
+         * card 结构释放，必须显式回收，否则每次 OTA 打开/重试都会泄漏。 */
+        if (l->card->host.dma_aligned_buffer) {
+            heap_caps_free(l->card->host.dma_aligned_buffer);
+            l->card->host.dma_aligned_buffer = NULL;
+        }
         heap_caps_free(l->card);
         l->card = NULL;
     }

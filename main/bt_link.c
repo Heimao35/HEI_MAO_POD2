@@ -696,6 +696,32 @@ static void rx_poll(void)
 
 /* ============================ 链路初始化 ============================ */
 
+/* 释放 slot1 的 SDIO 资源。注意 sdmmc_card_init() 在
+ * SDMMC_HOST_FLAG_ALLOC_ALIGNED_BUF 下会为 card->host.dma_aligned_buffer
+ * 分配 512B 内部 DMA 缓冲；该缓冲既不会随 sdmmc_host_deinit_slot() 释放，
+ * 也不会在释放 card 结构时自动回收。若不显式释放，每次链路关闭或打开
+ * 失败重试都会永久泄漏 512B 内部 DMA 内存，长时间运行后导致 SD 卡读取
+ * 与 U4 SDIO 同时因 sdmmc_allocate_aligned_buf/读缓冲 NO_MEM 而失效。 */
+static void sdio_release_resources(void)
+{
+    if (s_essl) {
+        essl_sdio_deinit_dev(s_essl);
+        s_essl = NULL;
+    }
+    if (s_slot_inited) {
+        sdmmc_host_deinit_slot(SDMMC_HOST_SLOT_1);
+        s_slot_inited = false;
+    }
+    if (s_card) {
+        if (s_card->host.dma_aligned_buffer) {
+            heap_caps_free(s_card->host.dma_aligned_buffer);
+            s_card->host.dma_aligned_buffer = NULL;
+        }
+        heap_caps_free(s_card);
+        s_card = NULL;
+    }
+}
+
 static void link_close(void)
 {
     atomic_store(&s_ready, false);
@@ -723,18 +749,7 @@ static void link_close(void)
     s_send_failures = 0;
     s_reg_failures = 0;
 
-    if (s_essl) {
-        essl_sdio_deinit_dev(s_essl);
-        s_essl = NULL;
-    }
-    if (s_slot_inited) {
-        sdmmc_host_deinit_slot(SDMMC_HOST_SLOT_1);
-        s_slot_inited = false;
-    }
-    if (s_card) {
-        heap_caps_free(s_card);
-        s_card = NULL;
-    }
+    sdio_release_resources();
 }
 
 /**
@@ -791,8 +806,13 @@ static esp_err_t link_open(void)
         ESP_LOGI(TAG, "SDIO host on slot1: CLK=18 CMD=19 D0..D3=14..17, 20 MHz 4-bit");
     }
 
+    /* 任何一步失败都完整回滚 slot/card/DMA 缓冲，下一次重试从干净的
+     * SDMMC 状态重新初始化，避免残留 card->host.dma_aligned_buffer。 */
     err = sdmmc_card_init(&s_host, s_card);
-    if (err != ESP_OK) return err;
+    if (err != ESP_OK) {
+        sdio_release_resources();
+        return err;
+    }
 
     essl_sdio_config_t config = {
         .card = s_card,
@@ -800,11 +820,15 @@ static esp_err_t link_open(void)
     };
     essl_handle_t handle = NULL;
     err = essl_sdio_init_dev(&handle, &config);
-    if (err != ESP_OK) return err;
+    if (err != ESP_OK) {
+        sdio_release_resources();
+        return err;
+    }
 
     err = essl_init(handle, 1000);
     if (err != ESP_OK) {
         essl_sdio_deinit_dev(handle);
+        sdio_release_resources();
         return err;
     }
 
