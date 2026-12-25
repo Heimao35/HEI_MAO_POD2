@@ -143,7 +143,8 @@ static void gesture_released_cb(lv_event_t *e)
     /* DSH 权限审批/配对确认弹窗为顶层模态层，打开期间同样拦截全局手势，
      * 避免边缘模式栏/声光栏或下拉设置意外穿透到遮罩后面。 */
     if (ui_dsh_monitor_is_approval_visible() ||
-        ui_dsh_monitor_is_pair_request_visible()) return;
+        ui_dsh_monitor_is_pair_request_visible() ||
+        ui_dsh_monitor_is_question_visible()) return;
     /* 子页滚轮/开关独占触摸，不让边缘/底部滑动穿透到原设置页或播放器。
      * 姿态感应子页没有滚轮，但同样必须独占，否则在返回动画途中从底部
      * 上滑会把下层的设置主页收起，留下一个悬空的子页。蓝牙子页含可

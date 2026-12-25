@@ -63,6 +63,16 @@ static const char *TAG = "dsh_monitor";
 #define DSH_STEP_ID_MAX       96U
 #define DSH_STEP_LABEL_MAX    48U
 #define DSH_STEP_DETAIL_MAX   200U
+#define DSH_Q_MAX_QUESTIONS   8U
+#define DSH_Q_MAX_OPTIONS     16U
+#define DSH_Q_PROMPT_MAX_BYTES 6000U
+#define DSH_Q_HEADER_MAX      160U
+#define DSH_Q_TEXT_MAX        1000U
+#define DSH_Q_DETAIL_MAX      2000U
+#define DSH_Q_OPT_LABEL_MAX   240U
+#define DSH_Q_OPT_DESC_MAX    600U
+#define DSH_Q_POOL_MAX        8192U
+#define DSH_Q_OFF_NONE        0xFFFFU
 #define DSH_PAGE_SLOTS        2U
 #define DSH_PAGE_MAX_STEPS    128U
 #define DSH_PAGE_MAX_ITEMS    160U
@@ -128,7 +138,10 @@ enum {
 typedef struct {
     uint8_t kind;
     uint8_t role_or_state; /* text: role；step: DSH_STEP_* */
+    bool has_diff;         /* step：成功编辑/写入的增删行数 */
     bool ui_dirty;         /* 增量 upsert_step 尚未同步到 UI */
+    uint32_t diff_added;
+    uint32_t diff_removed;
     int32_t page;
     uint16_t text_off;     /* text item 在页 pool 的偏移 */
     uint16_t text_len;
@@ -153,6 +166,37 @@ typedef struct {
 } dsh_page_slot_t;
 
 typedef struct {
+    uint16_t label_off; /* 页内文本池偏移 */
+    uint16_t desc_off;  /* DSH_Q_OFF_NONE 表示无说明 */
+} dsh_q_option_t;
+
+typedef struct {
+    char id[DSH_STEP_ID_MAX + 1];
+    uint16_t header_off;
+    uint16_t text_off;
+    uint16_t detail_off;
+    bool multi_select;
+    uint8_t option_count;
+    dsh_q_option_t options[DSH_Q_MAX_OPTIONS];
+} dsh_question_entry_t;
+
+typedef struct {
+    bool active;
+    bool answer_pending; /* 已发出 question_answer，等待 close/error */
+    char id[DSH_STEP_ID_MAX + 1];
+    uint8_t question_count;
+    dsh_question_entry_t questions[DSH_Q_MAX_QUESTIONS];
+    uint16_t pool_len;
+    char pool[DSH_Q_POOL_MAX];
+} dsh_question_data_t;
+
+typedef struct {
+    char id[DSH_STEP_ID_MAX + 1];
+    uint8_t question_count;
+    uint16_t selected_masks[DSH_Q_MAX_QUESTIONS];
+} dsh_qans_msg_t;
+
+typedef struct {
     char id[DSH_AP_ID_MAX + 1];
     char tool[DSH_AP_TOOL_MAX + 1];
     char text[DSH_AP_TEXT_MAX + 1];
@@ -174,6 +218,7 @@ typedef struct {
     bool approval_active;
     bool approval_decision_sent;
     dsh_approval_data_t approval;
+    dsh_question_data_t question;
 } dsh_model_t;
 
 enum {
@@ -239,16 +284,25 @@ static TaskHandle_t s_task;
 static QueueHandle_t s_evt_q;
 static QueueHandle_t s_action_q;
 static QueueHandle_t s_view_q;
+static QueueHandle_t s_qans_q;
 static dsh_model_t *s_model;
+static dsh_question_data_t *s_question_scratch;
 static dsh_conn_t *s_conns;
 static dsh_tx_slot_t *s_tx_slots;
 static dsh_evt_slot_t *s_evt_slots;
 /* UI 页面快照组装用的固定 PSRAM 条目数组（最多 2 页 ×160 项）。 */
 static ui_dsh_page_item_t *s_ui_page_items;
+/* 传给问答弹窗的临时视图（仅在 LVGL 锁内构造/调用，最多 8 题 ×16 选项）。 */
+static ui_dsh_question_t *s_ui_q_views;
+static ui_dsh_option_t *s_ui_q_options;
 static bool s_ui_reset_pending = true;
 static bool s_ui_view_dirty = true;
 static bool s_ui_pages_dirty = true;
 static bool s_ui_hint_dirty = true;
+static uint32_t s_question_model_rev;
+static bool s_question_retry_ui;
+static bool s_applied_q_shown;
+static uint32_t s_applied_q_rev;
 
 /* UI 回调 -> worker 的轻量事件（滚动请求页/跟随状态变化）。 */
 typedef struct {
@@ -464,6 +518,9 @@ typedef struct {
     char label[DSH_STEP_LABEL_MAX + 1];
     char detail[DSH_STEP_DETAIL_MAX + 1];
     uint8_t state;
+    bool has_diff;
+    uint32_t diff_added;
+    uint32_t diff_removed;
     uint32_t duration_ms;
     int32_t page;
 } dsh_parsed_step_t;
@@ -502,6 +559,136 @@ static bool parse_step_obj(const cJSON *obj, dsh_parsed_step_t *out)
         if (dlen > DSH_STEP_DETAIL_MAX) return false;
         memcpy(out->detail, detail->valuestring, dlen);
         out->detail[dlen] = '\0';
+    }
+    const cJSON *diff = cJSON_GetObjectItemCaseSensitive(obj, "diff");
+    if (diff && !cJSON_IsNull(diff)) {
+        if (!cJSON_IsObject(diff)) return false;
+        if (!json_get_nonneg_u32(diff, "added", &out->diff_added) ||
+            !json_get_nonneg_u32(diff, "removed", &out->diff_removed))
+            return false;
+        out->has_diff = true;
+    }
+    return true;
+}
+
+/* ---- 设备选项问答解析（可选扩展 user-question-options） ---- */
+static const char *q_pool_str(const dsh_question_data_t *q, uint16_t off)
+{
+    if (!q || off == DSH_Q_OFF_NONE || off >= q->pool_len) return NULL;
+    return q->pool + off;
+}
+
+static bool q_pool_add(dsh_question_data_t *q, const char *s, uint16_t *off_out,
+                       size_t *raw_bytes)
+{
+    if (!s || !s[0]) {
+        if (off_out) *off_out = DSH_Q_OFF_NONE;
+        return true;
+    }
+    size_t len = strlen(s);
+    if (*raw_bytes + len > DSH_Q_PROMPT_MAX_BYTES) return false;
+    if ((size_t)q->pool_len + len + 1U > sizeof(q->pool)) return false;
+    if (off_out) *off_out = q->pool_len;
+    memcpy(q->pool + q->pool_len, s, len);
+    q->pool[q->pool_len + len] = '\0';
+    q->pool_len = (uint16_t)(q->pool_len + len + 1U);
+    *raw_bytes += len;
+    return true;
+}
+
+/* 读取可选/必需 JSON 字符串指针，不复制到栈缓冲，避免大段问题文本占用
+ * dsh worker 的 6 KiB 栈。空字符串按缺省处理。 */
+static bool json_get_str_ptr(const cJSON *obj, const char *key, bool required,
+                             size_t max_len, const char **out)
+{
+    if (out) *out = NULL;
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (!item || cJSON_IsNull(item)) return !required;
+    if (!cJSON_IsString(item) || !item->valuestring) return false;
+    size_t len = strlen(item->valuestring);
+    if (len > max_len) return false;
+    if (len > 0 && out) *out = item->valuestring;
+    if (required && len == 0) return false;
+    return true;
+}
+
+static bool parse_question_obj(const cJSON *obj, dsh_question_data_t *out)
+{
+    if (!cJSON_IsObject(obj) || !out) return false;
+    memset(out, 0, sizeof(*out));
+    size_t raw_bytes = 0;
+    if (!json_get_string(obj, "id", out->id, sizeof(out->id),
+                         DSH_STEP_ID_MAX, true) ||
+        !out->id[0])
+        return false;
+    const cJSON *questions = cJSON_GetObjectItemCaseSensitive(obj, "questions");
+    if (!questions || !cJSON_IsArray(questions)) return false;
+    int qcount = cJSON_GetArraySize(questions);
+    if (qcount < 1 || qcount > (int)DSH_Q_MAX_QUESTIONS) return false;
+    out->question_count = (uint8_t)qcount;
+
+    const cJSON *qel = NULL;
+    int qi = 0;
+    cJSON_ArrayForEach(qel, questions) {
+        if (!cJSON_IsObject(qel)) return false;
+        dsh_question_entry_t *entry = &out->questions[qi];
+        memset(entry, 0, sizeof(*entry));
+        entry->header_off = DSH_Q_OFF_NONE;
+        entry->text_off = DSH_Q_OFF_NONE;
+        entry->detail_off = DSH_Q_OFF_NONE;
+        if (!json_get_string(qel, "id", entry->id, sizeof(entry->id),
+                             DSH_STEP_ID_MAX, true) ||
+            !entry->id[0])
+            return false;
+        for (int k = 0; k < qi; ++k) {
+            if (strcmp(out->questions[k].id, entry->id) == 0) return false;
+        }
+        const char *header = NULL;
+        const char *text = NULL;
+        const char *detail = NULL;
+        if (!json_get_str_ptr(qel, "header", false, DSH_Q_HEADER_MAX, &header) ||
+            !json_get_str_ptr(qel, "question", true, DSH_Q_TEXT_MAX, &text) ||
+            !json_get_str_ptr(qel, "detail", false, DSH_Q_DETAIL_MAX, &detail))
+            return false;
+        const cJSON *multi = cJSON_GetObjectItemCaseSensitive(qel, "multiSelect");
+        if (multi && !cJSON_IsNull(multi)) {
+            if (!cJSON_IsBool(multi)) return false;
+            entry->multi_select = cJSON_IsTrue(multi);
+        }
+        if (!q_pool_add(out, header, &entry->header_off, &raw_bytes) ||
+            !q_pool_add(out, text, &entry->text_off, &raw_bytes) ||
+            !q_pool_add(out, detail, &entry->detail_off, &raw_bytes))
+            return false;
+
+        const cJSON *options = cJSON_GetObjectItemCaseSensitive(qel, "options");
+        if (!options || !cJSON_IsArray(options)) return false;
+        int ocount = cJSON_GetArraySize(options);
+        if (ocount < 1 || ocount > (int)DSH_Q_MAX_OPTIONS) return false;
+        entry->option_count = (uint8_t)ocount;
+        const cJSON *oel = NULL;
+        int oi = 0;
+        cJSON_ArrayForEach(oel, options) {
+            if (!cJSON_IsObject(oel)) return false;
+            dsh_q_option_t *opt = &entry->options[oi];
+            opt->label_off = DSH_Q_OFF_NONE;
+            opt->desc_off = DSH_Q_OFF_NONE;
+            const char *label = NULL;
+            const char *desc = NULL;
+            if (!json_get_str_ptr(oel, "label", true, DSH_Q_OPT_LABEL_MAX,
+                                  &label) ||
+                !json_get_str_ptr(oel, "description", false,
+                                  DSH_Q_OPT_DESC_MAX, &desc))
+                return false;
+            for (int k = 0; k < oi; ++k) {
+                const char *prev = q_pool_str(out, entry->options[k].label_off);
+                if (prev && strcmp(prev, label) == 0) return false;
+            }
+            if (!q_pool_add(out, label, &opt->label_off, &raw_bytes) ||
+                !q_pool_add(out, desc, &opt->desc_off, &raw_bytes))
+                return false;
+            oi++;
+        }
+        qi++;
     }
     return true;
 }
@@ -686,6 +873,23 @@ static void dsh_ui_view_cb(ui_dsh_view_event_t event, int32_t value)
     (void)xQueueSend(s_view_q, &msg, 0);
 }
 
+/* UI 问答提交回调（LVGL 任务上下文）：只复制到 worker 队列，不阻塞。 */
+static void dsh_ui_question_answer_cb(const char *prompt_id,
+                                      const uint16_t *selected_masks,
+                                      size_t question_count)
+{
+    if (!s_qans_q || !prompt_id || !selected_masks || question_count == 0U ||
+        question_count > DSH_Q_MAX_QUESTIONS)
+        return;
+    dsh_qans_msg_t msg;
+    memset(&msg, 0, sizeof(msg));
+    snprintf(msg.id, sizeof(msg.id), "%s", prompt_id);
+    msg.question_count = (uint8_t)question_count;
+    for (size_t i = 0; i < question_count; ++i)
+        msg.selected_masks[i] = selected_masks[i];
+    (void)xQueueSend(s_qans_q, &msg, 0);
+}
+
 /* ============================ 页面缓存/传输辅助 ============================ */
 
 static void page_slot_clear(dsh_page_slot_t *slot)
@@ -746,6 +950,8 @@ static void dsh_clear_model(void)
     page_cancel_transfer(false);
     s_following_latest = true;
     s_newest_indicator = false;
+    s_question_model_rev++;
+    s_question_retry_ui = false;
     s_ui_reset_pending = true;
     s_ui_view_dirty = true;
     s_ui_pages_dirty = true;
@@ -900,6 +1106,21 @@ static bool send_error_json(uint8_t conn_id, const char *code,
     return ok;
 }
 
+/* 在成功握手结果中声明设备支持的可选协议能力。 */
+static void add_device_features(cJSON *root)
+{
+    if (!root) return;
+    cJSON *features = cJSON_CreateArray();
+    if (!features) return;
+    cJSON *item = cJSON_CreateString("user-question-options");
+    if (!item) {
+        cJSON_Delete(features);
+        return;
+    }
+    cJSON_AddItemToArray(features, item);
+    cJSON_AddItemToObject(root, "features", features);
+}
+
 static bool pair_result_send(uint8_t conn_id, bool ok, const char *reason,
                              bool close_after)
 {
@@ -914,6 +1135,7 @@ static bool pair_result_send(uint8_t conn_id, bool ok, const char *reason,
     if (ok) {
         cJSON_AddStringToObject(root, "deviceId", s_device_id);
         cJSON_AddStringToObject(root, "deviceName", s_device_name);
+        add_device_features(root);
     } else if (reason) {
         cJSON_AddStringToObject(root, "reason", reason);
     }
@@ -933,6 +1155,7 @@ static void auth_result_send(uint8_t conn_id, bool ok, const char *reason,
     cJSON_AddNumberToObject(root, "v", DSH_PROTOCOL_VERSION);
     cJSON_AddStringToObject(root, "type", "auth_result");
     cJSON_AddBoolToObject(root, "ok", ok);
+    if (ok) add_device_features(root);
     if (!ok && reason) cJSON_AddStringToObject(root, "reason", reason);
     if (!dsh_send_json(conn_id, root, close_after) && close_after)
         conn_close_local(conn_id, true);
@@ -1310,6 +1533,7 @@ static void handle_reset_msg(uint8_t conn_id, const cJSON *root)
     bool has_binding = false;
     bool running = false;
     bool approval_active = false;
+    bool question_active = false;
     dsh_approval_data_t *approval = NULL;
     dsh_approval_data_t *tmp_ap = NULL;
     bool has_turn = false;
@@ -1364,6 +1588,17 @@ static void handle_reset_msg(uint8_t conn_id, const cJSON *root)
     }
     running = strcmp(run_state, "running") == 0;
 
+    const cJSON *qo = cJSON_GetObjectItemCaseSensitive(root, "question");
+    if (qo && !cJSON_IsNull(qo)) {
+        if (!s_question_scratch ||
+            !parse_question_obj(qo, s_question_scratch)) {
+            (void)send_error_json(conn_id, "invalid_message",
+                                  "invalid question", false);
+            return;
+        }
+        question_active = true;
+    }
+
     const cJSON *ap = cJSON_GetObjectItemCaseSensitive(root, "approval");
     if (ap && !cJSON_IsNull(ap)) {
         tmp_ap = psram_malloc(sizeof(*tmp_ap));
@@ -1375,6 +1610,13 @@ static void handle_reset_msg(uint8_t conn_id, const cJSON *root)
         }
         approval = tmp_ap;
         approval_active = true;
+    }
+    if (approval_active && question_active) {
+        if (tmp_ap) psram_free(tmp_ap);
+        (void)send_error_json(conn_id, "invalid_message",
+                              "approval and question cannot both be active",
+                              false);
+        return;
     }
 
     /* reset 是当前轮的完整重建：清空两页缓存、正在接收的页、旧审批与
@@ -1395,6 +1637,13 @@ static void handle_reset_msg(uint8_t conn_id, const cJSON *root)
         memcpy(&s_model->approval, approval, sizeof(*approval));
     }
     if (tmp_ap) psram_free(tmp_ap);
+    if (question_active && s_question_scratch) {
+        memcpy(&s_model->question, s_question_scratch,
+               sizeof(s_model->question));
+        s_model->question.active = true;
+        s_model->question.answer_pending = false;
+    }
+    s_question_model_rev++;
     s_stop_pending = false;
     s_stop_ack_until_us = 0;
     dsh_conn_t *c = conn_by_id(conn_id);
@@ -1435,6 +1684,9 @@ static void page_apply_step_update(const dsh_parsed_step_t *ps, int64_t now)
             memcpy(it->detail, ps->detail, strlen(ps->detail) + 1);
             it->role_or_state = ps->state;
             it->duration_ms = ps->duration_ms;
+            it->has_diff = ps->has_diff;
+            it->diff_added = ps->diff_added;
+            it->diff_removed = ps->diff_removed;
             if (ps->state == DSH_STEP_RUNNING)
                 it->anchor_us = now - (int64_t)ps->duration_ms * 1000LL;
             else
@@ -1466,6 +1718,9 @@ static void page_apply_step_update(const dsh_parsed_step_t *ps, int64_t now)
     memset(it, 0, sizeof(*it));
     it->kind = DSH_PITEM_STEP;
     it->role_or_state = ps->state;
+    it->has_diff = ps->has_diff;
+    it->diff_added = ps->diff_added;
+    it->diff_removed = ps->diff_removed;
     it->page = ps->page;
     it->duration_ms = ps->duration_ms;
     if (ps->state == DSH_STEP_RUNNING)
@@ -1548,6 +1803,12 @@ static void handle_update_msg(uint8_t conn_id, const cJSON *root)
             psram_free(tmp);
             s_model->approval_active = true;
             s_model->approval_decision_sent = false;
+            /* 审批与设备问答共用提示队列：打开审批时关闭旧问答。 */
+            if (s_model->question.active) {
+                s_model->question.active = false;
+                s_model->question.answer_pending = false;
+                s_question_model_rev++;
+            }
         } else if (strcmp(name, "close_approval") == 0) {
             char id[DSH_AP_ID_MAX + 1];
             if (!json_get_string(op, "id", id, sizeof(id),
@@ -1560,6 +1821,36 @@ static void handle_update_msg(uint8_t conn_id, const cJSON *root)
                 strcmp(id, s_model->approval.id) == 0) {
                 s_model->approval_active = false;
                 s_model->approval_decision_sent = false;
+            }
+        } else if (strcmp(name, "open_question") == 0) {
+            const cJSON *qo = cJSON_GetObjectItemCaseSensitive(op, "question");
+            if (!s_question_scratch ||
+                !parse_question_obj(qo, s_question_scratch)) {
+                (void)send_error_json(conn_id, "invalid_message",
+                                      "invalid question", false);
+                return;
+            }
+            memcpy(&s_model->question, s_question_scratch,
+                   sizeof(s_model->question));
+            s_model->question.active = true;
+            s_model->question.answer_pending = false;
+            /* 与审批共用提示队列：打开问答时关闭旧审批。 */
+            s_model->approval_active = false;
+            s_model->approval_decision_sent = false;
+            s_question_model_rev++;
+        } else if (strcmp(name, "close_question") == 0) {
+            char id[DSH_STEP_ID_MAX + 1];
+            if (!json_get_string(op, "id", id, sizeof(id),
+                                 DSH_STEP_ID_MAX, true) || !id[0]) {
+                (void)send_error_json(conn_id, "invalid_message",
+                                      "invalid question id", false);
+                return;
+            }
+            if (s_model->question.active &&
+                strcmp(id, s_model->question.id) == 0) {
+                s_model->question.active = false;
+                s_model->question.answer_pending = false;
+                s_question_model_rev++;
             }
         } else {
             /* remove_step/set_omitted_steps/upsert_item 等旧 op 按未知忽略。 */
@@ -1809,6 +2100,9 @@ static void handle_page_items(uint8_t conn_id, const cJSON *root)
             memset(it, 0, sizeof(*it));
             it->kind = DSH_PITEM_STEP;
             it->role_or_state = ps.state;
+            it->has_diff = ps.has_diff;
+            it->diff_added = ps.diff_added;
+            it->diff_removed = ps.diff_removed;
             it->page = ps.page;
             it->duration_ms = ps.duration_ms;
             if (ps.state == DSH_STEP_RUNNING)
@@ -1922,7 +2216,105 @@ static void handle_pc_error_msg(const cJSON *root)
             s_ui_dirty = true;
         }
     }
+    if (s_model && s_model->question.active) {
+        if (strcmp(code, "stale_question") == 0) {
+            /* 问答已过期/关闭：移除弹窗，等待下一次 open/reset。 */
+            s_model->question.active = false;
+            s_model->question.answer_pending = false;
+            s_question_retry_ui = false;
+            s_question_model_rev++;
+            s_ui_dirty = true;
+        } else if (strcmp(code, "invalid_question_answer") == 0 ||
+                   strcmp(code, "invalid_question") == 0) {
+            /* 答案批次被拒绝但问答仍有效：允许用户在弹窗内修正重试。 */
+            s_model->question.answer_pending = false;
+            s_question_retry_ui = true;
+            s_ui_dirty = true;
+        }
+    }
     ESP_LOGW(TAG, "DSH PC error: %s", code[0] ? code : "(unknown)");
+}
+
+/* 处理设备弹窗提交的完整答案批次：校验位图后发送 question_answer。 */
+static void handle_question_answer_msg(const dsh_qans_msg_t *msg)
+{
+    if (!msg || !s_model || s_active_conn < 0 ||
+        !conn_is_active((uint8_t)s_active_conn))
+        return;
+    dsh_question_data_t *q = &s_model->question;
+    if (!q->active || q->answer_pending) return;
+    if (strcmp(msg->id, q->id) != 0) return;
+    if (msg->question_count != q->question_count) return;
+
+    for (uint8_t i = 0; i < q->question_count; ++i) {
+        const dsh_question_entry_t *entry = &q->questions[i];
+        uint16_t mask = msg->selected_masks[i];
+        uint16_t allowed = entry->option_count >= 16U
+                               ? 0xFFFFU
+                               : (uint16_t)((1U << entry->option_count) - 1U);
+        if (mask & (uint16_t)~allowed) {
+            ESP_LOGW(TAG, "DSH question answer invalid mask (q%u)", i);
+            s_question_retry_ui = true;
+            s_ui_dirty = true;
+            return;
+        }
+        if (!entry->multi_select) {
+            uint8_t bits = 0;
+            for (uint16_t m = mask; m; m &= (uint16_t)(m - 1U)) bits++;
+            if (bits > 1U) {
+                ESP_LOGW(TAG, "DSH single-select answer has multiple bits");
+                s_question_retry_ui = true;
+                s_ui_dirty = true;
+                return;
+            }
+        }
+    }
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON *answers = root ? cJSON_CreateArray() : NULL;
+    if (!root || !answers) {
+        if (root) cJSON_Delete(root);
+        s_question_retry_ui = true;
+        s_ui_dirty = true;
+        return;
+    }
+    cJSON_AddNumberToObject(root, "v", DSH_PROTOCOL_VERSION);
+    cJSON_AddStringToObject(root, "type", "question_answer");
+    cJSON_AddStringToObject(root, "id", q->id);
+    for (uint8_t i = 0; i < q->question_count; ++i) {
+        const dsh_question_entry_t *entry = &q->questions[i];
+        cJSON *ans = cJSON_CreateObject();
+        cJSON *sel = cJSON_CreateArray();
+        if (!ans || !sel) {
+            if (ans) cJSON_Delete(ans);
+            if (sel) cJSON_Delete(sel);
+            cJSON_Delete(root);
+            s_question_retry_ui = true;
+            s_ui_dirty = true;
+            return;
+        }
+        cJSON_AddStringToObject(ans, "id", entry->id);
+        uint16_t mask = msg->selected_masks[i];
+        for (uint8_t oi = 0; oi < entry->option_count; ++oi) {
+            if (!(mask & (uint16_t)(1U << oi))) continue;
+            const char *label = q_pool_str(q, entry->options[oi].label_off);
+            if (label) cJSON_AddItemToArray(sel, cJSON_CreateString(label));
+        }
+        cJSON_AddItemToObject(ans, "selected", sel);
+        cJSON_AddItemToArray(answers, ans);
+    }
+    cJSON_AddItemToObject(root, "answers", answers);
+    bool sent = dsh_send_json((uint8_t)s_active_conn, root, false);
+    if (sent) {
+        q->answer_pending = true;
+        ESP_LOGI(TAG, "DSH question_answer sent (questions=%u)",
+                 (unsigned)q->question_count);
+    } else {
+        ESP_LOGW(TAG, "DSH question_answer send failed");
+        q->answer_pending = false;
+        s_question_retry_ui = true;
+        s_ui_dirty = true;
+    }
 }
 
 static void handle_ack_msg(uint8_t conn_id, const cJSON *root)
@@ -2415,6 +2807,40 @@ static void compute_ui(char *title, size_t title_size, char *status,
     *stop_visible = s_model->running;
 }
 
+/* 将后端问答对象映射成 UI 视图（指针指向模型固定文本池，仅在锁内调用）。 */
+static bool fill_question_views(const dsh_question_data_t *q, size_t *out_count)
+{
+    if (!q || !s_ui_q_views || !s_ui_q_options || !out_count) return false;
+    size_t qn = q->question_count;
+    if (qn == 0U) return false;
+    if (qn > DSH_Q_MAX_QUESTIONS) qn = DSH_Q_MAX_QUESTIONS;
+    size_t opt_pos = 0;
+    const size_t max_opts = (size_t)DSH_Q_MAX_QUESTIONS * DSH_Q_MAX_OPTIONS;
+    for (size_t i = 0; i < qn; ++i) {
+        const dsh_question_entry_t *entry = &q->questions[i];
+        uint8_t oc = entry->option_count;
+        if (oc > DSH_Q_MAX_OPTIONS) oc = DSH_Q_MAX_OPTIONS;
+        if (opt_pos + oc > max_opts) return false;
+        ui_dsh_question_t *qv = &s_ui_q_views[i];
+        qv->header = q_pool_str(q, entry->header_off);
+        const char *text = q_pool_str(q, entry->text_off);
+        qv->question = text ? text : "";
+        qv->detail = q_pool_str(q, entry->detail_off);
+        qv->multi_select = entry->multi_select;
+        qv->options = &s_ui_q_options[opt_pos];
+        qv->option_count = oc;
+        for (uint8_t oi = 0; oi < oc; ++oi) {
+            ui_dsh_option_t *ov = &s_ui_q_options[opt_pos++];
+            const char *label =
+                q_pool_str(q, entry->options[oi].label_off);
+            ov->label = label ? label : "";
+            ov->description = q_pool_str(q, entry->options[oi].desc_off);
+        }
+    }
+    *out_count = qn;
+    return true;
+}
+
 static void apply_ui(void)
 {
     if (!s_ui_dirty && !s_ui_reset_pending && !s_ui_view_dirty &&
@@ -2481,6 +2907,9 @@ static void apply_ui(void)
                     } else {
                         dst->kind = UI_DSH_PAGE_ITEM_STEP;
                         dst->state = src->role_or_state;
+                        dst->has_diff = src->has_diff;
+                        dst->diff_added = src->diff_added;
+                        dst->diff_removed = src->diff_removed;
                         dst->duration_ms = page_item_elapsed_ms(src, now);
                         dst->page = src->page;
                         dst->id = src->id;
@@ -2521,6 +2950,9 @@ static void apply_ui(void)
                     .label = it->label,
                     .detail = it->detail[0] ? it->detail : NULL,
                     .state = (ui_dsh_step_state_t)it->role_or_state,
+                    .has_diff = it->has_diff,
+                    .diff_added = it->diff_added,
+                    .diff_removed = it->diff_removed,
                     .duration_ms = page_item_elapsed_ms(it, now),
                     .page = slot->page_index,
                 };
@@ -2563,8 +2995,36 @@ static void apply_ui(void)
         s_applied_pair_ip[0] = '\0';
     }
 
-    /* 权限审批弹窗：只在已认证活动连接且模型有审批时显示。 */
-    bool show_ap = authed && s_model && s_model->approval_active;
+    /* 选项问答弹窗：与审批共用队列；内容/版本变化时重建，错误重试时仅解除忙碌。 */
+    bool show_q = authed && s_model && s_model->question.active;
+    if (show_q) {
+        if (!s_applied_q_shown ||
+            s_applied_q_rev != s_question_model_rev ||
+            !ui_dsh_monitor_is_question_visible()) {
+            size_t qn = 0;
+            if (fill_question_views(&s_model->question, &qn)) {
+                ui_dsh_monitor_show_question(s_model->question.id,
+                                             s_ui_q_views, qn);
+                if (s_model->question.answer_pending)
+                    ui_dsh_monitor_question_set_busy(true);
+                s_applied_q_shown = true;
+                s_applied_q_rev = s_question_model_rev;
+                s_question_retry_ui = false;
+            }
+        } else if (s_question_retry_ui) {
+            ui_dsh_monitor_question_set_busy(false);
+            s_question_retry_ui = false;
+        }
+    } else if (s_applied_q_shown) {
+        ui_dsh_monitor_hide_question();
+        s_applied_q_shown = false;
+        s_applied_q_rev = 0;
+        s_question_retry_ui = false;
+    }
+
+    /* 权限审批弹窗：只在已认证活动连接且模型有审批时显示（问答与审批互斥）。 */
+    bool show_ap = authed && s_model && s_model->approval_active &&
+                   !s_model->question.active;
     if (show_ap) {
         if (!s_applied_ap_shown ||
             strcmp(s_applied_ap_id, s_model->approval.id) != 0 ||
@@ -2744,6 +3204,14 @@ static void drain_view_msgs(void)
     }
 }
 
+static void drain_question_answers(void)
+{
+    if (!s_qans_q) return;
+    dsh_qans_msg_t msg;
+    while (xQueueReceive(s_qans_q, &msg, 0) == pdTRUE)
+        handle_question_answer_msg(&msg);
+}
+
 static void dsh_task(void *arg)
 {
     (void)arg;
@@ -2782,6 +3250,7 @@ static void dsh_task(void *arg)
 
         drain_actions();
         drain_view_msgs();
+        drain_question_answers();
         service_events();
         now = now_us();
         service_pages(now);
@@ -2830,19 +3299,33 @@ esp_err_t dsh_monitor_init(void)
     s_evt_slots = heap_caps_calloc(DSH_EVT_SLOTS, sizeof(*s_evt_slots), DSH_PSRAM_CAPS);
     s_ui_page_items = heap_caps_calloc(DSH_PAGE_SLOTS * DSH_PAGE_MAX_ITEMS,
                                        sizeof(*s_ui_page_items), DSH_PSRAM_CAPS);
+    s_question_scratch = heap_caps_calloc(1, sizeof(*s_question_scratch),
+                                          DSH_PSRAM_CAPS);
+    s_ui_q_views = heap_caps_calloc(DSH_Q_MAX_QUESTIONS,
+                                    sizeof(*s_ui_q_views), DSH_PSRAM_CAPS);
+    s_ui_q_options = heap_caps_calloc(
+        DSH_Q_MAX_QUESTIONS * DSH_Q_MAX_OPTIONS, sizeof(*s_ui_q_options),
+        DSH_PSRAM_CAPS);
     if (!s_model || !s_conns || !s_tx_slots || !s_evt_slots ||
-        !s_ui_page_items) {
+        !s_ui_page_items || !s_question_scratch || !s_ui_q_views ||
+        !s_ui_q_options) {
         ESP_LOGE(TAG, "PSRAM allocation failed");
         if (s_model) heap_caps_free(s_model);
         if (s_conns) heap_caps_free(s_conns);
         if (s_tx_slots) heap_caps_free(s_tx_slots);
         if (s_evt_slots) heap_caps_free(s_evt_slots);
         if (s_ui_page_items) heap_caps_free(s_ui_page_items);
+        if (s_question_scratch) heap_caps_free(s_question_scratch);
+        if (s_ui_q_views) heap_caps_free(s_ui_q_views);
+        if (s_ui_q_options) heap_caps_free(s_ui_q_options);
         s_model = NULL;
         s_conns = NULL;
         s_tx_slots = NULL;
         s_evt_slots = NULL;
         s_ui_page_items = NULL;
+        s_question_scratch = NULL;
+        s_ui_q_views = NULL;
+        s_ui_q_options = NULL;
         return ESP_ERR_NO_MEM;
     }
     atomic_init(&s_evt_used, 0);
@@ -2869,13 +3352,16 @@ esp_err_t dsh_monitor_init(void)
     s_evt_q = xQueueCreate(DSH_EVT_SLOTS, sizeof(uint8_t));
     s_action_q = xQueueCreate(8, sizeof(uint8_t));
     s_view_q = xQueueCreate(16, sizeof(dsh_view_msg_t));
-    if (!s_evt_q || !s_action_q || !s_view_q) {
+    s_qans_q = xQueueCreate(8, sizeof(dsh_qans_msg_t));
+    if (!s_evt_q || !s_action_q || !s_view_q || !s_qans_q) {
         ESP_LOGE(TAG, "DSH queue allocation failed");
         return ESP_ERR_NO_MEM;
     }
     if (lvgl_port_lock(50)) {
         ui_dsh_monitor_set_action_callback(dsh_ui_action_cb);
         ui_dsh_monitor_set_view_callback(dsh_ui_view_cb);
+        ui_dsh_monitor_set_question_answer_callback(
+            dsh_ui_question_answer_cb);
         ui_dsh_monitor_set_session_title("未连接");
         ui_dsh_monitor_set_task_status("等待连接");
         ui_dsh_monitor_set_stop_enabled(false);

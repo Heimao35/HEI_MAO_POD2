@@ -8,7 +8,9 @@
  *     居中显示，有内容时固定在标题下方；
  *   - 中部滚动转录区：协议 v5 分页转录，最多缓存两页。页面内包含用户消息/
  *     最终回答文本片段（按宽度折行，相邻同角色片段连续拼接）和步骤行；
- *     运行命令带 detail 时显示两行（第一行末尾冒号，第二行缩进摘要）。
+ *     用户消息显示为靠右的圆角气泡（气泡宽度随最长行自适应，文字在气泡内
+ *     左对齐），气泡与下方步骤之间自动留出一行空白；运行命令带 detail 时
+ *     显示两行（第一行末尾冒号，第二行缩进摘要）。
  *     内部维护两页行缓冲，但只创建 17 个固定可见行标签；滚动/计时只刷新
  *     窗口，running 行用本地单调时钟每 200ms 刷新。滚动到已加载边界时通过
  *     回调请求相邻页；阅读历史期间有新页面时在滚动区内显示“有新内容”。
@@ -16,6 +18,8 @@
  *     空闲时向右滑出屏幕（渐慢曲线）；只创建一次，不参与页面滚动布局；
  *   - 审批弹窗：lv_layer_top 模态层，卡片贴近屏幕下方，样式与关机/配网
  *     弹窗一致，显示工具/命令摘要/原因/目录以及“允许本次/拒绝”两个按键。
+ *   - 选项问答弹窗：lv_layer_top 模态层，同为深色圆角卡片但更高更宽，问题
+ *     与选项在内部纵向滚动；支持多问题与多选，底部“提交回答”回传选择结果。
  *
  * 本文件负责 UI 骨架、页面折行/行缓冲/滚动与交互回调。网络、配对和协议
  * 解析由 DSH 后端模块通过下面的接口驱动。除 ui_manager 的生命周期钩子外，
@@ -108,6 +112,9 @@ typedef struct {
     uint8_t kind;          /**< ui_dsh_page_item_kind_t */
     uint8_t role;          /**< text：ui_dsh_text_role_t */
     uint8_t state;         /**< step：ui_dsh_step_state_t */
+    bool has_diff;         /**< step：是否有成功编辑/写入的增删行数 */
+    uint32_t diff_added;   /**< +N 行数（绿色） */
+    uint32_t diff_removed; /**< -N 行数（红色） */
     uint32_t duration_ms;  /**< step：running 种子或最终耗时 */
     int32_t page;          /**< step：所属页面 */
     const char *id;        /**< step：匹配 update 用，<=96 字节 */
@@ -166,11 +173,68 @@ typedef struct {
     const char *label;
     const char *detail;       /**< 可为 NULL/空字符串（无摘要行） */
     ui_dsh_step_state_t state;
+    bool has_diff;            /**< 成功编辑/写入的行数统计 */
+    uint32_t diff_added;
+    uint32_t diff_removed;
     uint32_t duration_ms;
     int32_t page;
 } ui_dsh_step_view_t;
 
 void ui_dsh_monitor_upsert_step(const ui_dsh_step_view_t *step);
+
+/** 设备选项问答（协议 v5 可选扩展 user-question-options）。 */
+#define UI_DSH_QUESTION_MAX_QUESTIONS 8U
+#define UI_DSH_QUESTION_MAX_OPTIONS   16U
+
+typedef struct {
+    const char *label;       /**< 选项标签（回答时回传该 label） */
+    const char *description; /**< 可选说明，NULL/空字符串隐藏 */
+} ui_dsh_option_t;
+
+typedef struct {
+    const char *header;      /**< 可选小标题 */
+    const char *question;    /**< 问题正文 */
+    const char *detail;      /**< 可选补充说明 */
+    bool multi_select;       /**< 是否允许多选 */
+    const ui_dsh_option_t *options;
+    size_t option_count;
+} ui_dsh_question_t;
+
+/**
+ * @brief 用户提交答案回调（LVGL 任务上下文、持有 LVGL 锁时执行）。
+ *
+ * prompt_id 为当前活动问答 id；selected_masks 与 show_question 的问题顺序
+ * 一一对应，每项 bit0..bitN 对应 options 的选项下标（0 表示明确跳过）。
+ * 后端只能把参数复制后投递队列，不能阻塞或做网络/JSON/Flash 操作。
+ */
+typedef void (*ui_dsh_question_answer_cb_t)(const char *prompt_id,
+                                            const uint16_t *selected_masks,
+                                            size_t question_count);
+
+void ui_dsh_monitor_set_question_answer_callback(
+    ui_dsh_question_answer_cb_t cb);
+
+/**
+ * @brief 显示设备选项问答弹窗（支持多问题、多选与纵向滚动）。
+ *
+ * 弹窗位于 lv_layer_top，样式与审批弹窗一致，但卡片更高、内容区可上下
+ * 滚动。用户选择选项后点击“提交回答”，UI 通过回调回传每题选中的选项位图；
+ * 未选择任何选项的问题以空数组（跳过）提交。提交后控件保持禁用，直到
+ * 后端调用 ui_dsh_monitor_hide_question() 关闭弹窗，或调用
+ * ui_dsh_monitor_question_set_busy(false) 在错误后允许修正重试。
+ */
+void ui_dsh_monitor_show_question(const char *prompt_id,
+                                  const ui_dsh_question_t *questions,
+                                  size_t question_count);
+
+/** 隐藏设备选项问答弹窗（close_question/stale_question/断线/离开模式）。 */
+void ui_dsh_monitor_hide_question(void);
+
+/** 查询问答弹窗当前是否显示（供 ui_manager 拦截全局手势）。 */
+bool ui_dsh_monitor_is_question_visible(void);
+
+/** 设置问答提交中/可重试状态；false 会重新启用提交按键（保留已选状态）。 */
+void ui_dsh_monitor_question_set_busy(bool busy);
 
 /** 启用/禁用停止键（仅 runState=running 且有 binding 且非停止中时启用）。 */
 void ui_dsh_monitor_set_stop_enabled(bool enabled);
