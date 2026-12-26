@@ -47,6 +47,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "sdmmc_cmd.h"
+#include "worker_task.h"
 
 static const char *TAG = "bt_link";
 
@@ -1370,9 +1371,15 @@ esp_err_t bt_link_init(void)
         ESP_LOGW(TAG, "Bluetooth PCM stream unavailable: %s",
                  esp_err_to_name(stream_ret));
 
-    BaseType_t ok = xTaskCreate(link_task, "bt_link", BT_LINK_TASK_STACK, NULL,
-                                BT_LINK_TASK_PRIO, &s_task);
+    /* 栈放 PSRAM（TCB 仍在内部 RAM）：bt_link worker 只做 SDIO/ESSL、
+     * 队列与转发，不访问 NVS/Flash/OTA；任务开机创建后常驻，不会退出。
+     * 这样可释放 6 KiB 内部 RAM，并避免内部堆出现大块任务栈分配。 */
+    BaseType_t ok = worker_task_create(link_task, "bt_link",
+                                       BT_LINK_TASK_STACK, NULL,
+                                       BT_LINK_TASK_PRIO, &s_task,
+                                       tskNO_AFFINITY);
     if (ok != pdPASS) {
+        worker_task_log_create_failure(TAG, "bt_link");
         vQueueDelete(s_queue);
         s_queue = NULL;
         return ESP_ERR_NO_MEM;
