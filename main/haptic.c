@@ -18,10 +18,11 @@
  *        上升/下降时间 ≤40 ms、X 轴）：NOMMAX=1.193 Vrms、
  *        ABSMAX=1.685 Vp、IMAX=216 mAp（≈152.7 mArms）；装壳后实测
  *        谐振约 137 Hz，固定驱动周期按 137 Hz 设置。
- *   两套配置均采用固定频率 RTWM：关闭 Frequency Tracking、Active
- *   Acceleration 与 Rapid Stop，波形使用关闭 AA 的有符号 4-bit 幅度
- *   （+7/-7 满幅），每个脉冲末尾用显式反相刹车尾收束。
- *   波形内存的包络均按时间（ms）定义，由两颗马达共用。
+ *   两套配置均采用固定频率 RTWM：关闭 Active Acceleration，波形使用
+ *   关闭 AA 的有符号 4-bit 幅度（+7/-7 满幅），每个脉冲末尾用显式反相
+ *   刹车尾收束。默认关闭 Frequency Tracking 与 Rapid Stop；实验开关
+ *   HAPTIC_TEST_RAPID_STOP_EN=1 可重新打开二者，让芯片在序列末尾补零时
+ *   叠加 BEMF 闭环制动。波形内存的包络均按时间（ms）定义，由两颗马达共用。
  * - 当前触觉策略：固定频率驱动避免低幅度短脉冲内频率跟踪在
  *   132↔141 Hz 间摆动；点击按下/抬起以及开关、棘轮、计时/通知短长脉冲
  *   均采用“快速上升 + 保持 + 反相刹车尾”，序列结束自动归零。
@@ -52,6 +53,21 @@ static const char *TAG = "haptic";
  * 正常 Embedded Mode 自清除行为。 */
 #define HAPTIC_DIAG_LOG                0
 #define HAPTIC_DIAG_DISABLE_EMBEDDED   0
+
+/* Rapid Stop 实验开关：
+ * 1 = 在固定 137 Hz + 手动反相刹车基础上重新打开 FREQ_TRACK_EN 与
+ *     RAPID_STOP_EN（Active Acceleration 仍关闭），让芯片在序列末尾
+ *     自动补零时用 BEMF 做闭环制动，尝试抑制手动刹车后的残余震荡；
+ * 0 = 保持纯固定频率 + 手动反相刹车基线（不跟踪、不启用 Rapid Stop）。
+ * RAPID_STOP_LIM 可试 4..7（默认 6）；必须大于低 4 位 FRQ_TRACK_BEMF_LIM
+ * （默认 3）。 */
+#define HAPTIC_TEST_RAPID_STOP_EN      0
+#define HAPTIC_TEST_RAPID_STOP_LIM     6U
+#define HAPTIC_TEST_FRQ_TRACK_BEMF_LIM 3U
+#if HAPTIC_TEST_RAPID_STOP_EN
+_Static_assert(HAPTIC_TEST_RAPID_STOP_LIM > HAPTIC_TEST_FRQ_TRACK_BEMF_LIM,
+               "RAPID_STOP_LIM must be greater than FRQ_TRACK_BEMF_LIM");
+#endif
 
 /* 当前 RTWM 波形内存使用关闭 AA 的有符号 4-bit 幅度：
  * 点击按下 +5/7 → 刹车 -6/7、抬起 +3/7 → 刹车 -4/7，均为
@@ -215,23 +231,32 @@ static const char *TAG = "haptic";
 #define HAPTIC_ACTUATOR_NOMMAX    0x33
 #define HAPTIC_ACTUATOR_ABSMAX    0x48
 #define HAPTIC_ACTUATOR_IMAX      0x1A
-#define HAPTIC_LRA_PER_H          0x2A
-#define HAPTIC_LRA_PER_L          0x62
+#define HAPTIC_LRA_PER_H          0x2A	
+#define HAPTIC_LRA_PER_L          0x63
 
 #else
 #error "Unsupported HAPTIC_MOTOR_SELECT: use HAPTIC_MOTOR_NFP_ELV081530 or HAPTIC_MOTOR_LRA130_8OHM"
 #endif
 
-/* TOP_CFG1 固定频率运行值：LRA + Embedded Mode（诊断时可关闭）+
- * BEMF_SENSE_EN；按手册关闭 FREQ_TRACK_EN/ACCELERATION_EN/RAPID_STOP_EN，
- * 制动由波形内存显式反相刹车尾完成。 */
+/* TOP_CFG1：
+ * - BASE 用于 DRO 宽频扫频：LRA + Embedded Mode（诊断时可关闭）+
+ *   BEMF_SENSE_EN，关闭 FREQ_TRACK_EN/ACCELERATION_EN/RAPID_STOP_EN；
+ * - RUN 用于 RTWM 单次波形：默认与 BASE 相同（纯固定频率 + 手动反相刹车）；
+ *   HAPTIC_TEST_RAPID_STOP_EN=1 时追加 FREQ_TRACK_EN 与 RAPID_STOP_EN。 */
 #if HAPTIC_DIAG_LOG && HAPTIC_DIAG_DISABLE_EMBEDDED
 #define HAPTIC_CFG1_EMBEDDED_VALUE 0
 #else
 #define HAPTIC_CFG1_EMBEDDED_VALUE DA7280_CFG1_EMBEDDED_MODE
 #endif
-#define HAPTIC_TOP_CFG1_VALUE \
+#define HAPTIC_TOP_CFG1_BASE_VALUE \
     (HAPTIC_CFG1_EMBEDDED_VALUE | DA7280_CFG1_BEMF_SENSE_EN)
+#if HAPTIC_TEST_RAPID_STOP_EN
+#define HAPTIC_TOP_CFG1_RUN_VALUE \
+    (HAPTIC_TOP_CFG1_BASE_VALUE | DA7280_CFG1_FREQ_TRACK_EN | \
+     DA7280_CFG1_RAPID_STOP_EN)
+#else
+#define HAPTIC_TOP_CFG1_RUN_VALUE HAPTIC_TOP_CFG1_BASE_VALUE
+#endif
 
 /* 关闭 Active Acceleration 时，PWL 与 DRO OVERRIDE_VAL 都使用有符号
  * 二补码格式（MEM_DATA_SIGNED=1）。 */
@@ -294,11 +319,11 @@ typedef enum {
  *   ramp 0→+3 over 1 tb (0x83，1.36 ms)
  *   step hold +3 for 6 tb (0x53，8.16 ms)
  *   显式反相刹车：step to -4 for 3 tb (0x2C，4.08 ms)，总 13.6 ms。
- * Snippet 3 —— 开关起始：+6/7 轻拨动（沿用快上升+保持+反相刹车）：
- *   ramp 0→+6 over 1 tb   (0x86)
- *   step hold +6 for 2 tb (0x16)
+ * Snippet 3 —— 开关起始：+7/7 拨动（沿用快上升+保持+反相刹车）：
+ *   ramp 0→+7 over 1 tb   (0x87)
+ *   step hold +7 for 2 tb (0x17)
  *   step to -7 for 3 tb   (0x29，刹车 4.08 ms；随后静音帧归零)
- *   总 1+2+3=6 tb × 1.36 ms = 8.16 ms。
+ *   总 1+2+3=6 tb × 1.36 ms = 8.16 ms，时长不变，驱动幅度提高到满幅 +7。
  * Snippet 4 —— 开机/关机长震动：第一/第三段渐强 (~48.96 ms @5.44 ms 时基)
  *   +6：ramp 0→+6 over 3 tb (0xA6)
  *       hold +6 for 3 tb    (0x26)
@@ -340,7 +365,7 @@ typedef enum {
  * Sequence 0 —— click down：frame SNP1，gain 0 dB，fast 1.36 ms → 0x01
  * Sequence 1 —— click up  ：frame SNP2，gain 0 dB，fast 1.36 ms → 0x02
  * Sequence 2 —— switch：与 LVGL 默认 switch 旋钮 120 ms 动画同步
- *   frame 0: SNP3，fast 1.36 ms → 0x03（起始轻脉冲 5.44 ms）
+ *   frame 0: SNP3，fast 1.36 ms → 0x03（起始脉冲 8.16 ms，满幅含反相刹车）
  *   frame 1: 内置 SNP0 静音（2 tb），5.44 ms 时基，循环 10 次：
  *            Byte1=0x08(COMMAND_TYPE=0, GAIN=0, TIMEBASE=01, SNP=0)
  *            Byte2=0xC8(COMMAND_TYPE=1, SNP_ID_LOOP=9 → 10 次)
@@ -397,8 +422,8 @@ static const uint8_t s_waveform_mem[100] = {
     HAPTIC_SNP1_CLICK_BYTES,
     /* index 0x15..0x17: SNP2 click-up (+3, 刹车 -4 或归零) */
     HAPTIC_SNP2_CLICK_BYTES,
-    /* index 0x18..0x1A: SNP3 switch-start (+6 1+2 tb, 刹车 -7 3 tb=8.16 ms) */
-    0x86, 0x16, 0x29,
+    /* index 0x18..0x1A: SNP3 switch-start (+7 1+2 tb, 刹车 -7 3 tb=8.16 ms) */
+    0x87, 0x17, 0x29,
     /* index 0x1B..0x1D: SNP4 long swell A (+6 @5.44 ms, 旧序列保留) */
     0xA6, 0x26, 0xA0,
     /* index 0x1E..0x20: SNP5 long swell B (+7 @5.44 ms, 旧序列保留) */
@@ -628,10 +653,10 @@ static esp_err_t da7280_init_device(void)
     ret = da7280_update_reg(DA7280_REG_CIF_I2C1, DA7280_CIF_WR_MODE_BIT, 0);
     if (ret != ESP_OK) return ret;
 
-    /* 2) 固定频率 RTWM：LRA + Embedded Mode + BEMF_SENSE_EN，关闭频率
-     *    跟踪/Active Acceleration/Rapid Stop。 */
+    /* 2) RTWM 运行配置：默认固定频率（关闭跟踪/AA/Rapid Stop）；实验开启
+     *    HAPTIC_TEST_RAPID_STOP_EN 时追加频率跟踪 + Rapid Stop。 */
     ret = da7280_update_reg(DA7280_REG_TOP_CFG1, DA7280_CFG1_VALUE_MASK,
-                            HAPTIC_TOP_CFG1_VALUE);
+                            HAPTIC_TOP_CFG1_RUN_VALUE);
     if (ret != ESP_OK) return ret;
 
     /* 3) 关闭 Active Acceleration 时波形使用有符号二补码格式。 */
@@ -644,6 +669,16 @@ static esp_err_t da7280_init_device(void)
     ret = da7280_update_reg(DA7280_REG_SEQ_CTL1, DA7280_SEQ_CTL1_MASK,
                             DA7280_SEQ_CTL1_FAST_TIMEBASE);
     if (ret != ESP_OK) return ret;
+
+#if HAPTIC_TEST_RAPID_STOP_EN
+    /* 4b) Rapid Stop 实验：配置 TOP_INT_CFG8[6:4] 制动阈值与 [3:0]
+     * BEMF 跟踪下限（保留 bit7）。 */
+    ret = da7280_update_reg(
+        DA7280_REG_TOP_INT_CFG8, 0x7FU,
+        (uint8_t)(((HAPTIC_TEST_RAPID_STOP_LIM & 7U) << 4) |
+                  (HAPTIC_TEST_FRQ_TRACK_BEMF_LIM & 0x0FU)));
+    if (ret != ESP_OK) return ret;
+#endif
 
     /* 5) 默认 LRA 参数（等待实际马达规格后替换宏值）。 */
     ret = da7280_update_reg(DA7280_REG_ACTUATOR1, 0xFF,
@@ -686,7 +721,14 @@ static esp_err_t da7280_init_device(void)
              (unsigned)HAPTIC_ACTUATOR_IMAX,
              (72U * ((unsigned)HAPTIC_ACTUATOR_IMAX + 4U)) / 10U,
              (unsigned)HAPTIC_LRA_PER_H, (unsigned)HAPTIC_LRA_PER_L,
-             (unsigned)HAPTIC_TOP_CFG1_VALUE);
+             (unsigned)HAPTIC_TOP_CFG1_RUN_VALUE);
+    ESP_LOGI(TAG, "Waveform mode: signed PWL + reverse brake; "
+             "RAPID_STOP=%d", HAPTIC_TEST_RAPID_STOP_EN);
+#if HAPTIC_TEST_RAPID_STOP_EN
+    ESP_LOGI(TAG, "Rapid Stop cfg: LIM=%u BEMF_LIM=%u",
+             (unsigned)HAPTIC_TEST_RAPID_STOP_LIM,
+             (unsigned)HAPTIC_TEST_FRQ_TRACK_BEMF_LIM);
+#endif
     return ESP_OK;
 }
 
@@ -718,7 +760,8 @@ static esp_err_t da7280_write_masked_no_readback(uint8_t reg, uint8_t mask,
 
 /* 退出宽频 DRO 配置，恢复普通 RTWM 固定频率运行配置：
  * MEM_DATA_SIGNED=1（有符号 4-bit 波形）、HAPTIC_LRA_PER（固定频率周期）
- * 与 HAPTIC_TOP_CFG1_VALUE（关闭 tracking/AA/Rapid Stop）。
+ * 与 HAPTIC_TOP_CFG1_RUN_VALUE（默认关闭 tracking/AA/Rapid Stop；
+ * Rapid Stop 实验开启时恢复跟踪 + Rapid Stop）。
  *
  * 两个实机时序问题都在这里处理：
  * 1) DRO 播放中/刚停止时芯片按半周期异步更新，立即回读 LRA_PER 可能是
@@ -742,7 +785,7 @@ static esp_err_t da7280_restore_standard_mode(void)
     if (ret == ESP_OK)
         ret = da7280_write_masked_no_readback(
             DA7280_REG_TOP_CFG1, DA7280_CFG1_VALUE_MASK,
-            HAPTIC_TOP_CFG1_VALUE);
+            HAPTIC_TOP_CFG1_RUN_VALUE);
     if (ret == ESP_OK) {
         s_wideband_mode = false;
         ESP_LOGI(TAG, "Output config: fixed-frequency RTWM");
@@ -901,7 +944,7 @@ static esp_err_t dro_start(dro_pattern_t pattern)
     if (ret == ESP_OK) {
         ret = da7280_update_reg(DA7280_REG_TOP_CFG1,
                                 DA7280_CFG1_VALUE_MASK,
-                                HAPTIC_TOP_CFG1_VALUE);
+                                HAPTIC_TOP_CFG1_BASE_VALUE);
     }
     /* 进入 DRO 前先读一次 LRA_PER_L，保存 bit7 保留位供后续直接写回；
      * 此时输出已停止，回读值稳定。 */
