@@ -70,11 +70,11 @@ _Static_assert(HAPTIC_TEST_RAPID_STOP_LIM > HAPTIC_TEST_FRQ_TRACK_BEMF_LIM,
 #endif
 
 /* 当前 RTWM 波形内存使用关闭 AA 的有符号 4-bit 幅度：
- * 点击按下 +5/7 → 刹车 -6/7、抬起 +3/7 → 刹车 -4/7，均为
+ * 点击按下 +6/7 → 刹车 -7/7、抬起 +4/7 → 刹车 -5/7，均为
  * “1 tb 快速上升 + 6 tb 保持 + 3 tb 反相刹车”；其他 RTWM 效果沿用
  * 相同的“快上升 + 保持 + 显式反相刹车尾”逻辑。 */
-#define HAPTIC_SNP1_CLICK_BYTES 0x85, 0x55, 0x2A  /* +5 1tb, +5 6tb, -6 3tb */
-#define HAPTIC_SNP2_CLICK_BYTES 0x83, 0x53, 0x2C  /* +3 1tb, +3 6tb, -4 3tb */
+#define HAPTIC_SNP1_CLICK_BYTES 0x86, 0x56, 0x29  /* +6 1tb, +6 6tb, -7 3tb */
+#define HAPTIC_SNP2_CLICK_BYTES 0x84, 0x54, 0x2B  /* +4 1tb, +4 6tb, -5 3tb */
 
 /* ============================ 硬件/任务配置 ============================ */
 
@@ -306,19 +306,19 @@ typedef enum {
  * 装壳调参结论：装壳后裸马达残余杂音主要来自外壳耦合；关闭 Active
  * Acceleration 与频率跟踪后，固定 137 Hz 驱动避免短脉冲内跟踪在
  * 132↔141 Hz 摆动。每个 RTWM 脉冲采用“1 tb 快速上升 + 保持 + 反相
- * 刹车尾”：刹车方向与驱动相反，点击按下 +5→-6、抬起 +3→-4（比驱动深
+ * 刹车尾”：刹车方向与驱动相反，点击按下 +6→-7、抬起 +4→-5（比驱动深
  * 一档更干脆），棘轮 +6→-7；刹车 3 tb=4.08 ms，长脉冲 5.44 ms 时基下
  * 刹车 1 tb=5.44 ms；序列末尾非零值由芯片自动补零停止。
  *
- * Snippet 1 —— 点击按下 / 开关落位：+5/7：
- *   ramp 0→+5 over 1 tb (0x85，1.36 ms)
- *   step hold +5 for 6 tb (0x55，8.16 ms)
- *   显式反相刹车：step to -6 for 3 tb (0x2A，4.08 ms；比驱动深一档)，
+ * Snippet 1 —— 点击按下 / 开关落位：+6/7：
+ *   ramp 0→+6 over 1 tb (0x86，1.36 ms)
+ *   step hold +6 for 6 tb (0x56，8.16 ms)
+ *   显式反相刹车：step to -7 for 3 tb (0x29，4.08 ms；比驱动深一档)，
  *   序列末尾非零值由硬件自动补零停止，总 1+6+3=10 tb = 13.6 ms。
- * Snippet 2 —— 点击抬起：+3/7（轻于按下）：
- *   ramp 0→+3 over 1 tb (0x83，1.36 ms)
- *   step hold +3 for 6 tb (0x53，8.16 ms)
- *   显式反相刹车：step to -4 for 3 tb (0x2C，4.08 ms)，总 13.6 ms。
+ * Snippet 2 —— 点击抬起：+4/7（轻于按下）：
+ *   ramp 0→+4 over 1 tb (0x84，1.36 ms)
+ *   step hold +4 for 6 tb (0x54，8.16 ms)
+ *   显式反相刹车：step to -5 for 3 tb (0x2B，4.08 ms)，总 13.6 ms。
  * Snippet 3 —— 开关起始：+7/7 拨动（沿用快上升+保持+反相刹车）：
  *   ramp 0→+7 over 1 tb   (0x87)
  *   step hold +7 for 2 tb (0x17)
@@ -332,12 +332,12 @@ typedef enum {
  *   +7：ramp 0→+7 over 4 tb (0xB7)
  *       hold +7 for 4 tb    (0x37)
  *       ramp +7→0 over 4 tb (0xB0)
- * Snippet 6 —— 滚轮棘轮：“咔哒”单档短震动（+6/7，数据 0x86/0x56/0x28）
+ * Snippet 6 —— 滚轮棘轮：“咔哒”单档短震动（+6/7，数据 0x86/0x56/0x29）
  *   ramp 0→+6 over 1 tb    (0x86)
  *   step hold +6 for 6 tb  (0x56)
- *   step to -7 for 3 tb    (0x28，低 4 位 0x8 按 -7 解释，刹车 4.08 ms)
+ *   step to -7 for 3 tb    (0x29，刹车 4.08 ms)
  *   总 1+6+3=10 tb × 1.36 ms = 13.6 ms，序列结束自动归零。
- *   实机微调为 +6/7 后力度合适。
+ *   实机微调后与点击按下使用相同幅度与刹车深度。
  * Snippet 7 —— 计时结束/通知展开“短”脉冲（+7，fast 1.36 ms 时基）
  *   ramp 0→+7 over 2 tb   (0x97)
  *   step hold +7 for 8 tb (0x77)
@@ -418,9 +418,9 @@ static const uint8_t s_waveform_mem[100] = {
     /* sequence end pointers: SEQ0..SEQ7 */
     0x2D, 0x2E, 0x32, 0x39, 0x3A, 0x3B, 0x3D, 0x42,
     /* 以下片段低 4 位均为关闭 AA 时的有符号二补码幅度 */
-    /* index 0x12..0x14: SNP1 click-down / switch-end (+5, 刹车 -6 或归零) */
+    /* index 0x12..0x14: SNP1 click-down / switch-end (+6, 刹车 -7) */
     HAPTIC_SNP1_CLICK_BYTES,
-    /* index 0x15..0x17: SNP2 click-up (+3, 刹车 -4 或归零) */
+    /* index 0x15..0x17: SNP2 click-up (+4, 刹车 -5) */
     HAPTIC_SNP2_CLICK_BYTES,
     /* index 0x18..0x1A: SNP3 switch-start (+7 1+2 tb, 刹车 -7 3 tb=8.16 ms) */
     0x87, 0x17, 0x29,
@@ -429,7 +429,7 @@ static const uint8_t s_waveform_mem[100] = {
     /* index 0x1E..0x20: SNP5 long swell B (+7 @5.44 ms, 旧序列保留) */
     0xB7, 0x37, 0xB0,
     /* index 0x21..0x23: SNP6 roller ratchet tick (+6 1+6 tb, 刹车 -7 3 tb=13.6 ms) */
-    0x86, 0x56, 0x28,
+    0x86, 0x56, 0x29,
     /* index 0x24..0x27: SNP7 timer short pulse (+7, 刹车 -7 3 tb=21.76 ms) */
     0x97, 0x77, 0x27, 0x29,
     /* index 0x28..0x2C: SNP8 timer long pulse (+7 @5.44 ms, 刹车 -7 1 tb=157.76 ms) */
