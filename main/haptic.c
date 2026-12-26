@@ -24,10 +24,12 @@
  *   也是共用调参值，后续按新马达诊断结果单独调教。
  * - 所有波形都采用 FREQ_TRACK_EN + Rapid Stop（当前测试关闭 Active
  *   Acceleration，点击波形改用二补码格式，上传时由无符号 0..15 映射到
- *   0..7）。点击按下（SNP1）为 9 tb = 12.24 ms 脉冲（保持段与原 8 tb
- *   相同，仅下降段延长 1 tb 以满足 137 Hz 下 Rapid Stop 的 >3 个半周期
- *   条件）；抬起（SNP2）为 6.8 ms 短脉冲，明显轻于按下。开机/关机改用
- *   下方 DRO 连续长震动。
+ *   0..7）。点击按下/抬起均采用棘轮验证过的
+ *   “1 tb 快速上升 + 6 tb 保持 + 2 tb 下降”形态（9 tb = 12.24 ms）：
+ *   按下 AMP7 映射为 +3/7（略低于棘轮 AMP8→+4/7），抬起 AMP5 映射为
+ *   +2/7 以保持抬起明显轻于按下。当前实验把下降阶段缩短到 1 tb
+ *   （按下/抬起均为 1+6+1 tb = 10.88 ms），观察是否比 2 tb / 4 tb 下降
+ *   更干脆。开机/关机改用下方 DRO 连续长震动。
  */
 
 #include "haptic.h"
@@ -69,7 +71,7 @@ static const char *TAG = "haptic";
  *    Rapid Stop 所需的 >3 个半周期阈值，后续需加长点击脉冲。
  *    保留低 4 位 FRQ_TRACK_BEMF_LIM=3（必须小于 RAPID_STOP_LIM）。 */
 #define HAPTIC_TEST_RAPID_STOP_EN      1
-#define HAPTIC_TEST_RAPID_STOP_LIM     7
+#define HAPTIC_TEST_RAPID_STOP_LIM     6
 
 /* Active Acceleration 实验：
  * 0 = 关闭 ACCELERATION_EN，只保留频率跟踪；此时 PWL 波形使用二补码格式，
@@ -360,20 +362,22 @@ typedef enum {
  * 加长 1 tb（2+3+4=9 tb，12.24 ms），在保留原有力度的同时跨过 3 个
  * 半周期阈值（9 tb 可覆盖到约 122.5 Hz），让 Rapid Stop 有约 1.3 ms
  * 制动窗口。
+ * 后续装壳对比发现棘轮手感相对干脆干净：其包络为 1 tb 快速上升 +
+ * 6 tb 保持 + 2 tb 下降，且峰值仅 AMP8（映射后 +4/7）。放缓上升/下降沿
+ * 会拉长驱动时间、削弱冲击并加重外壳杂音，因此点击改用同形态：
  *
- * Snippet 1 —— 点击按下 / 开关落位：短促、有力（12.24 ms，AMP 13，
- *   当前数据 0x9D/0x2D/0xB0；测试关闭 AA 时上传映射为有符号 0x96/0x26/0xB0）
- *   ramp 0→13 over 2 tb  (0x9D，2.72 ms)
- *   step hold 13 for 3 tb (0x2D，4.08 ms，与 8 tb 版本相同)
- *   ramp 13→0 over 4 tb  (0xB0，5.44 ms，比原 3 tb 延长 1 tb)
- *   总 2+3+4=9 tb × 1.36 ms = 12.24 ms；保持段不变，仅延长衰减段以
- *   满足 137.3 Hz 下 >3 个半周期的 Rapid Stop 条件。
- * Snippet 2 —— 点击抬起：较轻但同样短促（6.8 ms，AMP 8≈53%）
- *   ramp 0→8 over 1 tb (0x88，1.36 ms)
- *   step hold 8 for 3 tb (0x28，4.08 ms)
- *   ramp 8→0 over 1 tb (0x80，1.36 ms)
- *   总 1+3+1=5 tb × 1.36 ms = 6.8 ms。上升比按下更快、峰值约为按下
- *   的 53%、持续时间更短，抬起回弹明显轻于按下且干净利落。
+ * Snippet 1 —— 点击按下 / 开关落位：AMP 7（映射后 +3/7≈43%，
+ *   略低于棘轮 AMP8→+4/7），数据 0x87/0x57/0x80：
+ *   ramp 0→7 over 1 tb (0x87，1.36 ms)
+ *   step hold 7 for 6 tb (0x57，8.16 ms)
+ *   ramp 7→0 over 1 tb (0x80，1.36 ms；下降沿缩到最短 1 tb)
+ *   总 1+6+1=8 tb × 1.36 ms = 10.88 ms。
+ * Snippet 2 —— 点击抬起：AMP 5（映射后 +2/7≈29%，明显轻于按下），
+ *   数据 0x85/0x55/0x80：
+ *   ramp 0→5 over 1 tb (0x85，1.36 ms)
+ *   step hold 5 for 6 tb (0x55，8.16 ms)
+ *   ramp 5→0 over 1 tb (0x80，1.36 ms)
+ *   总 1+6+1=8 tb × 1.36 ms = 10.88 ms。
  * Snippet 3 —— 开关起始：轻拨动 (~5.44 ms，AMP 13≈87%，约 0.81 Vrms)
  *   ramp 0→13 over 1 tb   (0x8D)
  *   step hold 13 for 2 tb (0x1D)
@@ -473,10 +477,10 @@ static const uint8_t s_waveform_mem[100] = {
     0x14, 0x17, 0x1A, 0x1D, 0x20, 0x23, 0x27, 0x2C,
     /* sequence end pointers: SEQ0..SEQ7 */
     0x2D, 0x2E, 0x32, 0x39, 0x3A, 0x3B, 0x3D, 0x42,
-    /* index 0x12..0x14: SNP1 click-down / switch-end (AMP 13, 9 tb=12.24 ms, extended release) */
-    0x9D, 0x2D, 0xB0,
-    /* index 0x15..0x17: SNP2 click-up (AMP 8, 6.8 ms) */
-    0x88, 0x28, 0x80,
+    /* index 0x12..0x14: SNP1 click-down / switch-end (AMP 7→+3, 1+6+1 tb=10.88 ms) */
+    0x87, 0x57, 0x80,
+    /* index 0x15..0x17: SNP2 click-up (AMP 5→+2, 1+6+1 tb=10.88 ms) */
+    0x85, 0x55, 0x80,
     /* index 0x18..0x1A: SNP3 switch-start (AMP 13) */
     0x8D, 0x1D, 0x80,
     /* index 0x1B..0x1D: SNP4 long swell A (AMP 12 @5.44 ms) */
