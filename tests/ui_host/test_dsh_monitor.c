@@ -167,8 +167,11 @@ int main(void)
     ui_dsh_monitor_create(lv_screen_active());
     lv_obj_t *page = ui_dsh_monitor_get_page();
     assert(page);
-    assert(lv_obj_get_style_bg_opa(page, 0) == LV_OPA_COVER);
-    assert(lv_color_eq(lv_obj_get_style_bg_color(page, 0), UI_COLOR_PAGE_BG));
+    /* 与番茄钟/闹钟共用固定壁纸层 + 深色半透明遮罩，DSH 遮罩更深。 */
+    assert(lv_obj_get_style_bg_opa(page, 0) == DSH_PAGE_BG_OPA);
+    assert(DSH_PAGE_BG_OPA == LV_OPA_80);
+    assert(lv_color_eq(lv_obj_get_style_bg_color(page, 0),
+                       UI_COLOR_PAGE_BG_DARK));
     assert(lv_obj_has_flag(page, LV_OBJ_FLAG_EVENT_BUBBLE));
     assert(lv_obj_has_flag(page, LV_OBJ_FLAG_HIDDEN));
     assert(lv_obj_get_child_count(page) == 8);

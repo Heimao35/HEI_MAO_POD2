@@ -3,8 +3,9 @@
  * @brief “DSH 监控”模式页面实现（UI 层，不包含联网/协议逻辑）。
  *
  * 视觉与交互约定：
- * - 页面背景使用 UI_COLOR_PAGE_BG 不透明纯色，不绘制壁纸或模糊背景，
- *   避免在监控/审批场景引入额外的全屏合成开销；
+ * - 页面背景与番茄钟/闹钟一致：使用 UI_COLOR_PAGE_BG_DARK 半透明深色遮罩
+ *   覆盖在固定壁纸层上，透出自定义壁纸；DSH 遮罩进一步加深到 80% 不透明度，
+ *   让监控转录保持足够可读性，不额外做模糊或多层合成；
  * - 顶部显示会话标题（18px 全字库，超长用省略号）；
  * - 总体状态行：没有转录内容时居中显示等待/连接提示，有内容时固定在
  *   标题下方，显示当前总体状态（思考中/工具步骤名/正在停止/空闲等）；
@@ -138,6 +139,10 @@
 #define DSH_APPROVAL_BTN_W      166
 #define DSH_APPROVAL_BTN_H      44
 #define DSH_APPROVAL_BTN2_X     180
+
+/* 深色背景遮罩不透明度：与番茄钟/闹钟共用固定壁纸层 + UI_COLOR_PAGE_BG_DARK
+ * 的方式，但比 CLOCK_PAGE_BG_OPA（LV_OPA_70）更深一档，提高转录可读性。 */
+#define DSH_PAGE_BG_OPA         LV_OPA_80
 
 /* 默认占位文本：后端尚未发布状态/会话时显示，不伪造演示状态。 */
 #define DSH_DEFAULT_TITLE       "未连接"
@@ -1448,9 +1453,11 @@ void ui_dsh_monitor_create(lv_obj_t *parent)
     s_page = lv_obj_create(parent);
     lv_obj_set_size(s_page, UI_HOR_RES, UI_VER_RES);
     lv_obj_set_pos(s_page, 0, 0);
-    /* 深色不透明背景：不依赖 ui_manager 的壁纸层/透明混合。 */
-    lv_obj_set_style_bg_color(s_page, UI_COLOR_PAGE_BG, 0);
-    lv_obj_set_style_bg_opa(s_page, LV_OPA_COVER, 0);
+    /* 与番茄钟/闹钟相同的背景方式：UI_COLOR_PAGE_BG_DARK 半透明覆盖在
+     * ui_manager 的固定壁纸层上，透出壁纸；80% 遮罩比时钟页（70%）更深，
+     * 保证监控文字对比度。不修改壁纸层，也不增加模糊/额外合成层。 */
+    lv_obj_set_style_bg_color(s_page, UI_COLOR_PAGE_BG_DARK, 0);
+    lv_obj_set_style_bg_opa(s_page, DSH_PAGE_BG_OPA, 0);
     lv_obj_set_style_border_width(s_page, 0, 0);
     lv_obj_set_style_radius(s_page, 0, 0);
     lv_obj_set_style_pad_all(s_page, 0, 0);
