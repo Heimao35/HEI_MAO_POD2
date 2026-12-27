@@ -13,6 +13,7 @@ void test_set_inserted(bool present) { inserted = present; }
 void test_fail_after(int calls) { fail_after = calls; }
 size_t test_live_bytes(void) { return live_bytes; }
 size_t test_peak_bytes(void) { return peak_bytes; }
+void test_heap_free(void *ptr);
 void *test_heap_malloc(size_t size, unsigned caps)
 {
     (void)caps;
@@ -33,6 +34,29 @@ void *test_heap_calloc(size_t count, size_t size, unsigned caps)
     void *ptr = test_heap_malloc(count * size, caps);
     if (ptr) memset(ptr, 0, count * size);
     return ptr;
+}
+void *test_heap_realloc(void *ptr, size_t size, unsigned caps)
+{
+    if (!ptr) return test_heap_malloc(size, caps);
+    if (!size) { test_heap_free(ptr); return NULL; }
+    allocation_t *h = (allocation_t *)ptr - 1;
+    assert(h->h.magic == UINT64_C(0x1122334455667788));
+    void *next = test_heap_malloc(size, caps);
+    if (!next) return NULL;
+    size_t copy = h->h.size < size ? h->h.size : size;
+    memcpy(next, ptr, copy);
+    test_heap_free(ptr);
+    return next;
+}
+size_t test_heap_get_free_size(unsigned caps)
+{
+    (void)caps;
+    return 1024U * 1024U;
+}
+size_t test_heap_get_largest_free_block(unsigned caps)
+{
+    (void)caps;
+    return 1024U * 1024U;
 }
 void test_heap_free(void *ptr)
 {

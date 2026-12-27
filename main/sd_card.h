@@ -23,6 +23,16 @@ uint32_t  sd_card_get_generation(void);
  * Never acquire it from the LVGL task. Unmount waits until handles are closed. */
 bool      sd_card_io_lock(TickType_t timeout);
 void      sd_card_io_unlock(void);
+/*
+ * SDMMC 主机硬件同时服务 slot0（SD 卡）与 slot1（U4 SDIO）。ESP-IDF 的
+ * 普通事务由驱动内部事务锁串行化，但 sdmmc_host_init_slot/deinit_slot、
+ * sdmmc_card_init 内部的时钟/位宽配置不经过该事务锁。本锁用于把这些
+ * 重配置路径与另一槽的普通事务隔开：SD 卡挂载/卸载与 bt_link 的每次
+ * ESSl 事务都需持有它。不要在持有本锁时等待 SD 卡 IO 锁（既有顺序为
+ * sd_card_io_lock -> sd_card_sdmmc_bus_lock）。
+ */
+bool      sd_card_sdmmc_bus_lock(TickType_t timeout);
+void      sd_card_sdmmc_bus_unlock(void);
 void      sd_card_poll_detect(void);
 /* Request a detect-task-owned remount after an SD I/O timeout.
  * The next mount uses the conservative SD clock. */

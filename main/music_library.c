@@ -110,24 +110,29 @@ void music_library_reset(void)
 uint32_t music_library_get_count(void) { return s_count; }
 bool music_library_is_truncated(void) { return s_truncated; }
 
-/* 按需扩增 PSRAM 曲目数组；旧数据整体搬到新数组后释放旧块。
- * 返回 false 表示达到上限或 PSRAM 分配失败，调用方负责标记截断/错误。 */
+/* 按需扩增 PSRAM 曲目数组；使用 heap_caps_realloc 尽量原地扩展，失败时
+ * 保留旧数组不变。旧实现先 malloc 新块再拷贝并释放旧块，扩容到 8192 首
+ * 的瞬间会同时占用 4 MiB + 8 MiB = 12 MiB PSRAM，在 DSH/字体/封面等
+ * 共享 PSRAM 的场景下容易因临时峰值而 OOM。 */
 static bool music_items_reserve(void)
 {
     if (s_count < s_capacity) return true;
     uint32_t cap = s_capacity ? s_capacity * 2U : 64U;
     if (cap > MUSIC_RAM_MAX_ITEMS) cap = MUSIC_RAM_MAX_ITEMS;
     if (cap <= s_count) return false;
-    music_item_t *grown = heap_caps_malloc((size_t)cap * sizeof(*grown),
-                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    const size_t bytes = (size_t)cap * sizeof(*s_items);
+    music_item_t *grown = s_items
+        ? heap_caps_realloc(s_items, bytes,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)
+        : heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!grown) {
-        ESP_LOGW(TAG, "Cannot allocate %lu music entries in PSRAM",
-                 (unsigned long)cap);
+        ESP_LOGW(TAG, "Cannot allocate %lu music entries in PSRAM "
+                 "(free=%u largest=%u)",
+                 (unsigned long)cap,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_largest_free_block(
+                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
         return false;
-    }
-    if (s_items) {
-        memcpy(grown, s_items, (size_t)s_count * sizeof(*grown));
-        heap_caps_free(s_items);
     }
     s_items = grown;
     s_capacity = cap;

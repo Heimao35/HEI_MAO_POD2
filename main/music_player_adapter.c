@@ -432,10 +432,13 @@ static void media_worker_step(void)
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "Music scan attempt %u/%u failed: %s", s_scan_attempts,
                      MUSIC_SCAN_MAX_ATTEMPTS, esp_err_to_name(ret));
-            /* A first index-write timeout is followed by repeated EIO on the
-             * same controller. Request a detect-task-owned remount; it retries
-             * at 20 MHz without recursively clearing VFS under this SD lock. */
-            if (s_scan_attempts == 1) sd_card_request_safe_remount();
+            /* 只有文件系统/磁盘级失败（ESP_FAIL）才让 sd_det 任务卸载并
+             * 重新挂载 SD 卡；PSRAM 不足（ESP_ERR_NO_MEM）或锁超时
+             * （ESP_ERR_TIMEOUT）与 SD 卡/总线无关，重挂载只会让 SD 卡
+             * 无故卸载并在失败后反复重试，造成“内存不足”后紧跟“SD 卡
+             * 掉线”的连锁现象。 */
+            if (s_scan_attempts == 1 && ret == ESP_FAIL)
+                sd_card_request_safe_remount();
             if (s_scan_attempts < MUSIC_SCAN_MAX_ATTEMPTS) {
                 s_scan_state = MUSIC_SCAN_WAIT_RETRY;
                 s_scan_retry_start = xTaskGetTickCount();

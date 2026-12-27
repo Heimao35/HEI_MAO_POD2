@@ -489,9 +489,22 @@ static uint32_t s_applied_timer_secs;
 
 /* ============================ 小工具 ============================ */
 
+static atomic_uint s_psram_fail_logs;
+
 static void *psram_malloc(size_t size)
 {
-    return heap_caps_malloc(size ? size : 1U, DSH_PSRAM_CAPS);
+    void *ptr = heap_caps_malloc(size ? size : 1U, DSH_PSRAM_CAPS);
+    if (!ptr) {
+        unsigned fails = atomic_fetch_add(&s_psram_fail_logs, 1U) + 1U;
+        if (fails == 1U || (fails % 16U) == 0U) {
+            ESP_LOGE(TAG,
+                     "PSRAM allocation failed: %u B (#%u, free=%u, largest=%u)",
+                     (unsigned)size, fails,
+                     (unsigned)heap_caps_get_free_size(DSH_PSRAM_CAPS),
+                     (unsigned)heap_caps_get_largest_free_block(DSH_PSRAM_CAPS));
+        }
+    }
+    return ptr;
 }
 
 static void psram_free(void *ptr)
@@ -4037,6 +4050,7 @@ static void dsh_task(void *arg)
 {
     (void)arg;
     int64_t last_ui_poll = 0;
+    int64_t last_heap_log = 0;
     for (;;) {
         int64_t now = now_us();
 
@@ -4085,6 +4099,30 @@ static void dsh_task(void *arg)
         s_net_active = want_active;
         service_state_to_u4(now, want_active);
         apply_ui();
+
+        /* 诊断日志：Wi-Fi/DSH 关注时段内每 10 秒打印一次堆余量与队列状态，
+         * 便于在“内存溢出 + SD 卡掉线”复现时从串口区分内部堆/DMA/PSRAM
+         * 紧张还是链路状态异常。无新增缓冲或后台定时器。 */
+        if (now - last_heap_log >= 10000000LL) {
+            last_heap_log = now;
+            if (s_wifi_connected || s_net_active || s_ui_visible) {
+                ESP_LOGI(TAG,
+                         "heap int=%u/%u/%u dma=%u/%u psram=%u/%u/%u tx=%u conn=%d evt=0x%x",
+                         (unsigned)heap_caps_get_free_size(
+                             MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                         (unsigned)heap_caps_get_minimum_free_size(
+                             MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                         (unsigned)heap_caps_get_largest_free_block(
+                             MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+                         (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_DMA),
+                         (unsigned)heap_caps_get_free_size(DSH_PSRAM_CAPS),
+                         (unsigned)heap_caps_get_minimum_free_size(DSH_PSRAM_CAPS),
+                         (unsigned)heap_caps_get_largest_free_block(DSH_PSRAM_CAPS),
+                         (unsigned)s_tx_count, s_active_conn,
+                         (unsigned)atomic_load(&s_evt_used));
+            }
+        }
 
         uint8_t idx;
         if (xQueueReceive(s_evt_q, &idx, pdMS_TO_TICKS(DSH_POLL_MS)) == pdTRUE) {

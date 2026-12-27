@@ -105,7 +105,13 @@ bool bt_app_work_dispatch(bt_app_cb_t p_cback, uint16_t event, void *p_params, i
             if (p_copy_cback) {
                 p_copy_cback(msg.param, p_params, param_len);
             }
-            return bt_app_send_msg(&msg);
+            if (bt_app_send_msg(&msg)) {
+                return true;
+            }
+            /* 队列满时旧实现直接返回 false，msg.param 永远不会被任务释放。
+             * Wi-Fi/DSH 事件偶尔突发会触发队列满，逐次泄漏参数块。 */
+            free(msg.param);
+            return false;
         }
     }
 

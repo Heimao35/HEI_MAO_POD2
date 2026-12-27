@@ -569,6 +569,11 @@ bool u4_wifi_is_connected(void)
     return atomic_load(&s_connected_flag);
 }
 
+bool u4_wifi_is_enabled(void)
+{
+    return s_wifi_inited && s_wifi_started;
+}
+
 void *u4_wifi_get_netif(void)
 {
     return s_sta_netif;

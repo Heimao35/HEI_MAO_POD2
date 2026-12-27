@@ -24,6 +24,7 @@ static sdmmc_card_t *s_card = NULL;
 static atomic_bool s_mounted = false;
 static atomic_uint s_generation = 0;
 static SemaphoreHandle_t s_io_mutex;
+static SemaphoreHandle_t s_sdmmc_bus_mutex;
 static SemaphoreHandle_t s_evt_sem = NULL;
 static void (*s_audio_detach)(void);
 static void (*s_video_detach)(void);
@@ -106,8 +107,12 @@ static esp_err_t do_mount(void)
         .allocation_unit_size = 64 * 1024,
     };
 
+    /* slot0 的 host/slot 初始化与 sdmmc_card_init 会直接改写共享 SDMMC
+     * 时钟/位宽/活动槽，必须与 slot1（U4 SDIO）的普通事务互斥。 */
+    (void)sd_card_sdmmc_bus_lock(portMAX_DELAY);
     esp_err_t ret = esp_vfs_fat_sdmmc_mount(SD_MOUNT_POINT, &host, &slot,
                                              &mount_cfg, &s_card);
+    sd_card_sdmmc_bus_unlock();
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "SD mount failed: %s", esp_err_to_name(ret));
         s_card = NULL;
@@ -187,7 +192,9 @@ static void do_unmount(void)
     if (s_audio_detach) s_audio_detach();
     if (s_video_detach) s_video_detach();
     if (s_bulk_detach) s_bulk_detach();
+    (void)sd_card_sdmmc_bus_lock(portMAX_DELAY);
     esp_vfs_fat_sdcard_unmount(SD_MOUNT_POINT, s_card);
+    sd_card_sdmmc_bus_unlock();
     s_card = NULL;
     s_mounted = false;
     ++s_generation;
@@ -239,12 +246,14 @@ esp_err_t sd_card_init(void)
 {
     if (s_io_mutex) return ESP_ERR_INVALID_STATE;
     s_io_mutex = xSemaphoreCreateMutex();
+    s_sdmmc_bus_mutex = xSemaphoreCreateMutex();
     s_evt_sem = xSemaphoreCreateBinary();
     atomic_store(&s_safe_remount_requested, false);
-    if (!s_io_mutex || !s_evt_sem) {
+    if (!s_io_mutex || !s_sdmmc_bus_mutex || !s_evt_sem) {
         if (s_io_mutex) vSemaphoreDelete(s_io_mutex);
+        if (s_sdmmc_bus_mutex) vSemaphoreDelete(s_sdmmc_bus_mutex);
         if (s_evt_sem) vSemaphoreDelete(s_evt_sem);
-        s_io_mutex = NULL; s_evt_sem = NULL;
+        s_io_mutex = NULL; s_sdmmc_bus_mutex = NULL; s_evt_sem = NULL;
         return ESP_ERR_NO_MEM;
     }
 
@@ -293,3 +302,14 @@ bool sd_card_io_lock(TickType_t timeout)
     return s_io_mutex && xSemaphoreTake(s_io_mutex, timeout) == pdTRUE;
 }
 void sd_card_io_unlock(void) { xSemaphoreGive(s_io_mutex); }
+
+bool sd_card_sdmmc_bus_lock(TickType_t timeout)
+{
+    return s_sdmmc_bus_mutex &&
+           xSemaphoreTake(s_sdmmc_bus_mutex, timeout) == pdTRUE;
+}
+
+void sd_card_sdmmc_bus_unlock(void)
+{
+    if (s_sdmmc_bus_mutex) xSemaphoreGive(s_sdmmc_bus_mutex);
+}

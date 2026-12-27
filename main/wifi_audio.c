@@ -101,8 +101,10 @@ static void try_auto_connect(void)
         atomic_store(&s_state, WIFI_AUDIO_STATE_CONNECTING);
         ESP_LOGI(TAG, "Auto-connecting saved Wi-Fi %s", ssid);
     } else {
-        if (lock_data()) s_pending_valid = false;
-        unlock_data();
+        if (lock_data()) {
+            s_pending_valid = false;
+            unlock_data();
+        }
         ESP_LOGW(TAG, "Auto-connect not started: %s", esp_err_to_name(err));
     }
 }
@@ -241,13 +243,17 @@ esp_err_t wifi_audio_connect(const char *ssid, const char *password)
     }
     esp_err_t err = bt_link_wifi_connect(ssid, password);
     if (err != ESP_OK) {
-        if (lock_data()) s_pending_valid = false;
-        unlock_data();
+        if (lock_data()) {
+            s_pending_valid = false;
+            unlock_data();
+        }
         return err;
     }
     atomic_store(&s_connected, false);
-    if (lock_data()) s_connected_ssid[0] = '\0';
-    unlock_data();
+    if (lock_data()) {
+        s_connected_ssid[0] = '\0';
+        unlock_data();
+    }
     atomic_store(&s_state, WIFI_AUDIO_STATE_CONNECTING);
     return ESP_OK;
 }
@@ -328,8 +334,10 @@ void wifi_audio_forget_saved(void)
         unlock_data();
     }
     atomic_store(&s_connected, false);
-    if (lock_data()) s_connected_ssid[0] = '\0';
-    unlock_data();
+    if (lock_data()) {
+        s_connected_ssid[0] = '\0';
+        unlock_data();
+    }
     if (atomic_load(&s_enabled) && atomic_load(&s_link_ready)) {
         bt_link_wifi_forget();
         if (atomic_load(&s_state) == WIFI_AUDIO_STATE_CONNECTED ||
@@ -424,8 +432,10 @@ void wifi_audio_link_state(uint8_t state, uint8_t reason)
     }
     if (mapped == WIFI_AUDIO_STATE_ERROR) {
         atomic_store(&s_connected, false);
-        if (lock_data()) s_connected_ssid[0] = '\0';
-        unlock_data();
+        if (lock_data()) {
+            s_connected_ssid[0] = '\0';
+            unlock_data();
+        }
     }
     atomic_store(&s_state, mapped);
 }
@@ -462,8 +472,10 @@ void wifi_audio_link_disconnected(uint8_t reason)
 {
     (void)reason;
     atomic_store(&s_connected, false);
-    if (lock_data()) s_connected_ssid[0] = '\0';
-    unlock_data();
+    if (lock_data()) {
+        s_connected_ssid[0] = '\0';
+        unlock_data();
+    }
     if (atomic_load(&s_state) == WIFI_AUDIO_STATE_CONNECTED)
         atomic_store(&s_state, WIFI_AUDIO_STATE_ON);
 }

@@ -28,7 +28,9 @@
 #include <unistd.h>
 
 #include "cJSON.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -471,6 +473,7 @@ static void dsh_task(void *arg)
 {
     (void)arg;
     int64_t last_log_us = 0;
+    int64_t last_heap_log_us = 0;
     for (;;) {
         int64_t now = esp_timer_get_time();
         service_cmds();
@@ -496,6 +499,22 @@ static void dsh_task(void *arg)
             accept_conns();
             service_tcp_rx();
             service_pending_tx(esp_timer_get_time());
+        }
+        /* Wi-Fi/DSH 启用时每 10 秒报告 U4 内部堆，配合 P4 侧日志定位
+         * 是 U4 堆紧张、P4 PSRAM 不足还是 SDMMC/SDIO 链路问题。 */
+        now = esp_timer_get_time();
+        if (now - last_heap_log_us >= 10000000LL) {
+            last_heap_log_us = now;
+            if (u4_wifi_is_enabled() || s_servers_open) {
+                ESP_LOGI(TAG,
+                         "heap free=%lu min=%lu largest=%lu servers=%d active=%d",
+                         (unsigned long)esp_get_free_heap_size(),
+                         (unsigned long)heap_caps_get_minimum_free_size(
+                             MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                         (unsigned long)heap_caps_get_largest_free_block(
+                             MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                         s_servers_open ? 1 : 0, s_active ? 1 : 0);
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(DSH_POLL_MS));
     }
@@ -537,6 +556,19 @@ bool u4_dsh_handle_host_cmd(const uint8_t *payload, size_t len)
     if (arg_len > LINK_MAX_PAYLOAD - 1U) return true;
     dsh_cmd_t *cmd = malloc(sizeof(*cmd) + arg_len);
     if (!cmd) {
+        static int64_t last_oom_log_us;
+        int64_t now = esp_timer_get_time();
+        if (now - last_oom_log_us >= 5000000LL) {
+            last_oom_log_us = now;
+            ESP_LOGE(TAG,
+                     "command alloc failed (%u B): free=%lu min=%lu largest=%lu",
+                     (unsigned)(sizeof(*cmd) + arg_len),
+                     (unsigned long)esp_get_free_heap_size(),
+                     (unsigned long)heap_caps_get_minimum_free_size(
+                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (unsigned long)heap_caps_get_largest_free_block(
+                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        }
         if (opcode == LINK_CMD_DSH_SEND && arg_len >= 3) {
             link_send_dsh_ack(payload[1],
                               (uint16_t)(payload[2] | (payload[3] << 8)),

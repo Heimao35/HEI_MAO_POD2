@@ -34,6 +34,7 @@
 #include "wifi_audio.h"
 #include "dsh_monitor.h"
 #include "link_protocol.h"
+#include "sd_card.h"
 #include "u4_power.h"
 #include "driver/gpio.h"
 #include "driver/sdmmc_host.h"
@@ -74,6 +75,8 @@ static const char *TAG = "bt_link";
 #define BT_LINK_REG_POLL_MS 500
 #define BT_LINK_REG_FAIL_LIMIT 3
 #define BT_LINK_MAX_SEND_FAILS 20
+/* SDMMC 主机重配置锁的等待上限；仅在 SD 卡挂载/卸载重配置期间短暂竞争。 */
+#define BT_LINK_SDMMC_BUS_TIMEOUT_MS 500
 
 /* A2DP 媒体流空闲停流策略。
  *
@@ -204,6 +207,86 @@ static size_t s_rx_len;
 static DRAM_DMA_ALIGNED_ATTR uint8_t s_tx_buf[BT_LINK_TX_MAX];
 static DRAM_DMA_ALIGNED_ATTR uint8_t s_rx_chunk[256];
 
+/* ============================ SDMMC 共享主机串行化 ============================ */
+
+/* slot0（SD 卡）与 slot1（U4 SDIO）共享同一 SDMMC 控制器的时钟/位宽/
+ * 活动槽状态。普通事务由 IDF 内部互斥量串行化，但 init_slot/deinit_slot/
+ * sdmmc_card_init 以及它们内部的时钟更新不经过该事务锁。这里用
+ * sd_card_sdmmc_bus_lock 包住 slot1 的每次 ESSL 事务，SD 卡的挂载/卸载
+ * 也在该锁内完成重配置，避免链路重开或 SD 卡重挂载时互相破坏时序，
+ * 出现 SDIO 超时与 SD 卡读取失败/掉线。 */
+static bool bt_essl_bus_lock(void)
+{
+    return sd_card_sdmmc_bus_lock(
+        pdMS_TO_TICKS(BT_LINK_SDMMC_BUS_TIMEOUT_MS));
+}
+
+static void bt_essl_bus_unlock(void)
+{
+    sd_card_sdmmc_bus_unlock();
+}
+
+static esp_err_t bt_essl_send_packet(essl_handle_t handle, const void *data,
+                                     size_t len, uint32_t wait_ms)
+{
+    if (!handle) return ESP_ERR_INVALID_STATE;
+    if (!bt_essl_bus_lock()) return ESP_ERR_TIMEOUT;
+    esp_err_t err = essl_send_packet(handle, data, len, wait_ms);
+    bt_essl_bus_unlock();
+    return err;
+}
+
+static esp_err_t bt_essl_read_reg(essl_handle_t handle, uint8_t addr,
+                                  uint8_t *out, uint32_t wait_ms)
+{
+    if (!handle) return ESP_ERR_INVALID_STATE;
+    if (!bt_essl_bus_lock()) return ESP_ERR_TIMEOUT;
+    esp_err_t err = essl_read_reg(handle, addr, out, wait_ms);
+    bt_essl_bus_unlock();
+    return err;
+}
+
+static esp_err_t bt_essl_get_rx_data_size(essl_handle_t handle,
+                                          uint32_t *out, uint32_t wait_ms)
+{
+    if (!handle) return ESP_ERR_INVALID_STATE;
+    if (!bt_essl_bus_lock()) return ESP_ERR_TIMEOUT;
+    esp_err_t err = essl_get_rx_data_size(handle, out, wait_ms);
+    bt_essl_bus_unlock();
+    return err;
+}
+
+static esp_err_t bt_essl_get_packet(essl_handle_t handle, void *out,
+                                    size_t size, size_t *out_len,
+                                    uint32_t wait_ms)
+{
+    if (!handle) return ESP_ERR_INVALID_STATE;
+    if (!bt_essl_bus_lock()) return ESP_ERR_TIMEOUT;
+    esp_err_t err = essl_get_packet(handle, out, size, out_len, wait_ms);
+    bt_essl_bus_unlock();
+    return err;
+}
+
+static esp_err_t bt_essl_get_intr(essl_handle_t handle, uint32_t *raw,
+                                  uint32_t *st, uint32_t wait_ms)
+{
+    if (!handle) return ESP_ERR_INVALID_STATE;
+    if (!bt_essl_bus_lock()) return ESP_ERR_TIMEOUT;
+    esp_err_t err = essl_get_intr(handle, raw, st, wait_ms);
+    bt_essl_bus_unlock();
+    return err;
+}
+
+static esp_err_t bt_essl_clear_intr(essl_handle_t handle, uint32_t mask,
+                                    uint32_t wait_ms)
+{
+    if (!handle) return ESP_ERR_INVALID_STATE;
+    if (!bt_essl_bus_lock()) return ESP_ERR_TIMEOUT;
+    esp_err_t err = essl_clear_intr(handle, mask, wait_ms);
+    bt_essl_bus_unlock();
+    return err;
+}
+
 /* ============================ 小工具 ============================ */
 
 static void send_cmd(uint8_t opcode, const void *arg, size_t arg_len)
@@ -229,7 +312,7 @@ static void send_cmd(uint8_t opcode, const void *arg, size_t arg_len)
     if (padded > total) memset(s_tx_buf + total, 0, padded - total);
     if (padded > sizeof(s_tx_buf)) return;
 
-    esp_err_t err = essl_send_packet(s_essl, s_tx_buf, padded, 100);
+    esp_err_t err = bt_essl_send_packet(s_essl, s_tx_buf, padded, 100);
     if (err == ESP_OK) {
         s_send_failures = 0;
     } else {
@@ -327,7 +410,7 @@ static void dsh_tx_send_slot(uint8_t slot)
     hdr->crc = link_crc_packet(s_tx_buf, s_tx_buf + LINK_HEADER_BYTES,
                                payload_len);
     if (padded > total) memset(s_tx_buf + total, 0, padded - total);
-    esp_err_t err = essl_send_packet(s_essl, s_tx_buf, padded, 100);
+    esp_err_t err = bt_essl_send_packet(s_essl, s_tx_buf, padded, 100);
     if (err != ESP_OK) {
         ++s_send_failures;
         ESP_LOGW(TAG, "send DSH cmd %u failed: %s", (unsigned)t->opcode,
@@ -675,12 +758,12 @@ static void rx_poll(void)
 {
     for (;;) {
         uint32_t available = 0;
-        if (essl_get_rx_data_size(s_essl, &available, 0) != ESP_OK) return;
+        if (bt_essl_get_rx_data_size(s_essl, &available, 0) != ESP_OK) return;
         if (!available) break;
 
         size_t want = available < sizeof(s_rx_chunk) ? available : sizeof(s_rx_chunk);
         size_t got = 0;
-        esp_err_t err = essl_get_packet(s_essl, s_rx_chunk, want, &got, 0);
+        esp_err_t err = bt_essl_get_packet(s_essl, s_rx_chunk, want, &got, 0);
         if ((err != ESP_OK && err != ESP_ERR_NOT_FINISHED) || got == 0) {
             if (err != ESP_ERR_NOT_FOUND)
                 ESP_LOGW(TAG, "essl_get_packet: %s", esp_err_to_name(err));
@@ -750,7 +833,14 @@ static void link_close(void)
     s_send_failures = 0;
     s_reg_failures = 0;
 
-    sdio_release_resources();
+    /* slot1 deinit 会改写共享 SDMMC 主机状态；与 slot0 的挂载/卸载和
+     * 文件事务串行化，避免链路关闭时把正在进行的 SD 卡读取打断。 */
+    if (sd_card_io_lock(portMAX_DELAY)) {
+        sdio_release_resources();
+        sd_card_io_unlock();
+    } else {
+        sdio_release_resources();
+    }
 }
 
 /**
@@ -760,7 +850,7 @@ static void link_close(void)
  * 4-bit、无卡检测，使用板上的外部上拉；GPIO 矩阵仅配置实际使用的
  * 6 根线，d4..d7 设为 NC，避免与 slot0 的 SD 卡引脚冲突。
  */
-static esp_err_t link_open(void)
+static esp_err_t link_open_inner(void)
 {
     esp_err_t err;
 
@@ -861,15 +951,37 @@ static esp_err_t link_open(void)
     /* 先读协议版本；U4 的 link_init 在 BT 初始化之前完成，正常情况下
      * 此时应为 1。版本不对不立即关闭链路，交给后续 HELLO/周期检查。 */
     uint8_t version = 0;
-    esp_err_t verr = essl_read_reg(handle, LINK_REG_VERSION, &version, 100);
+    esp_err_t verr = bt_essl_read_reg(handle, LINK_REG_VERSION, &version, 100);
     if (verr == ESP_OK && version == LINK_PROTO_VERSION)
         ESP_LOGI(TAG, "U4 SDIO slave detected, protocol v%u", (unsigned)version);
     else
         ESP_LOGW(TAG, "U4 version read failed/unexpected (%s, v%u)",
                  esp_err_to_name(verr), (unsigned)version);
 
+    ESP_LOGI(TAG, "SDIO link open: int=%u/%u/%u dma=%u/%u psram=%u",
+             (unsigned)heap_caps_get_free_size(
+                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_minimum_free_size(
+                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(
+                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     send_hello();
     return ESP_OK;
+}
+
+/* 包住整个 slot1 初始化过程：sdmmc_host_init_slot()/sdmmc_card_init()/
+ * essl_init() 中的时钟、位宽和命令不全部受 IDF 事务锁保护，必须与
+ * slot0（SD 卡）文件访问及重挂载互斥。拿不到 SD 锁时返回 TIMEOUT，
+ * 由 link_task 在后续重试，绝不能一边传 SD 卡数据一边重配 slot1。 */
+static esp_err_t link_open(void)
+{
+    if (!sd_card_io_lock(pdMS_TO_TICKS(2000))) return ESP_ERR_TIMEOUT;
+    esp_err_t err = link_open_inner();
+    sd_card_io_unlock();
+    return err;
 }
 
 /* ============================ 周期寄存器检查 ============================ */
@@ -881,43 +993,68 @@ static esp_err_t link_open(void)
  * 变回 0 才认为 U4 重启，并重新握手。读取 flags 主要用于日志确认
  * HELLO 已让 U4 关闭测试音。
  */
+static void link_mark_lost(const char *reason)
+{
+    if (!s_hello_confirmed && !atomic_load(&s_ready)) return;
+    ESP_LOGW(TAG,
+             "U4 link lost (%s); heap int=%u dma=%u psram=%u",
+             reason ? reason : "unknown",
+             (unsigned)heap_caps_get_free_size(
+                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    atomic_store(&s_ready, false);
+    bt_audio_link_set_ready(false);
+    wifi_audio_link_set_ready(false);
+    s_hello_confirmed = false;
+    s_wifi_cmd_sent = false;
+}
+
 static void poll_registers(int64_t now)
 {
     if (now - s_last_reg_us < (int64_t)BT_LINK_REG_POLL_MS * 1000) return;
     s_last_reg_us = now;
 
     uint8_t version = 0;
-    esp_err_t err = essl_read_reg(s_essl, LINK_REG_VERSION, &version, 100);
+    esp_err_t err = bt_essl_read_reg(s_essl, LINK_REG_VERSION, &version, 100);
     if (err != ESP_OK || version != LINK_PROTO_VERSION) {
         ++s_reg_failures;
-        if (s_hello_confirmed || atomic_load(&s_ready)) {
-            ESP_LOGW(TAG, "U4 link lost (version=%u, %s)",
-                     (unsigned)version, esp_err_to_name(err));
-            atomic_store(&s_ready, false);
-            bt_audio_link_set_ready(false);
-            wifi_audio_link_set_ready(false);
-            s_hello_confirmed = false;
-            s_wifi_cmd_sent = false;
+        ESP_LOGW(TAG, "U4 version read failed (%u/%u, v%u, %s)",
+                 s_reg_failures, BT_LINK_REG_FAIL_LIMIT,
+                 (unsigned)version, esp_err_to_name(err));
+        /* 单次 CMD52 失败可能只是瞬时 CRC/总线切换；连续 3 次（约 1.5 秒）
+         * 失败才认为 U4 复位/链路丢失。旧实现首次失败就清掉 Wi-Fi ready，
+         * 会触发 DSH 断线、Wi-Fi 自动重连和 U4 套接字重建的连锁反应。 */
+        if (s_reg_failures >= BT_LINK_REG_FAIL_LIMIT) {
+            link_mark_lost("version read failed");
+            /* 把重试基准设为当前时刻：主循环 1 秒后重发 HELLO，避免 0 值
+             * 让重发条件永远不成立。 */
+            s_last_hello_us = now;
         }
-        /* 把重试基准设为当前时刻：主循环 1 秒后重发 HELLO，避免 0 值
-         * 让重发条件永远不成立。 */
-        s_last_hello_us = now;
         return;
     }
-    s_reg_failures = 0;
 
     if (s_hello_confirmed) {
         uint8_t flags = 0;
-        if (essl_read_reg(s_essl, LINK_REG_FLAGS, &flags, 100) == ESP_OK) {
-            if (!(flags & LINK_FLAG_HOST_PRESENT)) {
-                /* host present 未置位说明 U4 没收到合法 HELLO，重试。 */
-                s_hello_confirmed = false;
+        err = bt_essl_read_reg(s_essl, LINK_REG_FLAGS, &flags, 100);
+        if (err != ESP_OK) {
+            ++s_reg_failures;
+            ESP_LOGW(TAG, "U4 flags read failed (%u/%u, %s)",
+                     s_reg_failures, BT_LINK_REG_FAIL_LIMIT,
+                     esp_err_to_name(err));
+            if (s_reg_failures >= BT_LINK_REG_FAIL_LIMIT) {
+                link_mark_lost("flags read failed");
                 s_last_hello_us = now;
             }
-        } else {
-            ++s_reg_failures;
+            return;
+        }
+        if (!(flags & LINK_FLAG_HOST_PRESENT)) {
+            /* host present 未置位说明 U4 没收到合法 HELLO，重试。 */
+            s_hello_confirmed = false;
+            s_last_hello_us = now;
         }
     }
+    s_reg_failures = 0;
 }
 
 /* ============================ 命令处理 ============================ */
@@ -1127,7 +1264,7 @@ static void send_pcm(int64_t now)
 
     if (queued >= 4U) {
         uint8_t credit = 0;
-        if (essl_read_reg(s_essl, LINK_REG_PCM_CREDIT, &credit, 50) == ESP_OK) {
+        if (bt_essl_read_reg(s_essl, LINK_REG_PCM_CREDIT, &credit, 50) == ESP_OK) {
             size_t allow = (size_t)credit * 256U;
             while (allow >= 16U) {
                 size_t want = allow - LINK_HEADER_BYTES;
@@ -1150,7 +1287,7 @@ static void send_pcm(int64_t now)
                 size_t padded = (total + 3U) & ~(size_t)3U;
                 if (padded > total) memset(s_tx_buf + total, 0, padded - total);
 
-                if (essl_send_packet(s_essl, s_tx_buf, padded, 50) != ESP_OK) {
+                if (bt_essl_send_packet(s_essl, s_tx_buf, padded, 50) != ESP_OK) {
                     ++s_send_failures;
                     break;
                 }
@@ -1314,8 +1451,8 @@ static void link_task(void *arg)
         esp_err_t err = essl_wait_int(s_essl, BT_LINK_WAIT_MS);
         if (err == ESP_OK) {
             uint32_t raw = 0, st = 0;
-            if (essl_get_intr(s_essl, &raw, &st, 0) == ESP_OK && raw)
-                essl_clear_intr(s_essl, raw, 0);
+            if (bt_essl_get_intr(s_essl, &raw, &st, 0) == ESP_OK && raw)
+                bt_essl_clear_intr(s_essl, raw, 0);
         }
         /* 即使没有中断也轮询一次，防止漏中断后事件滞留。 */
         rx_poll();
