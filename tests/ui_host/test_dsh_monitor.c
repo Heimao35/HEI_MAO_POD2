@@ -202,6 +202,8 @@ int main(void)
     lv_obj_t *voice_back = lv_obj_get_child(page, 9);
     lv_obj_t *voice_send = lv_obj_get_child(page, 10);
     lv_obj_t *stop = lv_obj_get_child(page, 11);
+    lv_obj_t *voice_textarea = lv_obj_get_child(voice_input, 0);
+    lv_obj_t *voice_hint = lv_obj_get_child(voice_input, 1);
     assert(lv_obj_check_type(title, &lv_label_class));
     assert(lv_obj_check_type(status_row, &lv_obj_class));
     assert(lv_obj_get_child_count(status_row) == 2);
@@ -247,6 +249,30 @@ int main(void)
     assert(lv_obj_has_flag(voice_send, LV_OBJ_FLAG_HIDDEN));
     assert(lv_obj_get_width(voice_input) == DSH_VOICE_INPUT_W &&
            lv_obj_get_height(voice_input) == DSH_VOICE_INPUT_H);
+    assert(lv_obj_get_child_count(voice_input) == 2);
+    assert(lv_obj_check_type(voice_textarea, &lv_textarea_class));
+    assert(lv_obj_check_type(voice_hint, &lv_label_class));
+    assert(lv_obj_get_width(voice_textarea) ==
+           DSH_VOICE_INPUT_W - 2 * DSH_VOICE_INPUT_PAD);
+    assert(lv_obj_get_height(voice_textarea) == DSH_VOICE_INPUT_TEXT_H);
+    assert(lv_obj_get_x(voice_textarea) == DSH_VOICE_INPUT_PAD);
+    assert(lv_obj_get_y(voice_textarea) == DSH_VOICE_INPUT_PAD);
+    assert(!strcmp(lv_textarea_get_placeholder_text(voice_textarea),
+                   "按住麦克风说话"));
+    assert(!strcmp(lv_textarea_get_text(voice_textarea), ""));
+    assert(!lv_textarea_get_cursor_click_pos(voice_textarea));
+    /* 光标：2px 白色左竖线，500ms 闪烁；占位文字为次要灰。 */
+    assert(lv_obj_get_style_border_width(voice_textarea,
+                                         LV_PART_CURSOR) == 2);
+    assert(lv_obj_get_style_border_side(voice_textarea,
+                                        LV_PART_CURSOR) ==
+           LV_BORDER_SIDE_LEFT);
+    assert(lv_obj_get_style_anim_duration(voice_textarea,
+                                          LV_PART_CURSOR) ==
+           DSH_VOICE_CURSOR_BLINK_MS);
+    assert(lv_color_eq(lv_obj_get_style_text_color(
+                           voice_textarea, LV_PART_TEXTAREA_PLACEHOLDER),
+                       UI_COLOR_TEXT_MUTED));
     assert(lv_obj_get_width(voice_back) == DSH_VOICE_AUX_SIZE &&
            lv_obj_get_height(voice_back) == DSH_VOICE_AUX_SIZE);
     assert(lv_obj_get_width(voice_send) == DSH_VOICE_AUX_SIZE &&
@@ -1024,7 +1050,10 @@ int main(void)
     assert(!lv_obj_has_flag(voice_send, LV_OBJ_FLAG_HIDDEN));
     assert(lv_obj_has_state(voice_send, LV_STATE_DISABLED));
     assert(lv_obj_has_state(voice_back, LV_STATE_DISABLED));
-    assert(!strcmp(lv_label_get_text(s_voice_text_label), "按住麦克风说话"));
+    assert(!strcmp(lv_textarea_get_text(voice_textarea), ""));
+    assert(!strcmp(lv_textarea_get_placeholder_text(voice_textarea),
+                   "按住麦克风说话"));
+    assert(lv_textarea_get_cursor_pos(voice_textarea) == 0);
     advance_anim();
     assert(s_btn_phase == BTN_PHASE_IDLE && s_btn_pose == BTN_POSE_VOICE);
     assert(lv_obj_get_x(stop) == DSH_VOICE_BTN_X);
@@ -1054,26 +1083,54 @@ int main(void)
     assert(!lv_obj_has_flag(s_voice_hint_label, LV_OBJ_FLAG_HIDDEN));
     assert(!strcmp(lv_label_get_text(s_voice_hint_label), "识别失败，请重试"));
 
-    /* 输入框显示识别文字；退格按 UTF-8 字符逐个删除。 */
+    /* 连续两次识别自动追加，不覆盖上一段；光标始终在末尾。 */
     ui_dsh_monitor_set_voice_status(NULL, false);
-    ui_dsh_monitor_set_voice_text("你好abc");
-    assert(!strcmp(lv_label_get_text(s_voice_text_label), "你好abc"));
+    ui_dsh_monitor_append_voice_text("你好abc");
+    assert(!strcmp(lv_textarea_get_text(voice_textarea), "你好abc"));
+    assert(lv_textarea_get_cursor_pos(voice_textarea) == 5);
     assert(!lv_obj_has_state(voice_send, LV_STATE_DISABLED));
     assert(!lv_obj_has_state(voice_back, LV_STATE_DISABLED));
-    lv_obj_send_event(voice_back, LV_EVENT_CLICKED, NULL);
-    assert(!strcmp(lv_label_get_text(s_voice_text_label), "你好ab"));
-    ui_dsh_monitor_set_voice_text("你好");
-    lv_obj_send_event(voice_back, LV_EVENT_CLICKED, NULL);
-    assert(!strcmp(lv_label_get_text(s_voice_text_label), "你"));
-    lv_obj_send_event(voice_back, LV_EVENT_CLICKED, NULL);
-    assert(!strcmp(lv_label_get_text(s_voice_text_label), "按住麦克风说话"));
-    assert(lv_obj_has_state(voice_back, LV_STATE_DISABLED));
-    assert(lv_obj_has_state(voice_send, LV_STATE_DISABLED));
+    ui_dsh_monitor_append_voice_text("，世界");
+    assert(!strcmp(lv_textarea_get_text(voice_textarea), "你好abc，世界"));
+    assert(lv_textarea_get_cursor_pos(voice_textarea) == 8);
+    ui_dsh_monitor_append_voice_text("");
+    assert(!strcmp(lv_textarea_get_text(voice_textarea), "你好abc，世界"));
 
-    /* 发送成功：文本回调收到文字，voice_sent(true) 关闭并动画返回。 */
-    ui_dsh_monitor_set_voice_text("测试发送文本");
+    /* 退格按 UTF-8 字符逐个删除，并保持光标在剩余文字末尾。 */
+    lv_obj_send_event(voice_back, LV_EVENT_CLICKED, NULL);
+    assert(!strcmp(lv_textarea_get_text(voice_textarea), "你好abc，世"));
+    assert(lv_textarea_get_cursor_pos(voice_textarea) == 7);
+    lv_obj_send_event(voice_back, LV_EVENT_CLICKED, NULL);
+    assert(!strcmp(lv_textarea_get_text(voice_textarea), "你好abc，"));
+    ui_dsh_monitor_append_voice_text("世界");
+    assert(!strcmp(lv_textarea_get_text(voice_textarea), "你好abc，世界"));
+    assert(lv_textarea_get_cursor_pos(voice_textarea) == 8);
+
+    /* 关闭语音模式不丢失草稿；重新打开仍保留并可在末尾继续追加。 */
+    lv_obj_send_event(voice_overlay, LV_EVENT_CLICKED, NULL);
+    assert(!s_voice_mode);
+    assert(lv_obj_has_flag(voice_overlay, LV_OBJ_FLAG_HIDDEN));
+    advance_anim();
+    assert(lv_obj_get_x(stop) == DSH_STOP_SHOWN_X);
+    assert(s_btn_kind == BTN_KIND_MIC);
+    ui_dsh_monitor_append_voice_text("关闭期间不写入");
+    assert(!strcmp(s_voice_text, "你好abc，世界"));
+    lv_obj_send_event(stop, LV_EVENT_CLICKED, NULL);
+    advance_anim();
+    assert(s_voice_mode);
+    assert(!strcmp(lv_textarea_get_text(voice_textarea), "你好abc，世界"));
+    assert(lv_textarea_get_cursor_pos(voice_textarea) == 8);
+    assert(!lv_obj_has_state(voice_back, LV_STATE_DISABLED));
+    assert(!lv_obj_has_state(voice_send, LV_STATE_DISABLED));
+    ui_dsh_monitor_append_voice_text("第二段");
+    assert(!strcmp(lv_textarea_get_text(voice_textarea),
+                   "你好abc，世界第二段"));
+    assert(lv_textarea_get_cursor_pos(voice_textarea) == 11);
+
+    /* 发送成功：回调收到完整衔接文本，清空草稿并动画返回。 */
     lv_obj_send_event(voice_send, LV_EVENT_CLICKED, NULL);
-    assert(send_count == 1 && !strcmp(send_text, "测试发送文本"));
+    assert(send_count == 1 &&
+           !strcmp(send_text, "你好abc，世界第二段"));
     assert(s_voice_sending);
     assert(lv_obj_has_state(voice_send, LV_STATE_DISABLED));
     ui_dsh_monitor_voice_sent(true, NULL);
@@ -1086,17 +1143,19 @@ int main(void)
     assert(lv_obj_get_x(stop) == DSH_STOP_SHOWN_X);
     assert(lv_obj_get_y(stop) == DSH_STOP_Y);
     assert(s_btn_pose == BTN_POSE_SHOWN && s_btn_kind == BTN_KIND_MIC);
+    assert(s_voice_text[0] == '\0');
+    assert(!strcmp(lv_textarea_get_text(voice_textarea), ""));
 
-    /* 发送失败：保留文字并显示错误；点击外部区域关闭。 */
+    /* 发送失败：保留文字并显示错误；点击外部区域关闭但草稿仍在。 */
     lv_obj_send_event(stop, LV_EVENT_CLICKED, NULL);
     advance_anim();
     assert(s_voice_mode);
-    ui_dsh_monitor_set_voice_text("保留内容");
+    ui_dsh_monitor_append_voice_text("保留内容");
     lv_obj_send_event(voice_send, LV_EVENT_CLICKED, NULL);
     assert(send_count == 2);
     ui_dsh_monitor_voice_sent(false, "发送失败测试");
     assert(s_voice_mode && !s_voice_sending);
-    assert(!strcmp(lv_label_get_text(s_voice_text_label), "保留内容"));
+    assert(!strcmp(lv_textarea_get_text(voice_textarea), "保留内容"));
     assert(!strcmp(lv_label_get_text(s_voice_hint_label), "发送失败测试"));
     assert(!lv_obj_has_state(voice_send, LV_STATE_DISABLED));
     lv_obj_send_event(voice_overlay, LV_EVENT_CLICKED, NULL);
@@ -1104,16 +1163,20 @@ int main(void)
     advance_anim();
     assert(lv_obj_get_x(stop) == DSH_STOP_SHOWN_X);
     assert(s_btn_kind == BTN_KIND_MIC);
+    assert(!strcmp(s_voice_text, "保留内容"));
 
-    /* 录音中点击外部：触发 VOICE_CANCEL 并关闭。 */
+    /* 录音中点击外部：触发 VOICE_CANCEL 并关闭，已有草稿仍保留。 */
     lv_obj_send_event(stop, LV_EVENT_CLICKED, NULL);
     advance_anim();
+    assert(s_voice_mode);
+    assert(!strcmp(lv_textarea_get_text(voice_textarea), "保留内容"));
     lv_obj_send_event(stop, LV_EVENT_PRESSED, NULL);
     assert(s_voice_recording);
     unsigned before_vcancel = voice_cancel_count;
     lv_obj_send_event(voice_overlay, LV_EVENT_CLICKED, NULL);
     assert(!s_voice_mode && !s_voice_recording);
     assert(voice_cancel_count == before_vcancel + 1);
+    assert(!strcmp(s_voice_text, "保留内容"));
     advance_anim();
     assert(lv_obj_get_x(stop) == DSH_STOP_SHOWN_X);
 
@@ -1140,31 +1203,72 @@ int main(void)
     assert(lv_obj_get_x(stop) == DSH_STOP_SHOWN_X);
     assert(!lv_obj_has_flag(mic_icon, LV_OBJ_FLAG_HIDDEN));
 
-    /* 语音模式中任务开始运行：收起并切到停止键。 */
+    /* 语音模式中任务开始运行：收起并切到停止键；关闭后草稿仍保留，
+     * 迟到的发送成功结果（模式已关闭）才清空草稿。 */
     lv_obj_send_event(stop, LV_EVENT_CLICKED, NULL);
     advance_anim();
     assert(s_voice_mode);
+    assert(!strcmp(lv_textarea_get_text(voice_textarea), "保留内容"));
     ui_dsh_monitor_set_controls(true, false);
     assert(!s_voice_mode);
+    assert(!strcmp(s_voice_text, "保留内容"));
     assert(s_btn_phase == BTN_PHASE_SWAP_OUT);
     advance_anim();
     assert(s_btn_kind == BTN_KIND_STOP);
     advance_anim();
     assert(lv_obj_get_x(stop) == DSH_STOP_SHOWN_X && s_btn_kind == BTN_KIND_STOP);
+    ui_dsh_monitor_voice_sent(true, NULL);
+    assert(s_voice_text[0] == '\0');
+    assert(!strcmp(lv_textarea_get_text(voice_textarea), ""));
 
-    /* 锁屏/离开模式会立即收起语音输入并复位按钮。 */
+    /* 锁屏/离开模式会立即收起语音输入并复位按钮，但保留草稿。 */
     ui_dsh_monitor_set_controls(false, true);
     advance_anim();
     advance_anim();
     lv_obj_send_event(stop, LV_EVENT_CLICKED, NULL);
     advance_anim();
     assert(s_voice_mode);
+    assert(!strcmp(lv_textarea_get_text(voice_textarea), ""));
+    ui_dsh_monitor_append_voice_text("锁屏草稿");
     ui_dsh_monitor_close_for_lock();
     assert(!s_voice_mode);
     assert(lv_obj_has_flag(voice_overlay, LV_OBJ_FLAG_HIDDEN));
     assert(lv_obj_has_flag(voice_input, LV_OBJ_FLAG_HIDDEN));
     assert(lv_obj_get_x(stop) == DSH_STOP_SHOWN_X);
     assert(s_btn_kind == BTN_KIND_MIC);
+    assert(!strcmp(s_voice_text, "锁屏草稿"));
+
+    /* 锁屏后重新进入：草稿与光标位置恢复；全部退格后恢复为空/禁用态。 */
+    lv_obj_send_event(stop, LV_EVENT_CLICKED, NULL);
+    advance_anim();
+    assert(s_voice_mode);
+    assert(!strcmp(lv_textarea_get_text(voice_textarea), "锁屏草稿"));
+    assert(lv_textarea_get_cursor_pos(voice_textarea) == 4);
+    for (unsigned i = 0; i < 4; ++i)
+        lv_obj_send_event(voice_back, LV_EVENT_CLICKED, NULL);
+    assert(!strcmp(lv_textarea_get_text(voice_textarea), ""));
+    assert(lv_obj_has_state(voice_back, LV_STATE_DISABLED));
+    assert(lv_obj_has_state(voice_send, LV_STATE_DISABLED));
+
+    /* 追加长度上限：按 UTF-8 边界截断，不追加半个汉字；满后忽略新文字。 */
+    char big[1022];
+    memset(big, 'a', 1021);
+    big[1021] = '\0';
+    ui_dsh_monitor_append_voice_text(big);
+    assert(strlen(lv_textarea_get_text(voice_textarea)) == 1021);
+    assert(lv_textarea_get_cursor_pos(voice_textarea) == 1021);
+    ui_dsh_monitor_append_voice_text("你好");
+    assert(strlen(s_voice_text) == 1024);
+    assert(strlen(lv_textarea_get_text(voice_textarea)) == 1024);
+    assert(!strcmp(s_voice_text + 1021, "你"));
+    assert(lv_textarea_get_cursor_pos(voice_textarea) == 1022);
+    ui_dsh_monitor_append_voice_text("好");
+    assert(strlen(s_voice_text) == 1024);
+    assert(!strcmp(s_voice_text + 1021, "你"));
+    lv_obj_send_event(voice_overlay, LV_EVENT_CLICKED, NULL);
+    assert(!s_voice_mode);
+    advance_anim();
+    assert(!strcmp(s_voice_text + 1021, "你"));
 
     /* 麦克风拔出：话筒键隐藏，无法进入语音模式。 */
     ui_dsh_monitor_set_microphone_present(false);

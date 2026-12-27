@@ -300,12 +300,14 @@ void ui_dsh_monitor_set_controls(bool stop_visible, bool mic_visible);
 void ui_dsh_monitor_set_microphone_present(bool present);
 
 /**
- * @brief 更新语音输入框中的识别文字（空字符串显示默认占位）。
+ * @brief 将一次识别结果追加到语音输入框草稿末尾。
  *
- * 仅影响 UI 本地文本；后端在识别完成后调用。文本按 UTF-8 字节截断到
- * UI_DSH_VOICE_TEXT_MAX，超出部分丢弃，不拆分 UTF-8 字符。
+ * 仅影响 UI 本地文本；后端在识别完成后调用。新文字自动接在已有草稿后面，
+ * 不覆盖之前的内容；输入框文字在关闭语音模式后仍保留，只有发送成功才清空。
+ * 总长度按 UTF-8 字节截断到 UI_DSH_VOICE_TEXT_MAX，不拆分 UTF-8 字符。
+ * 空字符串直接忽略；语音模式未打开时调用也不会修改草稿。
  */
-void ui_dsh_monitor_set_voice_text(const char *text);
+void ui_dsh_monitor_append_voice_text(const char *text);
 
 /**
  * @brief 设置/清除语音输入模式的状态提示（显示在输入框底部）。
@@ -324,8 +326,8 @@ void ui_dsh_monitor_set_voice_status(const char *status, bool error);
 void ui_dsh_monitor_set_voice_busy(bool busy);
 
 /**
- * @brief 上报发送结果：ok=true 关闭语音输入模式并收起输入框；false 时保留
- * 输入内容并在输入框底部显示 message（失败原因）。
+ * @brief 上报发送结果：ok=true 清空已发送草稿、关闭语音输入模式并收起
+ * 输入框；false 时保留输入内容并在输入框底部显示 message（失败原因）。
  */
 void ui_dsh_monitor_voice_sent(bool ok, const char *message);
 

@@ -3776,7 +3776,7 @@ static void apply_ui(void)
 
     /* 语音输入状态/文本/发送结果：只在持 LVGL 锁时发布到 UI。 */
     if (s_voice_ui_text_dirty) {
-        ui_dsh_monitor_set_voice_text(s_voice_ui_text);
+        ui_dsh_monitor_append_voice_text(s_voice_ui_text);
         s_voice_ui_text_dirty = false;
     }
     if (s_voice_ui_status_dirty) {

@@ -1,8 +1,8 @@
 # Hei Mao Pod
 
-Hei Mao Pod 是一台基于 **ESP32-P4** 的 460×460 便携多媒体播放器，带本地音乐、视频、图片、电子书、拍照、锁屏动画、自定义壁纸、触觉反馈、USB 声卡和蓝牙音频输出。
+Hei Mao Pod 是一台基于 **ESP32-P4** 的 460×460 便携多媒体播放器，带本地音乐、视频、图片、电子书、时钟/番茄钟/闹钟、拍照、锁屏动画、自定义壁纸、触觉反馈、USB 声卡、蓝牙音频输出、Wi-Fi 联网和 DSH 监控/语音输入。
 
-本仓库包含 P4 主固件、ESP32-U4WDH 蓝牙协处理器固件、PC 媒体转换工具（`HEI_MAO_POD_TOOL`）、媒体索引工具和主机回归测试。**不包含 PCB、原理图、外壳或物料清单**；硬件复刻请根据下面引脚表自行设计和核对。
+本仓库包含 P4 主固件、ESP32-U4WDH 蓝牙/Wi-Fi 协处理器固件、DSH 设备桥接插件（`dsh-device-bridge/`）、PC 媒体转换工具（`HEI_MAO_POD_TOOL`）、媒体索引工具和主机回归测试。**不包含 PCB、原理图、外壳或物料清单**；硬件复刻请根据下面引脚表自行设计和核对。DSH 语音识别使用的本地 faster-whisper sidecar 不随仓库分发，当前开发机部署在 `F:\PROJECT\HEI_MAO_POD_2\dsh-whisper`。
 
 > **当前硬件版本说明**
 >
@@ -16,12 +16,16 @@ Hei Mao Pod 是一台基于 **ESP32-P4** 的 460×460 便携多媒体播放器�
 - 视频：460×460 裸 MJPEG，可选同步 WAV 音轨和可拖动定位的 `.vix` 索引。
 - 图片：460×460 JPEG 浏览、缩略图、全屏查看和壁纸选择；同时支持相机目录的原生尺寸照片（如 1920×1080）等比缩放显示。
 - 电子书：UTF-8 TXT、可选封面、阅读进度保存。
-- 拍照：OV5647 实时预览（460×460）、单张 1920×1080 JPEG 拍照保存到 `MEDIA/cam`；支持点击自动对焦（DW9714P VCM）；不支持录像和麦克风录音。
-- 触觉反馈：DA7280 驱动 NFP-ELV081530 LRA，支持按钮按下/松开、开关两段式、开机/关机长震动，以及时钟滚轮、电子书翻页/书架滚动、声光调节滑条棘轮。
+- 时钟：番茄钟（拖动环形刻度盘选择时长，倒计时结束显示通知并震动）和闹钟（5 个按星期重复的 RTC 闹钟，可编辑开关/时间/星期，响铃时通知栏显示并提供停止）。
+- 拍照：OV5647 实时预览（460×460）、单张 1920×1080 JPEG 拍照保存到 `MEDIA/cam`；支持点击自动对焦（DW9714P VCM）；不支持录像和机内麦克风录音。可选的 SPK0838HT4H-1 PDM 麦克风模块只用于 DSH 语音输入，不用于相机录音保存。
+- 触觉反馈：DA7280 驱动。默认编译配置为装壳后谐振约 137 Hz 的新款 LRA（`LRA-137Hz-8ohm`，固定 137 Hz + 显式反相刹车尾）；旧款 NFP-ELV081530（176 Hz）参数保留为编译期选项 `HAPTIC_MOTOR_SELECT=0`。支持按钮按下/松开、开关两段式、滚轮/滑条/键盘棘轮、通知一长一短、计时/闹钟两短一长、开关机 500 ms 长震动以及充放电 800 ms 扫频，详见 6.3 节。
 - 锁屏：MJPEG 动画、时间/日期/星期、电源键和触摸唤醒。
-- 蓝牙：U4 协处理器提供 Classic BT A2DP Source；可转发音乐和视频音轨的 PCM，但 A2DP 约 150–300 ms 延迟，视频实际使用建议保持本机 DAC；空闲无 PCM 约 5 秒后暂停 A2DP 媒体流以降低功耗。
+- 蓝牙：U4 协处理器提供 Classic BT A2DP Source；可转发音乐和视频音轨的 PCM，但 A2DP 约 150–300 ms 延迟，视频实际使用建议保持本机 DAC；空闲无 PCM 约 5 秒后暂停 A2DP 媒体流以降低功耗；与 Wi-Fi 互斥。
+- 无线网络：U4 协处理器提供 2.4 GHz Wi-Fi STA；设置页短按开关、长按进入配网页，支持开放/WPA/WPA2、扫描选网、明文密码键盘、保存最近一个成功连接的网络并自动重连；上电默认关闭，与蓝牙互斥，不支持 WPA3-only/Enterprise。状态栏 Wi-Fi 图标只在已连接并获得 IP 后显示。
 - USB：P4 原生 USB HS UAC2 声卡，固定 96 kHz/24-bit 立体声、无麦克风。
-- 设置：蓝牙、姿态感应/计步、RTC 时钟、锁屏和壁纸、固件版本。
+- DSH 监控：进入“DSH 监控”模式、Wi-Fi 已连接且屏幕点亮未锁屏时，U4 响应 UDP 47320 发现并监听 TCP 47321，P4 按协议 v5 与电脑端 `dsh-device-bridge/` 插件通信。页面显示当前聚焦的 DSH 根会话最新一轮转录（用户消息气泡、步骤/耗时、编辑/写入增删行数、完整最终回答分页），支持权限审批（允许一次/拒绝）、普通选项问答、停止本轮、配对确认/远程解除配对；任务结束播放一轮“两短一长”震动提醒。详见 5.5 节。
+- 语音输入（DSH 监控）：插入 SPK0838HT4H-1 PDM 麦克风扩展模块并在开机识别后可用。空闲时右侧圆键显示话筒图标，点击进入语音输入：按住录音、松开识别，识别文字自动追加到已有草稿末尾并带闪烁光标，可逐字退格/发送；关闭输入模式保留草稿，发送成功才清空。录音最长 15 秒、最短 300 毫秒，设备编码为 16 kHz 单声道 8-bit μ-law WAV 上传给电脑插件，由本机 faster-whisper sidecar 识别；用户确认后作为普通 prompt 提交给当前聚焦、空闲的 DSH 根会话。详见 5.6 节。
+- 设置：无线网络、蓝牙、姿态感应/计步、RTC 时钟、锁屏和壁纸、固件版本。
 - OTA：从 SD 卡 `BIN` 目录更新 P4 和 U4；不支持 bootloader/分区表 OTA。
 
 ## 2. 硬件概览
@@ -34,10 +38,12 @@ Hei Mao Pod 是一台基于 **ESP32-P4** 的 460×460 便携多媒体播放器�
 | 显示 | CO5300 MIPI-DSI，460×460，RGB565；TE = GPIO23 |
 | 触摸 | CST820 电容触摸，I2C0 |
 | 摄像头 | OV5647 MIPI CSI 2-lane 模块，板载 25 MHz 晶振；对焦 VCM 为 DW9714P（I2C1） |
-| 触觉 | DA7280 LRA 驱动（I2C0，0x4A）+ NFP-ELV081530 X 轴线性马达（170±8 Hz，实测谐振约 176 Hz） |
+| 麦克风模块（可选） | SPK0838HT4H-1 PDM 数字 MEMS，扩展模块插座；DATA=GPIO30，CLK=GPIO31，SELECT 模块内接地，IO28 检测上拉 |
+| 扬声器模块（可选） | MAX98357A I2S 功放，扩展模块插座；IO27=DIN，IO28=BCLK，IO29=LRCLK，IO30=SD_MODE，IO31 检测上拉；最高 96 kHz |
+| 触觉 | DA7280 LRA 驱动（I2C0，0x4A）+ 默认 137 Hz 新款 X 轴 LRA（装壳后实测谐振约 137 Hz；旧款 NFP-ELV081530/176 Hz 参数保留为编译开关） |
 | 电源管理 | AXP2101，I2C1 |
 | DAC | CS43131，I2S slave，外部 24.576 MHz 由 P4 GPIO46 提供 |
-| 蓝牙协处理器 | ESP32-U4WDH，4 MB Flash，SDIO slave |
+| 蓝牙/Wi-Fi 协处理器 | ESP32-U4WDH，4 MB Flash，SDIO slave；Classic BT A2DP Source + Wi-Fi STA + DSH 网络转发 |
 | RTC | PCF85063TP，I2C1 |
 | IMU | BMI270，I2C1 |
 | 环境光 | ALS-PT19-315C/L177/TR8，GPIO22 |
@@ -51,6 +57,8 @@ Hei Mao Pod 是一台基于 **ESP32-P4** 的 460×460 便携多媒体播放器�
 | 触摸 I2C0 | SDA=GPIO7，SCL=GPIO8，RST=GPIO5，INT=GPIO6 |
 | 触觉 DA7280 | I2C0（与触摸共用 SDA=GPIO7、SCL=GPIO8）；7-bit 地址 0x4A；nIRQ 未使用 |
 | 摄像头 OV5647 | 开机检测 GPIO28（模块 10 kΩ 下拉，P4 内部上拉，低电平=存在）；SCCB 走 I2C1，7-bit 地址 0x36；MIPI CSI 2-lane 差分直连；模块板载 25 MHz XCLK |
+| 麦克风模块 SPK0838HT4H-1 | 开机检测 GPIO28（模块外部上拉，P4 内部下拉，高电平=存在）；DATA=GPIO30，CLK=GPIO31，SELECT 模块内接地；PDM RX 使用 I2S0（16 kHz 单声道 16-bit） |
+| 扬声器模块 MAX98357A | 开机检测 GPIO31（模块外部上拉，P4 内部下拉，高电平=存在）；DIN=GPIO27，BCLK=GPIO28，LRCLK=GPIO29，SD_MODE=GPIO30 |
 | 对焦 VCM DW9714P | I2C1，7-bit 地址 0x0C（备选 0x18）；XSD 接 OV5647 GPIO0 |
 | PMIC AXP2101 | I2C1：SDA=GPIO48，SCL=GPIO47；IRQ=GPIO10；7-bit 地址 0x34 |
 | DAC CS43131 | I2C1：SDA=GPIO48，SCL=GPIO47；BCLK=GPIO51，LRCK/WS=GPIO50，SDIN=GPIO49；MCLK=GPIO46；RESET=GPIO52，INT=GPIO53 |
@@ -67,7 +75,9 @@ Hei Mao Pod 是一台基于 **ESP32-P4** 的 460×460 便携多媒体播放器�
 >
 > CS43131 的 MCLK/BCLK/WS/DOUT 都要经过 3.3 V→1.8 V 电平转换；DAC 侧不要再保留 24.576 MHz 有源晶振。
 >
-> 摄像头模块的 **IO27（CLK）与 IO29（GPIO1/使能）已由硬件上拉并与 P4 断开**，固件完全不配置/不驱动这两个脚；不要恢复对它们的 GPIO 操作。IO30/31 预留给 PDM 麦克风，当前固件未接入。
+> 摄像头模块的 **IO27（CLK）与 IO29（GPIO1/使能）已由硬件上拉并与 P4 断开**，固件完全不配置/不驱动这两个脚；不要恢复对它们的 GPIO 操作。
+>
+> 扩展模块插座 **IO27~IO31** 在扬声器、麦克风、摄像头模块间复用，同一时间只能插入一个模块，固件只在开机识别一次（不支持运行中热插拔）：扬声器模块由 IO31 外部上拉识别，麦克风模块由 IO28 外部上拉识别，摄像头模块由 IO28 外部下拉识别。麦克风模块占用 **IO30（DATA）和 IO31（CLK）**，不是永久空闲引脚；插入麦克风时音频播放 TX 会固定使用 I2S1，把 I2S0 让给 PDM RX。
 
 ### 2.3 电源与复刻风险
 
@@ -261,11 +271,12 @@ MEDIA/lock_scr/000.mjpeg
 
 ### 5.1 主界面手势
 
-- 屏幕左边缘向右滑：打开模式切换栏（音乐/视频/图片/电子书/USB 声卡/拍照；拍照入口只在开机检测到摄像头模块时显示，模式栏可上下滚动）；
+- 屏幕左边缘向右滑：打开模式切换栏（音乐/视频/图片/电子书/USB 声卡/时钟/DSH 监控/拍照；拍照入口只在开机检测到摄像头模块时显示，模式栏可上下滚动）；
 - 屏幕右边缘向左滑：打开声光调节栏（亮度、音量、静音、自动亮度）；
 - 状态栏区域向下滑：打开设置；
 - 音乐页非边缘上滑：展开歌曲列表；列表上边缘下滑收起；
 - 音乐页左右滑：上一首/下一首；点击封面切换封面/歌词；
+- 时钟页左右滑：在番茄钟（默认页）和闹钟页之间切换；
 - 锁屏页上滑：解锁；
 - 设置页从底部上滑：收起设置；
 - 视频、图片、电子书全屏页保留各自的返回/左右切换/翻页手势。
@@ -279,20 +290,20 @@ MEDIA/lock_scr/000.mjpeg
 - 持续按住约 10 秒：AXP2101 硬件强制断电，即使软件无响应；
 - 音量上/下 GPIO35/34：短按 ±5，长按约 400 ms 后每 100 ms 重复；
 - 暗屏时仅在有音频活动且系统电源未处理关机时允许音量键调整（不点亮屏幕、不打开音量面板）；
-- 触觉反馈（按钮/开关/开关机/滚轮与滑条棘轮）见 6.3 节，实体音量键本身不产生震动。
+- 触觉反馈（按钮/开关/棘轮/通知/计时/开关机/充放电）见 6.3 节，实体音量键本身不产生震动。
 
 ### 5.3 设置页
 
 设置网格包含：
 
-- 无线网络：目前占位，未实现 Wi-Fi；
-- 蓝牙：短按开关；长按进入蓝牙子页（扫描/连接/配对记忆/取消配对）；
+- 无线网络：短按切换 Wi-Fi 开关（开启时自动关闭蓝牙，二者互斥）；长按进入 Wi-Fi 子页，可扫描 2.4 GHz 热点、选择网络、在明文密码弹窗中通过底部动画键盘输入密码、查看已保存网络；长按已保存网络卡片可确认取消保存。只保存最近一次成功连接（DHCP 获得 IP）的 SSID 和明文密码；Wi-Fi 密码与蓝牙配对信息均保存在 NVS；仅支持开放/WPA/WPA2，不支持 WPA3-only 或企业认证；
+- 蓝牙：短按开关；长按进入蓝牙子页（扫描/连接/配对记忆/取消配对）；开启时自动关闭 Wi-Fi；
 - 姿态感应：计步、抬手唤醒开关；开关意图写入 NVS，步数和温度不持久化；
 - 时钟：设置 RTC 时间、日期、星期；
-- 锁屏和壁纸：防误触开关、壁纸选择、锁屏设置占位；
+- 锁屏和壁纸：防误触开关、壁纸设置入口、锁屏设置占位；
 - 设置标题右侧显示 P4/U4 固件版本 `V<p4>(<u4>)`。
 
-USB 声卡和拍照入口在左侧模式栏，不在设置网格；拍照入口只在开机检测到 OV5647 模块时显示。
+USB 声卡、时钟、DSH 监控和拍照入口在左侧模式栏，不在设置网格；拍照入口只在开机检测到 OV5647 模块时显示。
 
 ### 5.4 拍照模式
 
@@ -302,15 +313,69 @@ USB 声卡和拍照入口在左侧模式栏，不在设置网格；拍照入口�
 - 点击画面（小位移点击）执行 DW9714P 自动对焦：对焦框白色表示对焦中，绿色表示成功，红色表示失败；对焦期间预览继续刷新；对焦/拍照在途时连击会被忽略；
 - 按快门后暂停预览，切换到 OV5647 RAW10 1920×1080，取图并用 P4 硬件 JPEG（质量 85）保存为 `MEDIA/cam/` 下的 `IMG_YYYYMMDD_HHMMSS.jpg`，随后恢复预览并提示“已保存/保存失败”；照片为整幅 1920×1080，不裁成方形；
 - 锁屏会停止 CSI/PPA 与预览以释放硬件资源，解锁回到拍照页后重新启动预览；
-- 当前不录像、不录音（IO30/31 的 PDM 麦克风未接入），也没有变焦、闪光灯或手动曝光 UI。
+- 当前不录像，也不保存麦克风录音；SPK0838HT4H-1 PDM 麦克风模块只用于 DSH 语音输入。没有变焦、闪光灯或手动曝光 UI。
 
-## 6. 蓝牙与 USB
+### 5.5 DSH 监控模式
+
+“DSH 监控”是模式切换栏中的内置模式，用于在局域网内远程查看和操作 DSH 当前聚焦的根会话。
+
+**工作条件与网络行为**
+
+- 只有在 **DSH 监控模式位于前台、屏幕点亮且未锁屏、Wi-Fi 已连接并获得 IP** 时，设备才启用网络：U4 响应 UDP `47320` 发现查询并监听 TCP `47321`，P4 只通过 `bt_link` 的 DSH 转发通道收发原始 TCP 字节；
+- 锁屏、熄屏、打开设置/电源弹窗、离开 DSH 模式或 Wi-Fi 断开时，设备关闭连接和监听；条件恢复后重新监听，等待电脑插件用已保存 token 自动重连；配对 token 保留在 NVS（`player` 命名空间的 `dshpair` key），不因锁屏/退出模式删除；
+- 配对只能由电脑发起：设备弹窗显示电脑名称和来源 IP，用户确认后保存 token；也支持电脑远程 `unpair` 解除配对；设备不主动连接电脑；
+- **明文安全提醒**：当前 DSH 设备链路是明文 TCP/UDP，不提供 TLS、证书、加密或完整性校验；配对 token 只用于免重复确认，不是安全边界。任何能访问设备 `47320/47321` 的局域网设备都可以尝试连接或嗅探，审批/问答答案、语音 WAV、识别文字和 prompt 也会以明文传输。只应在受信任的家庭局域网使用，**不要把 47321 端口转发到公网**。
+
+**页面显示与操作**
+
+- 顶部显示会话标题、总体状态和本轮用时；中部为可分页滚动的转录区：用户消息以右侧圆角气泡显示，步骤行显示状态/步骤名/耗时，编辑或写入步骤可附加 `+N/-N` 行数统计，任务完成后在同一滚动区显示完整最终回答；设备本地最多缓存两页，滚动到边界时通过 `page_request` 向电脑请求相邻页；
+- 右侧圆形按钮在任务运行（`running`）时从右侧滑入显示停止键，空闲时向右滑出；点击停止发送 `stop` 并等待电脑 `ack`，运行状态变化由电脑通过 `update`/`reset` 下发；
+- 权限审批弹窗来自电脑 `open_approval`，提供“允许一次/拒绝”；普通选项问答弹窗只在设备握手声明 `user-question-options` 能力时由电脑下发，答案通过 `question_answer` 回传；审批/选项问答弹窗显示时播放一长一短 `HAPTIC_EVENT_NOTIFY`，任务结束播放一轮“两短一长”提醒；
+- 设备不保存会话内容、审批文本或完整转录到 Flash；切换/锁屏后旧页面内容由下一次电脑连接重新下发。
+
+**电脑端插件（`dsh-device-bridge/`）**
+
+- 本仓库包含“DSH Device Bridge”插件（当前 `0.10.0`，无 npm 依赖、无需构建），协议版本仍为 v5（握手协议字符串 `dsh-device-bridge/5`，帧格式为 4 字节大端 JSON 长度 + UTF-8 JSON，单帧最大 8192 字节）；
+- 插件作为 DSH Host + Client 组合插件安装在 DSH Desktop 中（针对 DSH Desktop `0.2.2-rc.1` / Host API `0.2.x` 编写），跟踪 DSH 主视图当前聚焦的根会话，把最新一轮转录分页发给设备；安装/配置/控制台与协议细节见 `dsh-device-bridge/README.md`；
+- 插件提供 DSH 左侧“设备控制台”原生面板和备用本机管理页（默认只监听 `127.0.0.1` 随机端口，管理页 URL 写入数据目录 `admin-url.txt`）；控制台支持搜索、配对、解除配对以及“测试按键”模拟一轮不消耗 token 的会话（测试画面保留到停止测试或设备断开）；
+- 环境变量：`DSH_DEVICE_BRIDGE_DISCOVERY_PORT`（默认 47320）、`DSH_DEVICE_BRIDGE_ADMIN_PORT`（默认 47322）、`DSH_DEVICE_BRIDGE_DATA_DIR`、`DSH_DEVICE_BRIDGE_PC_NAME`；语音 sidecar 路径可用 `DSH_DEVICE_BRIDGE_WHISPER_DIR` 覆盖（默认见 5.6 节）。
+
+### 5.6 语音输入（DSH 监控）
+
+**设备端交互**
+
+- 需要插入 SPK0838HT4H-1 PDM 麦克风扩展模块并在开机时被识别；模块只在开机识别一次，不支持运行中热插拔。未检测到麦克风时不声明 `voice-input` 能力，DSH 空闲状态不显示话筒键；
+- 设备已连接电脑、当前模式空闲（`runState=idle`）时，右侧圆键滑入并显示话筒图标；点击进入语音输入模式：主键动画移动到屏幕下方居中，屏幕中心展开输入框（392×150），输入框左侧出现退格键、右侧出现发送键；
+- **按住麦克风键录音，松开结束并上传识别**；录音最短 300 ms（不足提示“说话时间太短”），最长 15 s（到时自动结束）；
+- 输入框使用带闪烁光标的 `lv_textarea`（2px 白色竖线、500 ms 明灭，始终位于文字末尾）；一次识别完成后文字**自动追加**到已有草稿末尾，不覆盖前一段；支持中文/英文字符级退格；
+- 点击输入框外空白区域关闭语音输入模式：收起输入框，主键动画回到右侧原位置，**已输入草稿保留**；再次点击话筒键会恢复草稿、光标位置在末尾。锁屏、离开 DSH 模式、打开审批/问答弹窗或任务开始运行导致收起时同样保留草稿；只有在发送成功后草稿才清空；
+- 点击发送且电脑返回 `prompt_result ok:true` 后关闭语音模式并清空草稿；失败时保留全部文字并在输入框底部显示中文错误（例如无活动会话、agent 运行中、审批挂起、sidecar 不可用或发送超时）；
+- 任务运行（`running`）时话筒键向右滑出，在屏幕外切换为停止图标后再向左滑回原位；任务结束回到空闲后按相同两段动画切回话筒；
+- 输入草稿上限 1024 UTF-8 字节，超出部分按 UTF-8 字符边界截断，不会产生半个汉字。
+
+**设备端与电脑端协议（DSH v5 可选扩展）**
+
+- 设备在成功 `pair_result`/`auth_result` 的 `features` 数组中声明 `"voice-input"`（仅检测到麦克风时）；
+- 录音在设备本地由独立 PSRAM 栈 worker（`dsh_voice`）采集：I2S0 PDM RX 得到 16 kHz 单声道 16-bit PCM，每 20 ms 一块即时编码为 G.711 μ-law 8-bit，并加标准 44 字节 RIFF/WAVE 头（format tag 7）。因此上传格式为 `wav_mulaw`、`sampleRate=16000`、`channels=1`、`bits=8`；最大 240000 字节 μ-law 数据（15 s ≈ 240044 字节 WAV）；
+- 设备按协议 v5 JSON 帧分块上传：`voice_begin`（`id`/`format`/`sampleRate`/`channels`/`bits`/`durationMs`/`bytes`（含 WAV 头）/`chunks`）→ 若干 `voice_chunk`（`seq` 从 0 递增，`data` 为每块独立标准 Base64，每块最多 5376 原始字节、7168 字符）→ `voice_end`（`chunks`/`bytes`）。插件按 `seq` 独立解码并拼接完整 WAV 后交给 sidecar；
+- 电脑返回 `voice_result`：成功 `{"v":5,"type":"voice_result","id":"voice-N","ok":true,"text":"..."}`，失败带 `ok:false`、`code`、`message`；`text` 必须非空、合法 UTF-8 且 ≤1024 字节；
+- 用户点击发送后设备发 `{"v":5,"type":"prompt","id":"prompt-N","text":"..."}`，插件校验后将文本作为**普通用户消息**通过 DSH Host 的 `sessionController.prompt`（`mode: "queue"`）提交给当前聚焦、空闲的根会话，不修改系统提示、不执行命令、不切换会话；入队后立即返回 `prompt_result`（`ok:true` 或带 `code`/`message` 的失败）。设备等待 `prompt_result` 超时 10 秒，等待识别结果超时 30 秒。
+
+**电脑端 faster-whisper sidecar**
+
+- 设备只负责采集和上传；识别由电脑端本地 HTTP sidecar 完成，不占用 P4 内部 RAM/Flash，也不需要联网。当前开发机部署目录为 `F:\PROJECT\HEI_MAO_POD_2\dsh-whisper`（默认值，可用插件环境变量 `DSH_DEVICE_BRIDGE_WHISPER_DIR` 覆盖），**不包含在本仓库中**；
+- 服务只监听回环地址 `127.0.0.1:9000`，基于 faster-whisper + CTranslate2，默认加载本地 `large-v3-turbo` 模型（约 1.6 GB）并使用 NVIDIA GPU CUDA `float16`（实测 RTX 5060 Ti 16GB 显存约 2.6 GB，5.8 秒中文音频识别约 0.23 秒；可在 sidecar 环境变量改为 CPU/`int8`，速度明显更慢）；
+- 接口：`GET /health` 返回 `{"status":"ok","model":...,"device":...,"compute_type":...,"language":...}`；`POST /v1/audio/transcriptions` 接收 multipart/form-data，字段 `file`（WAV 文件）、`language=zh`、`response_format=json`，返回 `{"text":"识别出的文字"}`；
+- 生命周期：sidecar **没有开机自启**。插件在第一次需要识别时按需启动 `start-whisper.ps1`（或直接拉起 `venv\Scripts\python.exe whisper_server.py`），等待 `/health` 就绪；DSH 插件退出时只停止由自己启动的实例，不误杀用户手动启动的服务。也可手动执行 `start-whisper.ps1`/`stop-whisper.ps1`，日志在 `dsh-whisper\logs\whisper-server.log`；
+- sidecar 不可用、启动失败或识别失败时，插件回 `voice_result ok:false`，设备输入框保留草稿并显示中文错误提示；不会崩溃或阻塞 DSH/设备其他消息。
+
+## 6. 蓝牙、Wi-Fi、USB 与触觉
 
 ### 6.1 蓝牙
 
 蓝牙由 U4 协处理器执行，P4 负责 UI、音乐解码、PCM 重采样和 SDIO 通信。
 
-- 蓝牙默认关闭，开机时 U4 由 P4 GPIO54 保持在复位；
+- 蓝牙默认关闭，开机时 U4 由 P4 GPIO54 保持在复位；蓝牙与 Wi-Fi 互斥，开启 Wi-Fi 会自动关闭蓝牙；
 - 打开蓝牙：P4 释放 U4、等待启动并握手、自动重连上次配对设备；
 - 关闭蓝牙：先发送停止/断开命令，再关闭 SDIO 链路并把 U4 置回复位；ALDO3 不断电，配对信息保留；
 - 音频空闲停流：连接后不主动启动 A2DP 媒体流，P4 收到真实 PCM 并积累到启动阈值后才发送 MEDIA_START；连续约 5 秒没有待发 PCM 时发送 MEDIA_STOP 暂停 AVDTP、保留 ACL，让 U4 的空闲策略降低功耗；下一次播放自动重新启动媒体流；
@@ -333,15 +398,27 @@ USB 声卡和拍照入口在左侧模式栏，不在设置网格；拍照入口�
 
 ### 6.3 触觉反馈
 
-- 硬件：DA7280（I2C0，7-bit 地址 0x4A）驱动 NFP-ELV081530 X 轴 LRA；VDD 由系统 3.3 V（DCDC1）常供。DA7280 与 CST820 共用 I2C0（400 kHz），I2C 访问和波形触发全部在独立 haptic worker 中完成，LVGL 回调/ISR/音频路径只做非阻塞队列投递。
-- 波形：使用 DA7280 RTWM 波形内存（100 字节，掉电丢失，每次 P4 启动重新上传并回读校验）；驱动目标为实测谐振约 176 Hz、NOMMAX 0.936 Vrms、ABSMAX 0x38、IMAX 187.2 mA，启用频率跟踪、Active Acceleration 和 Rapid Stop。诊断日志默认关闭，运行在 Embedded Mode。
+- 硬件：DA7280（I2C0，7-bit 地址 0x4A）；VDD 由系统 3.3 V（DCDC1）常供。默认编译配置 `HAPTIC_MOTOR_SELECT=HAPTIC_MOTOR_LRA130_8OHM` 对应新款 130 Hz 级、8 Ω X 轴 LRA（装壳后实测谐振约 137 Hz）；旧款 NFP-ELV081530 的参数通过 `HAPTIC_MOTOR_SELECT=HAPTIC_MOTOR_NFP_ELV081530` 保留。DA7280 与 CST820 共用 I2C0（400 kHz），I2C 访问、波形上传和触发全部在独立 haptic worker 中完成，LVGL 回调/ISR/音频路径只做非阻塞队列投递。
+- 波形：使用 DA7280 RTWM 波形内存（100 字节，掉电丢失，每次 P4 启动重新上传并回读校验）；诊断日志默认关闭，运行在 Embedded Mode。默认 `LRA-137Hz-8ohm` 参数为固定 137.01 Hz、NOMMAX=0x33（约 1.193 Vrms）、ABSMAX=0x48（约 1.685 Vp）、IMAX=0x1A（216 mA 峰值），关闭 Active Acceleration、Frequency Tracking 和 Rapid Stop，使用关闭 AA 的有符号 4-bit 幅度；短脉冲采用“快速上升 + 保持 + 显式反相刹车尾”，刹车方向与驱动相反。旧款配置保留 176 Hz / 0.936 Vrms / ABSMAX 0x38 / IMAX 0x16 的独立寄存器参数，切换型号不会改动另一套数据。
 - 事件类型：
-  - 按键类控件（`lv_button` 及用 `ui_haptic_button_mark()` 标记的自定义按钮，包括设置页圆按钮、模式栏按钮、声光栏自动亮度/静音按钮、相机快门）：按下较实脉冲 + 松开较轻脉冲；
-  - 开关（蓝牙、计步、抬手亮屏、防误触）：与 120 ms 滑动动画同步的两段式震动；
-  - 开机/关机/重启：约 207 ms 的三段渐强长震动；开机在触控 I2C0 初始化后尽快触发，关机在 NVS 保存后、PMIC 断电前调用并同步等待约 227 ms 确保播放完毕；
-  - 棘轮：时钟设置滚轮跨档、电子书阅读页翻页/书架跨过书本中点、声光控制栏亮度/音量滑条每跨 5 个数值触发一次轻短“咔哒”；时钟滚轮/电子书/滑条均限制最短 30 ms 间隔。
+  - 按键类控件（`lv_button` 及用 `ui_haptic_button_mark()` 标记的自定义按钮，包括设置页圆按钮、模式栏按钮、声光栏自动亮度/静音按钮、相机快门、DSH 停止/麦克风主键）：按下较实脉冲 + 松开较轻脉冲；
+  - 开关（蓝牙、Wi-Fi、计步、抬手亮屏、防误触）：与 120 ms 滑动动画同步的两段式震动；
+  - 棘轮：时钟设置滚轮跨档、番茄钟刻度盘跨档、闹钟编辑滚轮、电子书阅读页翻页/书架跨过书本中点、声光控制栏亮度/音量滑条每跨 5 个数值、Wi-Fi 密码键盘按键按下触发一次轻短“咔哒”；时钟/电子书/滑条/刻度盘限制最短 30 ms 间隔；
+  - 通知：通知栏首次展开以及 DSH 审批/选项问答弹窗显示时，播放一长一短两段震动（约 174 ms 长脉冲 + 间隔 + 20 ms 短脉冲）；
+  - 计时/闹钟提醒：番茄钟与闹钟共用“两短一长”节拍；番茄钟 10 轮，闹钟 60 轮（约 47.6 秒），均可由通知栏“停止”立即停止；DSH 任务从运行变为空闲时播放 1 轮提醒；
+  - 开机/关机/重启：500 ms 固定谐振频率连续长震动（DRO，开机平滑淡入-保持-淡出，关机淡入更快、尾部淡出更长）；开机在触控 I2C0 初始化后尽快触发，关机在 NVS 保存后、PMIC 断电前调用 `haptic_power_feedback()` 同步等待约 540 ms 确保播放完毕；
+  - 充放电：非熄屏状态下检测到 VBUS 插入/移除时播放约 800 ms DRO 宽频扫频，充电为 84→232 Hz 渐强后淡出，放电为严格时间反演（232→84 Hz）。
 - 不触发触觉的路径：列表/网格滚动、页面切换、环境光自动调亮度、程序化恢复/同步滑条、静音按钮、实体音量键调整音量。
 - 开机未检测到 DA7280（I2C 失败等）时后台每 2 秒重试，不影响启动、UI 或音频；固件不操作 PMIC DCDC1。
+
+### 6.4 无线网络（Wi-Fi）
+
+- P4 没有 Wi-Fi 射频；Wi-Fi 由 U4 协处理器承担（`u4_a2dp/main/u4_wifi.c`），P4 通过现有 SDIO 链路发送开关、扫描、连接、忘记命令并接收状态/扫描结果/连接事件。U4 运行 `u4_a2dp` 组合固件（协议 v2，当前 1.2.0），旧 U4 固件不支持 Wi-Fi 命令。
+- P4 侧应用层为 `main/wifi_audio.c`，与 `bt_audio` 对称；Wi-Fi 上电默认关闭，开关状态不持久化；只保存最近一次成功连接（U4 DHCP 成功上报 IP）的 SSID 和密码，写入既有 `player/settings` 设置的 TLV 字段（id 14）。打开 Wi-Fi 且 U4 链路就绪时自动连接已保存网络；在 Wi-Fi 子页长按已保存网络卡片并确认可清除保存，同时通知 U4 `WIFI_FORGET`。
+- 仅支持 2.4 GHz 开放/WPA/WPA2 热点；U4 Wi-Fi 配置裁剪掉 SoftAP、WPA3-SAE、OWE、WPA3/企业认证、TLS 客户端等，WPA3-only 热点无法连接。最大发射功率限制在 10 dBm。
+- 蓝牙与 Wi-Fi 在应用层强制互斥：开启 Wi-Fi 会关闭蓝牙（U4 停止蓝牙扫描/断开 A2DP），开启蓝牙会关闭 Wi-Fi。U4 的 CHIP_PU 和 SDIO 链路由 `bt_link` 统一管理：蓝牙或 Wi-Fi 任一开启即保持 U4 上电，二者全关后等待约 600 ms 再将 U4 置回复位。
+- 状态栏 Wi-Fi 图标只在 P4 收到 U4 `WIFI_CONNECTED`（已获得 IP）后显示；扫描列表在进入 Wi-Fi 子页时自动开始扫描，离开子页或锁屏时停止扫描，已建立的连接保持。
+- DSH 监控模式依赖 Wi-Fi 已连接并获得 IP；U4 固件 OTA 在蓝牙或 Wi-Fi 任一开启时会被拒绝（见 7.4 节）。
 
 ## 7. 构建与烧录
 
@@ -368,9 +445,9 @@ build/Hei_Mao_Pod-Host.bin
 - 首次烧录或分区表变化时必须执行完整 `idf.py flash`（不要只 `app-flash`）；
 - `scripts/display_sleep.cmake` / `scripts/jpeg_cleanup.cmake` 会生成 v5.5.4 的 DPI suspend/resume 和 JPEG 清理补丁；不要直接修改安装的 SDK 或 `managed_components`；
 - P4 OTA 分区必须全部位于 16 MiB 以下；当前每个 OTA 槽 3.4375 MiB，app 不能超过该大小；
-- `version.txt` 当前为 **1.0.7**。
+- `version.txt` 当前为 **1.3.2**。
 
-### 7.2 U4 蓝牙协处理器固件
+### 7.2 U4 蓝牙/Wi-Fi 协处理器固件
 
 ```bash
 cd u4_a2dp
@@ -385,7 +462,7 @@ idf.py -p COMx flash monitor
 u4_a2dp/build/Hei_Mao_Pod-Copr.bin
 ```
 
-U4 是 ESP32-U4WDH：4 MB 片内 3.3 V Flash，无 PSRAM，使用 Classic BT A2DP Source。当前 `u4_a2dp/version.txt` 为 **1.0.3**。
+U4 是 ESP32-U4WDH：4 MB 片内 3.3 V Flash，无 PSRAM，运行 Classic BT A2DP Source、Wi-Fi STA（`u4_wifi.c`）和 DSH 网络转发（`u4_dsh.c`）；P4 与 U4 的 SDIO 协议当前为 v2。当前 `u4_a2dp/version.txt` 为 **1.2.0**。
 
 #### U4 首次/救砖 UART 烧录（硬件操作）
 
@@ -443,11 +520,26 @@ Flash voltage (VDD_SDIO) set to 3.3V by efuse
 - 把 P4 `Hei_Mao_Pod-Host.bin` 和/或 U4 `Hei_Mao_Pod-Copr.bin` 放入 SD 卡 `HEI_MAO_POD_SYS/BIN/`；
 - 开机约 99% 扫描一次，只有版本严格高于当前版本才提示；
 - 用户确认后先更新 U4（如需要），再更新 P4；U4 失败不会提交 P4；
-- U4 更新仅在蓝牙关闭时执行；U4 没有 factory 分区，两个 OTA 槽都坏只能 UART 恢复；
+- U4 更新仅在蓝牙和 Wi-Fi 都关闭时执行（`u4_ota_host` 会拒绝 `bt_audio_is_enabled()` 或 `wifi_audio_is_enabled()` 时的更新请求）；U4 没有 factory 分区，两个 OTA 槽都坏只能 UART 恢复；
 - P4 OTA 成功后通过 PMIC 整机重启；新 P4 镜像首次启动成功后标记有效，首次启动失败由 bootloader 回滚；
 - 不支持 bootloader/分区表 OTA；分区表变化必须 USB 完整重烧；
 - 首次启用 OTA/新工程名时必须 USB 完整烧录一次；P4 OTA 后将 otadata 指向 ota_0，若之后用 USB 烧录 factory，需要先擦 otadata `0x810000/0x2000`，否则仍可能启动 OTA 槽；
-- U4 第一个支持 SDIO OTA 的固件必须先用 UART 烧录一次（旧固件只支持 UART）。
+- U4 第一个支持 SDIO OTA 的固件必须先用 UART 烧录一次（旧固件只支持 UART）；支持 Wi-Fi 的 U4 固件需要包含 `WIFI_ENABLE/SCAN/CONNECT/FORGET` 命令与事件（当前 1.2.0）。
+
+### 7.5 DSH 插件与本地语音识别 sidecar
+
+- 电脑端 DSH 插件位于仓库 `dsh-device-bridge/`（当前 `0.10.0`，Node.js ESM，无 npm 依赖、无构建步骤）；在 DSH Desktop 插件管理器中添加该目录的绝对路径并重启 DSH。安装、插件配置、设备控制台和协议细节见 `dsh-device-bridge/README.md`；
+- 插件针对 DSH Desktop `0.2.2-rc.1`（DSH Host API `0.2.x`）编写；DSH 升级后需要重新确认 `agents`、`session/event`、`approval/request`、`user-questions/request` 与 `sessionController.prompt` 接口兼容性；
+- 本地语音 sidecar 不在本仓库内，当前部署在 `F:\PROJECT\HEI_MAO_POD_2\dsh-whisper`，由独立 Python 3.11 venv、`whisper_server.py`、`start-whisper.ps1`、`stop-whisper.ps1` 和本地 `faster-whisper-large-v3-turbo` 模型组成；依赖 faster-whisper/CTranslate2 及 NVIDIA CUDA 运行库（cuBLAS/cuDNN）位于该目录 venv 内，不依赖系统级 CUDA Toolkit；
+- 手动启动/停止（PowerShell）：
+
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File F:\PROJECT\HEI_MAO_POD_2\dsh-whisper\start-whisper.ps1
+  powershell -NoProfile -ExecutionPolicy Bypass -File F:\PROJECT\HEI_MAO_POD_2\dsh-whisper\stop-whisper.ps1
+  ```
+
+  服务只监听 `127.0.0.1:9000`，日志在 `dsh-whisper\logs\whisper-server.log`（包含加载/预热/识别耗时）；`GET /health` 返回服务状态。插件默认在第一次语音识别时惰性启动它，并在 DSH 插件退出时停止自己启动的实例；没有 Windows 开机自启动项。
+- GPU 运行库已安装到 sidecar 的 venv；若需回退 CPU，可修改 `start-whisper.ps1` 中的 `WHISPER_DEVICE`/`WHISPER_COMPUTE_TYPE`（或直接带着对应环境变量运行 `whisper_server.py`），识别耗时会明显增加。模型路径、语言、beam size、VAD、最大上传等参数见 `whisper_server.py` 与 `start-whisper.ps1`。
 
 ## 8. 复刻注意事项
 
@@ -461,8 +553,9 @@ Flash voltage (VDD_SDIO) set to 3.3V by efuse
 8. **Flash/OTA**：P4 32 MB Flash；OTA app 必须 <16 MiB；U4 4 MB Flash；分区表/固定地址见 `partitions.csv` 和 `u4_a2dp/partitions.csv`。
 9. **字体**：仓库的 `font/` 二进制包含工程当前字汇；自定义歌名/书名若出现缺字，需要按 LVGL 字体工具重新生成并更新字体分区，不能依赖内置 Montserrat 显示中文。
 10. **硬件文件不在此仓库**：PCB、原理图、外壳、天线匹配和认证需自行完成；上面的引脚表来自固件配置，不是完整电气规范。
-11. **摄像头模块**：OV5647 模块板载 25 MHz 晶振提供 XCLK；IO27（模块 CLK）和 IO29（模块 GPIO1/EN）由硬件上拉并与 P4 断开，固件不操作。IO28 检测脚要求模块侧 10 kΩ 下拉、P4 内部上拉（约 0.6 V）；不要加 4.7–10 kΩ 强外部上拉，否则分压进入不确定区。MIPI CSI 为 2-lane 差分直连；DW9714P 的 XSD 接 OV5647 GPIO0。IO30/31 预留给 PDM 麦克风，当前未接入。
-12. **触觉供电与总线**：DA7280 挂在触摸 I2C0（400 kHz），与 CST820 共用总线和上拉，新增器件后需检查总线电容与连续触摸+震动压力下的稳定性；nIRQ 未使用，可悬空或仅留测试点。DA7280 由系统 3.3 V（DCDC1）常供；DCDC1 已由硬件/eFuse 配置为使能 3.3 V，固件不操作 PMIC DCDC1。
+11. **摄像头模块**：OV5647 模块板载 25 MHz 晶振提供 XCLK；IO27（模块 CLK）和 IO29（模块 GPIO1/EN）由硬件上拉并与 P4 断开，固件不操作。IO28 检测脚要求模块侧 10 kΩ 下拉、P4 内部上拉（约 0.6 V）；不要加 4.7–10 kΩ 强外部上拉，否则分压进入不确定区。MIPI CSI 为 2-lane 差分直连；DW9714P 的 XSD 接 OV5647 GPIO0。IO30/31 在扬声器/麦克风模块下被复用，同一插座不能同时接入多个模块；见第 13 条。
+12. **触觉供电与总线**：DA7280 挂在触摸 I2C0（400 kHz），与 CST820 共用总线和上拉，新增器件后需检查总线电容与连续触摸+震动压力下的稳定性；nIRQ 未使用，可悬空或仅留测试点。DA7280 由系统 3.3 V（DCDC1）常供；DCDC1 已由硬件/eFuse 配置为使能 3.3 V，固件不操作 PMIC DCDC1。默认固件按新款 137 Hz LRA 参数配置；若使用旧款 NFP-ELV081530 马达，需在编译时切换 `HAPTIC_MOTOR_SELECT=0` 后重新烧录。
+13. **扩展模块插座（IO27~IO31）**：同一时间只能插入扬声器、麦克风、摄像头模块之一，固件只在开机识别一次，运行中插拔不会生效。麦克风模块 SPK0838HT4H-1：DATA=IO30、CLK=IO31、SELECT 模块内接地，IO28 模块外部上拉用于识别（P4 临时内部下拉读取高电平）；PDM RX 硬件只能使用 I2S0，因此检测到麦克风时音频播放 TX 固定改用 I2S1。扬声器模块 MAX98357A：DIN=IO27、BCLK=IO28、LRCLK=IO29、SD_MODE=IO30、IO31 外部上拉识别；扬声器路由最高支持 96 kHz，176.4/192 kHz WAV 会被明确拒绝。
 
 ## 9. 已知限制
 
@@ -470,10 +563,14 @@ Flash voltage (VDD_SDIO) set to 3.3V by efuse
 - 图片查看器支持 460×460 及原生尺寸（最大约 1920×1080）baseline JPEG，不支持 PNG/HEIC/progressive；壁纸仍必须 460×460。
 - 电子书只支持 UTF-8 TXT，不支持 EPUB/PDF/GBK。
 - FLAC 最高 24-bit/96 kHz；WAV 最高 32-bit/192 kHz；176.4 kHz 未单独验证。
-- 音频不支持 float WAV、ADPCM、A-law/μ-law、8-bit、多声道、DSD/DoP；不支持静默重采样。
+- 音频播放不支持 float WAV、ADPCM、A-law/μ-law、8-bit、多声道、DSD/DoP；不支持静默重采样。16 kHz 单声道 8-bit μ-law WAV 只作为 DSH 语音输入在设备与电脑插件之间上传的中间格式，不用于本地音乐播放。
+- 插入 MAX98357A 扬声器模块时本地扬声器路由最高只支持 96 kHz，176.4/192 kHz WAV 会被明确拒绝；没有扬声器模块且未接耳机时仍走 CS43131，可支持到 192 kHz。
 - 蓝牙可转发音乐和视频音轨，但 A2DP 有 150–300 ms 延迟，视频口型会不同步；USB 声卡模式不转发蓝牙。
+- 蓝牙与 Wi-Fi 互斥，不能同时开启；Wi-Fi 只支持 2.4 GHz 开放/WPA/WPA2，不支持 WPA3-only、企业认证、SoftAP 和 5 GHz；只保存最近一个成功连接的网络，Wi-Fi 开关状态不持久化。
 - USB 声卡固定 96 kHz/24-bit、无麦克风、非 192 kHz。
-- 拍照仅支持 OV5647 单张 1920×1080 JPEG 和 DW9714P 点击对焦；不支持录像、PDM 麦克风录音、变焦、闪光灯和手动曝光；摄像头只在开机检测一次，不支持热插拔。
+- 拍照仅支持 OV5647 单张 1920×1080 JPEG 和 DW9714P 点击对焦；不支持录像、机内麦克风录音（SPK0838HT4H-1 仅用于 DSH 语音输入）、变焦、闪光灯和手动曝光；摄像头和麦克风模块都只在开机检测一次，不支持热插拔，且扩展模块插座同一时间只能插一个模块。
+- DSH 监控依赖电脑端 DSH Desktop（针对 `0.2.2-rc.1`/Host API `0.2.x` 验证）、已安装的 `dsh-device-bridge` 插件和已连接 Wi-Fi；设备只显示插件当前聚焦的根会话，不支持设备端切换会话、编辑历史或发送自由文本（语音识别确认后的单句 prompt 除外）；DSH 链路为明文 TCP/UDP，没有 TLS/加密，只能用于受信任局域网。
+- DSH 语音输入要求电脑本机运行 faster-whisper sidecar（回环 `127.0.0.1:9000`，默认需要支持 CUDA 的 NVIDIA GPU 才能获得流畅速度），设备端不内置 ASR；每次录音最长 15 秒、最短 300 毫秒，输入草稿上限 1024 UTF-8 字节；sidecar 模型、依赖和 GPU 显存不包含在仓库内。
 - SD 卡只支持 FAT32，不支持 exFAT；单文件 4 GiB−1。
 - P4 MCLK 相噪/抖动、量产板 EMC 和 176.4 kHz 性能没有完成正式测量。
 - 本项目不是消费级成品；没有安全/医疗/车载等认证。
@@ -533,9 +630,36 @@ Flash voltage (VDD_SDIO) set to 3.3V by efuse
 - 设置里进入 USB 声卡模式，确认 VBUS 和主机枚举；
 - 规格固定为 96 kHz/24-bit，不支持麦克风和 192 kHz。
 
+**扩展模块不识别/DSH 没有麦克风键**
+
+- 扩展模块只在开机时检测一次，插好后需重启；IO27~IO31 插座同一时间只能插扬声器、麦克风、摄像头模块之一；
+- SPK0838HT4H-1 麦克风模块由 IO28 外部上拉识别，检查模块是否插紧、IO28 上拉是否正常，以及 IO30/IO31 是否被其他模块占用；
+- 只有 DSH 监控模式位于前台、屏幕点亮未锁屏、Wi-Fi 已连接且任务空闲时才会显示话筒键；握手成功结果中需要包含 `voice-input` 能力，电脑端插件需为支持语音的版本（当前 0.10.0）。
+
+**Wi-Fi 搜索不到网络/无法连接**
+
+- 确认 U4 已刷入支持 Wi-Fi 的组合固件（当前 1.2.0）；Wi-Fi 与蓝牙互斥，先关闭蓝牙；
+- 仅支持 2.4 GHz 开放/WPA/WPA2；WPA3-only、企业认证和 5 GHz 热点无法连接；
+- 确认密码输入正确（输入栏明文显示）、路由器未开启 AP 隔离；长按已保存网络卡片可确认取消保存，再重新选择；设备只保存最近一次成功联网的网络；
+- 状态栏 Wi-Fi 图标只在 U4 已连接并取得 IP 后显示。
+
+**DSH 监控模式连不上电脑/不弹配对**
+
+- 确认设备处于 DSH 监控模式前台、屏幕点亮未锁屏、Wi-Fi 已连接并获得 IP；锁屏、熄屏、退出模式或打开设置/电源弹窗会主动关闭监听和连接；
+- 电脑与设备需在同一局域网且允许 UDP 47320 / TCP 47321；访客 Wi-Fi、AP 隔离或防火墙会阻断发现，可在插件控制台中使用“按 IP 搜索”；
+- 确认 DSH 已安装 `dsh-device-bridge` 插件（当前 0.10.0）并重启；配对请求需在 60 秒内于设备弹窗确认；
+- 当前 DSH 链路为明文局域网协议，不要把 47321 端口转发到公网。
+
+**DSH 语音识别失败/发送失败**
+
+- 检查麦克风模块是否在开机日志中被识别；录音不足 300 ms 会提示“说话时间太短”，超过 15 s 自动结束；
+- 检查本机 `http://127.0.0.1:9000/health`、`dsh-whisper\logs\whisper-server.log`、本地模型目录以及 NVIDIA 驱动/显存；也可以手动执行 `start-whisper.ps1` 后重试；
+- 发送失败时设备输入框会保留草稿并显示插件返回的中文原因：常见于没有聚焦的根会话、agent 正在运行、有审批/选项问答挂起、正在模拟测试或文本超过 1024 字节；
+- sidecar 只监听本机回环地址，识别文字和 prompt 不会发送到外部服务；但语音、识别文字和 prompt 在设备到电脑之间仍是明文传输，只能在可信局域网内使用。
+
 **固件版本显示 `V...(--)`**
 
-- U4 版本未知或蓝牙未运行；开启蓝牙/完成 U4 握手后会更新；
+- U4 版本未知或 U4 未运行；开启蓝牙或 Wi-Fi、完成 U4 握手后会更新；
 - U4 固件太旧不支持 SDIO 查询时，只能先 UART 烧录。
 
 ## 11. PC 媒体转换工具（HEI_MAO_POD_TOOL）
@@ -592,6 +716,6 @@ Flash voltage (VDD_SDIO) set to 3.3V by efuse
 
 ## 12. 第三方组件与许可
 
-本项目使用/整合了 ESP-IDF、LVGL、`esp_audio_codec`、minimp3、`usb_device_uac`、`esp_serial_slave_link`、Bosch BMI270 SensorAPI、Source Han Sans/Montserrat 字体、Python/Tkinter 以及可选的 PyInstaller（仅打包）等第三方组件。各组件和字体保留其原始许可证与版权声明；复制、分发或商业使用前请逐一核对对应目录中的 LICENSE/版权文件。PC 媒体转换工具不打包 FFmpeg，用户需自行安装并遵守所用 FFmpeg 构建的许可证。
+本项目使用/整合了 ESP-IDF、LVGL、`esp_audio_codec`、minimp3、`usb_device_uac`、`esp_serial_slave_link`、Bosch BMI270 SensorAPI、Source Han Sans/Montserrat 字体、Python/Tkinter 以及可选的 PyInstaller（仅打包）等第三方组件。DSH 语音输入的本地 faster-whisper sidecar 使用 faster-whisper、CTranslate2、FastAPI/Uvicorn、NVIDIA CUDA 运行库和 Whisper 模型，均为可选外部部署，不包含在本仓库中。各组件和字体保留其原始许可证与版权声明；复制、分发或商业使用前请逐一核对对应目录中的 LICENSE/版权文件。PC 媒体转换工具不打包 FFmpeg，用户需自行安装并遵守所用 FFmpeg 构建的许可证。
 
 本仓库当前未附带统一的 P4/U4 项目许可证文件；对外发布前请由项目维护者补充明确的开源许可证。

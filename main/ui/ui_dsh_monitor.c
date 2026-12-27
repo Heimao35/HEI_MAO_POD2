@@ -120,6 +120,10 @@
  * - 空闲时同一枚右侧圆形按键显示话筒图案；
  * - 点击进入后按键移动到屏幕下方居中（188,360 84px），输入框在屏幕中心
  *   展开 392x150，退格键/发送键为 64px 白色圆键，分列按键左右；
+ * - 输入框内部使用只显示、不弹出键盘的 lv_textarea：自带 2px 闪烁竖线
+ *   光标标示文字插入点（始终位于末尾），长文本可在 96px 视口内滚动；
+ *   连续多次录音的识别结果自动追加到已有草稿后，关闭语音模式保留草稿，
+ *   仅发送成功才清空；
  * - 按住麦克风按键开始录音，松开停止；点击输入框外区域关闭并收起；
  * - 任务开始运行时话筒向右滑出，图标切换为停止矩形后再滑回右侧原位。 */
 #define DSH_VOICE_BTN_X        ((UI_HOR_RES - DSH_STOP_SIZE) / 2)
@@ -134,10 +138,12 @@
 #define DSH_VOICE_INPUT_H      150
 #define DSH_VOICE_INPUT_X      ((UI_HOR_RES - DSH_VOICE_INPUT_W) / 2)
 #define DSH_VOICE_INPUT_PAD    14
-#define DSH_VOICE_INPUT_SCROLL_H 96
-#define DSH_VOICE_INPUT_HINT_Y (DSH_VOICE_INPUT_PAD + DSH_VOICE_INPUT_SCROLL_H + 4)
+#define DSH_VOICE_INPUT_TEXT_H 96
+#define DSH_VOICE_INPUT_HINT_Y (DSH_VOICE_INPUT_PAD + DSH_VOICE_INPUT_TEXT_H + 4)
 #define DSH_VOICE_INPUT_HINT_H 20
 #define DSH_VOICE_INPUT_RADIUS 18
+/* 光标闪烁半周期，与 Wi-Fi 密码输入框保持一致。 */
+#define DSH_VOICE_CURSOR_BLINK_MS 500U
 #define DSH_VOICE_SWAP_MS      UI_ANIM_FAST_MS
 #define DSH_VOICE_INPUT_ANIM_MS UI_ANIM_FAST_MS
 #define DSH_MIC_ICON_W         30
@@ -205,8 +211,7 @@ static bool s_mic_visible;         /**< 已认证空闲时后端允许显示麦�
 /* 语音输入模式对象（覆盖层/输入框/退格/发送），创建时隐藏。 */
 static lv_obj_t *s_voice_overlay;      /**< 全屏透明点击层：点击其他区域关闭 */
 static lv_obj_t *s_voice_input;        /**< 屏幕中心输入框卡片 */
-static lv_obj_t *s_voice_input_scroll; /**< 输入框内可滚动文本区 */
-static lv_obj_t *s_voice_text_label;   /**< 识别文字/默认占位 */
+static lv_obj_t *s_voice_textarea;     /**< 输入框内的多行文本+闪烁光标 */
 static lv_obj_t *s_voice_hint_label;   /**< 底部状态/错误提示 */
 static lv_obj_t *s_voice_back_btn;     /**< 麦克风左侧退格键 */
 static lv_obj_t *s_voice_send_btn;     /**< 麦克风右侧发送键 */
@@ -217,7 +222,10 @@ static bool s_voice_recording; /**< 正按住麦克风录音 */
 static bool s_voice_busy;      /**< 后端识别中，忽略编辑/录音 */
 static bool s_voice_sending;   /**< 已按发送，等待 prompt_result */
 static bool s_voice_closing;   /**< 输入框收起动画进行中 */
-static char s_voice_text[UI_DSH_VOICE_TEXT_MAX + 1]; /**< 当前输入文字 */
+/* 语音输入草稿：跨多次录音连续追加，关闭语音模式/锁屏/离开页面均保留，
+ * 只有发送成功或用户退格删空才清空。textarea 始终与这个缓冲区同步，光标
+ * 固定在末尾，表示下一段识别文字的插入位置。 */
+static char s_voice_text[UI_DSH_VOICE_TEXT_MAX + 1]; /**< 当前输入草稿 */
 static char s_voice_status[128]; /**< 输入框底部状态/错误提示 */
 static bool s_voice_status_error;
 
@@ -1268,16 +1276,45 @@ static void voice_update_aux_enabled(void)
     }
 }
 
+/* 光标样式沿用 Wi-Fi 配网输入框：2px 白色左竖线、透明背景、500ms 闪烁。
+ * SELECTOR 同时覆盖普通与 FOCUSED 两种状态，避免点击文本框后主题样式
+ * 覆盖光标外观；闪烁由 lv_textarea 自带动画驱动且不依赖焦点。 */
+static void voice_style_cursor(lv_obj_t *ta)
+{
+    if (!ta) return;
+    const lv_style_selector_t sels[2] = {
+        LV_PART_CURSOR,
+        LV_PART_CURSOR | LV_STATE_FOCUSED,
+    };
+    for (unsigned i = 0; i < 2; ++i) {
+        lv_obj_set_style_border_color(ta, UI_COLOR_TEXT, sels[i]);
+        lv_obj_set_style_border_opa(ta, LV_OPA_COVER, sels[i]);
+        lv_obj_set_style_border_width(ta, 2, sels[i]);
+        lv_obj_set_style_border_side(ta, LV_BORDER_SIDE_LEFT, sels[i]);
+        lv_obj_set_style_pad_left(ta, -1, sels[i]);
+        lv_obj_set_style_bg_opa(ta, LV_OPA_TRANSP, sels[i]);
+        lv_obj_set_style_anim_duration(ta, DSH_VOICE_CURSOR_BLINK_MS, sels[i]);
+    }
+}
+
+/* 把草稿缓冲区同步到 textarea：内容变化时整体刷新，光标始终置于末尾
+ * （下一段识别文字的插入点），并把视图滚到最后一行。发送 label 的
+ * STYLE_CHANGED 事件用于强制 LVGL 重算光标区域并重新开始闪烁。 */
+static void voice_sync_textarea(void)
+{
+    if (!s_voice_textarea) return;
+    const char *cur = lv_textarea_get_text(s_voice_textarea);
+    if (!cur || strcmp(cur, s_voice_text) != 0)
+        lv_textarea_set_text(s_voice_textarea, s_voice_text);
+    lv_textarea_set_cursor_pos(s_voice_textarea, LV_TEXTAREA_CURSOR_LAST);
+    lv_obj_update_layout(s_voice_textarea);
+    lv_obj_t *label = lv_textarea_get_label(s_voice_textarea);
+    if (label) lv_obj_send_event(label, LV_EVENT_STYLE_CHANGED, NULL);
+    lv_obj_scroll_to_y(s_voice_textarea, LV_COORD_MAX, LV_ANIM_OFF);
+}
+
 static void voice_refresh_ui(void)
 {
-    if (s_voice_text_label) {
-        const char *display = s_voice_text[0] ? s_voice_text
-                                               : "按住麦克风说话";
-        set_label_if_changed(s_voice_text_label, display);
-        lv_obj_set_style_text_color(
-            s_voice_text_label,
-            s_voice_text[0] ? UI_COLOR_TEXT : UI_COLOR_TEXT_MUTED, 0);
-    }
     if (s_voice_hint_label) {
         if (s_voice_status[0]) {
             set_label_if_changed(s_voice_hint_label, s_voice_status);
@@ -1290,10 +1327,6 @@ static void voice_refresh_ui(void)
             set_label_if_changed(s_voice_hint_label, "");
             lv_obj_add_flag(s_voice_hint_label, LV_OBJ_FLAG_HIDDEN);
         }
-    }
-    if (s_voice_mode && s_voice_input_scroll) {
-        lv_obj_update_layout(s_voice_input_scroll);
-        lv_obj_scroll_to_y(s_voice_input_scroll, LV_COORD_MAX, LV_ANIM_OFF);
     }
     voice_update_aux_enabled();
 }
@@ -1308,21 +1341,28 @@ static void voice_set_status_local(const char *status, bool error)
     voice_refresh_ui();
 }
 
-static void voice_set_text_local(const char *text)
+/* 追加一段识别文字：保留已有草稿，直接接在末尾；总长度按 UTF-8 字节
+ * 截断到 UI_DSH_VOICE_TEXT_MAX，截断位置落在续字节上时回退到字符起点，
+ * 保证不会产生半截中文/emoji。 */
+static void voice_append_text_local(const char *text)
 {
-    size_t keep = 0;
-    if (text && text[0]) {
-        keep = strlen(text);
-        if (keep > UI_DSH_VOICE_TEXT_MAX) {
-            keep = UI_DSH_VOICE_TEXT_MAX;
-            /* 截断位置若落在 UTF-8 续字节上，退到该字符起始字节之前。 */
-            while (keep > 0 &&
-                   (((unsigned char)text[keep]) & 0xC0U) == 0x80U)
-                keep--;
-        }
-        memcpy(s_voice_text, text, keep);
+    if (!text || !text[0]) return;
+    size_t cur = strlen(s_voice_text);
+    if (cur >= UI_DSH_VOICE_TEXT_MAX) return;
+    size_t add = strlen(text);
+    if (add > UI_DSH_VOICE_TEXT_MAX) add = UI_DSH_VOICE_TEXT_MAX;
+    size_t room = UI_DSH_VOICE_TEXT_MAX - cur;
+    if (add > room) {
+        add = room;
+        while (add > 0 &&
+               (((unsigned char)text[add]) & 0xC0U) == 0x80U)
+            add--;
     }
-    s_voice_text[keep] = '\0';
+    if (add > 0) {
+        memcpy(s_voice_text + cur, text, add);
+        s_voice_text[cur + add] = '\0';
+    }
+    voice_sync_textarea();
     voice_refresh_ui();
 }
 
@@ -1336,6 +1376,7 @@ static void voice_backspace_local(void)
         len--;
     if (len > 0) len--;
     s_voice_text[len] = '\0';
+    voice_sync_textarea();
     voice_refresh_ui();
 }
 
@@ -1383,7 +1424,7 @@ static void voice_enter_mode(void)
     s_voice_recording = false;
     s_voice_busy = false;
     s_voice_sending = false;
-    s_voice_text[0] = '\0';
+    /* 草稿 s_voice_text 跨语音模式开关保留；这里只清理上次的临时提示。 */
     s_voice_status[0] = '\0';
     s_voice_status_error = false;
 
@@ -1403,6 +1444,8 @@ static void voice_enter_mode(void)
         lv_obj_set_pos(s_voice_send_btn, DSH_VOICE_SEND_X, DSH_VOICE_AUX_Y);
         lv_obj_remove_flag(s_voice_send_btn, LV_OBJ_FLAG_HIDDEN);
     }
+    /* 恢复草稿显示并把光标放回末尾；空草稿继续显示 placeholder。 */
+    voice_sync_textarea();
     voice_refresh_ui();
 
     btn_set_icon_kind(BTN_KIND_MIC);
@@ -1416,12 +1459,16 @@ static void voice_enter_mode(void)
 static void voice_close_internal(bool animate, bool notify_cancel)
 {
     if (!s_voice_mode && !s_voice_closing) return;
-    bool was_active = s_voice_recording || s_voice_busy || s_voice_sending;
+    /* 发送中不发送 VOICE_CANCEL：prompt 此时可能已提交给 DSH，取消本地
+     * 等待会让迟到的 prompt_result 被丢弃，导致成功后草稿无法清空。
+     * 录音/识别阶段关闭仍需通知后端取消采集或丢弃音频。 */
+    bool was_active = s_voice_recording || s_voice_busy;
     s_voice_recording = false;
     s_voice_busy = false;
     s_voice_sending = false;
     s_voice_mode = false;
-    s_voice_text[0] = '\0';
+    /* 草稿 s_voice_text 不在这里清空：关闭语音输入模式、锁屏、离开 DSH
+     * 模式或任务开始运行时都保留，下次打开可继续编辑/追加/发送。 */
     s_voice_status[0] = '\0';
     s_voice_status_error = false;
 
@@ -1433,8 +1480,6 @@ static void voice_close_internal(bool animate, bool notify_cancel)
         lv_obj_add_flag(s_voice_send_btn, LV_OBJ_FLAG_HIDDEN);
     if (s_voice_hint_label)
         lv_obj_add_flag(s_voice_hint_label, LV_OBJ_FLAG_HIDDEN);
-    if (s_voice_text_label)
-        set_label_if_changed(s_voice_text_label, "按住麦克风说话");
     if (notify_cancel && was_active && s_action_cb)
         s_action_cb(UI_DSH_ACTION_VOICE_CANCEL);
 
@@ -2312,31 +2357,45 @@ void ui_dsh_monitor_create(lv_obj_t *parent)
     lv_obj_set_style_pad_all(s_voice_input, 0, 0);
     lv_obj_set_style_text_font(s_voice_input, ui_font_18(), 0);
 
-    s_voice_input_scroll = lv_obj_create(s_voice_input);
-    lv_obj_remove_style_all(s_voice_input_scroll);
-    lv_obj_set_size(s_voice_input_scroll,
+    /* 输入区：只用于显示与滚动的 textarea（不绑定软键盘）。
+     * - 默认空内容显示 placeholder“按住麦克风说话”，颜色为次要灰；
+     * - 有文字时显示白色 18px 全字库，超出 96px 高度后可在框内纵向滚动；
+     * - 内置 2px 闪烁竖线光标始终位于文字末尾，指示下一段识别的插入点；
+     * - 关闭 cursor_click_pos，触摸拖动只滚动文本，不会误把光标点到中间
+     *   导致后续追加/退格的语义与“末尾追加”不一致。 */
+    s_voice_textarea = lv_textarea_create(s_voice_input);
+    lv_obj_set_size(s_voice_textarea,
                     DSH_VOICE_INPUT_W - 2 * DSH_VOICE_INPUT_PAD,
-                    DSH_VOICE_INPUT_SCROLL_H);
-    lv_obj_set_pos(s_voice_input_scroll, DSH_VOICE_INPUT_PAD,
+                    DSH_VOICE_INPUT_TEXT_H);
+    lv_obj_set_pos(s_voice_textarea, DSH_VOICE_INPUT_PAD,
                    DSH_VOICE_INPUT_PAD);
-    lv_obj_set_scroll_dir(s_voice_input_scroll, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(s_voice_input_scroll, LV_SCROLLBAR_MODE_OFF);
-    lv_obj_add_flag(s_voice_input_scroll, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(s_voice_input_scroll,
+    lv_textarea_set_placeholder_text(s_voice_textarea, "按住麦克风说话");
+    lv_textarea_set_cursor_click_pos(s_voice_textarea, false);
+    lv_textarea_set_text_selection(s_voice_textarea, false);
+    lv_obj_set_style_bg_opa(s_voice_textarea, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_bg_opa(s_voice_textarea, LV_OPA_TRANSP,
+                            LV_STATE_FOCUSED);
+    lv_obj_set_style_border_width(s_voice_textarea, 0, 0);
+    lv_obj_set_style_outline_width(s_voice_textarea, 0, 0);
+    lv_obj_set_style_outline_width(s_voice_textarea, 0, LV_STATE_FOCUSED);
+    lv_obj_set_style_shadow_width(s_voice_textarea, 0, 0);
+    lv_obj_set_style_radius(s_voice_textarea, 0, 0);
+    lv_obj_set_style_pad_all(s_voice_textarea, 0, 0);
+    lv_obj_set_style_text_font(s_voice_textarea, ui_font_18(), 0);
+    lv_obj_set_style_text_color(s_voice_textarea, UI_COLOR_TEXT, 0);
+    lv_obj_set_style_text_font(s_voice_textarea, ui_font_18(),
+                               LV_PART_TEXTAREA_PLACEHOLDER);
+    lv_obj_set_style_text_color(s_voice_textarea, UI_COLOR_TEXT_MUTED,
+                                LV_PART_TEXTAREA_PLACEHOLDER);
+    lv_obj_set_scroll_dir(s_voice_textarea, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(s_voice_textarea, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_remove_flag(s_voice_textarea,
                        LV_OBJ_FLAG_SCROLL_CHAIN_VER |
                        LV_OBJ_FLAG_SCROLL_CHAIN_HOR |
                        LV_OBJ_FLAG_EVENT_BUBBLE |
                        LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_set_style_pad_all(s_voice_input_scroll, 0, 0);
-
-    s_voice_text_label = lv_label_create(s_voice_input_scroll);
-    lv_obj_set_width(s_voice_text_label,
-                     DSH_VOICE_INPUT_W - 2 * DSH_VOICE_INPUT_PAD);
-    lv_label_set_long_mode(s_voice_text_label, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_text_font(s_voice_text_label, ui_font_18(), 0);
-    lv_obj_set_style_text_color(s_voice_text_label, UI_COLOR_TEXT_MUTED, 0);
-    lv_label_set_text(s_voice_text_label, "按住麦克风说话");
-    lv_obj_remove_flag(s_voice_text_label, LV_OBJ_FLAG_CLICKABLE);
+    voice_style_cursor(s_voice_textarea);
+    lv_textarea_set_text(s_voice_textarea, "");
 
     s_voice_hint_label = lv_label_create(s_voice_input);
     lv_obj_set_pos(s_voice_hint_label, DSH_VOICE_INPUT_PAD,
@@ -2935,10 +2994,10 @@ void ui_dsh_monitor_set_microphone_present(bool present)
         btn_apply_controls(true);
 }
 
-void ui_dsh_monitor_set_voice_text(const char *text)
+void ui_dsh_monitor_append_voice_text(const char *text)
 {
     if (!s_voice_mode) return;
-    voice_set_text_local(text);
+    voice_append_text_local(text);
 }
 
 void ui_dsh_monitor_set_voice_status(const char *status, bool error)
@@ -2956,10 +3015,27 @@ void ui_dsh_monitor_set_voice_busy(bool busy)
 
 void ui_dsh_monitor_voice_sent(bool ok, const char *message)
 {
-    if (!s_voice_mode) return;
+    if (!s_voice_mode) {
+        /* 发送成功后任务可能先启动/锁屏，语音模式已先被收起；此时迟到的
+         * prompt_result 成功仍要清空草稿，避免已提交的文字之后重新出现。 */
+        if (ok) {
+            s_voice_sending = false;
+            s_voice_busy = false;
+            if (s_voice_text[0]) {
+                s_voice_text[0] = '\0';
+                voice_sync_textarea();
+                voice_refresh_ui();
+            }
+        }
+        return;
+    }
     s_voice_sending = false;
     s_voice_busy = false;
     if (ok) {
+        /* 只有发送成功才清空草稿；失败分支保留全部文字供用户修改/重试。 */
+        s_voice_text[0] = '\0';
+        voice_sync_textarea();
+        voice_refresh_ui();
         voice_close_internal(true, false);
     } else {
         voice_set_status_local((message && message[0]) ? message
