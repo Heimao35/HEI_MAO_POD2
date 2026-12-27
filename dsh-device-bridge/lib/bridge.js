@@ -15,6 +15,20 @@ import {
   prepareUserQuestionPrompt,
 } from './user-question.js';
 import {
+  VOICE_INPUT_FEATURE,
+  VoiceInputManager,
+  VOICE_TEXT_MAX_BYTES,
+  isValidPromptId,
+} from './voice-input.js';
+import {
+  promptErrorMessage,
+  isWellFormedString,
+} from './voice-errors.js';
+import {
+  DEFAULT_WHISPER_DIR,
+  WhisperSidecar,
+} from './whisper-sidecar.js';
+import {
   DEVICE_TEST_FILLER_STEPS,
   DEVICE_TEST_SESSION_TITLE,
   deviceTestAbortError,
@@ -25,6 +39,7 @@ const APPROVAL_TEXT_MAX = 2000;
 const APPROVAL_REASON_MAX = 800;
 const APPROVAL_CWD_MAX = 500;
 const APPROVAL_TOOL_MAX = 96;
+const PROMPT_SUBMIT_TIMEOUT_MS = 8_000;
 
 export class BridgeError extends Error {
   constructor(code, message) {
@@ -69,6 +84,11 @@ export class DeviceBridge {
     heartbeatTimeoutMs = 45_000,
     testDelayScale = 1,
     testFillerSteps = DEVICE_TEST_FILLER_STEPS,
+    whisperDir = DEFAULT_WHISPER_DIR,
+    voiceService = null,
+    voiceInput = null,
+    sessionController = null,
+    promptTimeoutMs = PROMPT_SUBMIT_TIMEOUT_MS,
   }) {
     this.ctx = ctx;
     this.dataDir = dataDir;
@@ -153,6 +173,17 @@ export class DeviceBridge {
         this.sendOps(ops);
       },
     };
+    this.whisper = voiceService ?? new WhisperSidecar({ dir: whisperDir, log });
+    this.voiceInput = voiceInput ?? new VoiceInputManager({
+      transcribe: (wav, options) => this.whisper.transcribe(wav, options),
+      sendResult: (client, message) => this.sendVoiceResult(client, message),
+      log,
+    });
+    this.sessionController = sessionController;
+    this.promptTimeoutMs = Number.isFinite(promptTimeoutMs) && promptTimeoutMs > 0
+      ? promptTimeoutMs
+      : PROMPT_SUBMIT_TIMEOUT_MS;
+    this.promptStates = new Map();
     this.admin = new AdminServer({
       port: adminPort,
       token: adminToken,
@@ -215,6 +246,15 @@ export class DeviceBridge {
     try { this.currentClient?.close('bridge_closed'); } catch { /* ignore */ }
     this.currentClient = null;
     try { this.discovery.close(); } catch { /* ignore */ }
+    try { this.voiceInput?.close(); } catch (error) {
+      this.log.warn?.(`voice input shutdown failed: ${String(error?.message ?? error)}`);
+    }
+    this.clearPromptStates();
+    try {
+      await this.whisper?.close?.();
+    } catch (error) {
+      this.log.warn?.(`voice sidecar shutdown failed: ${String(error?.message ?? error)}`);
+    }
     try {
       await this.broker.close();
     } catch (error) {
@@ -399,6 +439,14 @@ export class DeviceBridge {
         onQuestionAnswer: (message) => this.handleDeviceQuestionAnswer(clientRef(), message),
         onStop: (message) => this.handleDeviceStop(clientRef(), message),
         onPageRequest: (message) => this.handleDevicePageRequest(clientRef(), message),
+        onVoiceBegin: (message) => this.handleDeviceVoiceBegin(clientRef(), message),
+        onVoiceChunk: (message) => this.handleDeviceVoiceChunk(clientRef(), message),
+        onVoiceEnd: (message) => this.handleDeviceVoiceEnd(clientRef(), message),
+        onPrompt: (message) => {
+          void this.handleDevicePrompt(clientRef(), message).catch((error) => {
+            this.log.warn?.(`device prompt handler failed: ${String(error?.message ?? error)}`);
+          });
+        },
         onClosed: (reason) => this.handleClientClosed(clientRef(), reason),
         onError: (error) => this.log.warn?.(`device reported ${String(error?.code ?? 'error')}: ${String(error?.message ?? error)}`),
       },
@@ -608,6 +656,8 @@ export class DeviceBridge {
   }
 
   handleClientClosed(client, reason) {
+    this.voiceInput?.dropClient(client);
+    this.dropPromptState(client);
     if (this.currentClient !== client) return;
     this.currentClient = null;
     if (this.closed) return;
@@ -1331,6 +1381,241 @@ export class DeviceBridge {
       code: result.code,
       message: description,
     });
+  }
+
+  // ------------------------------------------------------------------
+  // Device voice input and prompt submission (voice-input extension)
+  // ------------------------------------------------------------------
+
+  setSessionController(service) {
+    this.sessionController = service ?? null;
+  }
+
+  resolveSessionController() {
+    const service = this.sessionController;
+    if (service && typeof service.prompt === 'function') return service;
+    try {
+      const candidate = this.ctx?.get?.('sessionController');
+      if (candidate && typeof candidate.prompt === 'function') return candidate;
+    } catch {
+      // The service may not be visible from this context scope.
+    }
+    return null;
+  }
+
+  isCurrentDeviceClient(client) {
+    return Boolean(!this.closed && client && client === this.currentClient && client.isConnected?.());
+  }
+
+  isCurrentVoiceClient(client) {
+    return this.isCurrentDeviceClient(client)
+      && client.supports?.(VOICE_INPUT_FEATURE) === true;
+  }
+
+  sendVoiceResult(client, message) {
+    if (!this.isCurrentVoiceClient(client)) return false;
+    try {
+      return client.send(message) === true;
+    } catch (error) {
+      this.log.warn?.(`voice result send failed: ${String(error?.message ?? error)}`);
+      return false;
+    }
+  }
+
+  handleDeviceVoiceBegin(client, message) {
+    if (!this.isCurrentVoiceClient(client)) return;
+    this.voiceInput?.begin(client, message);
+  }
+
+  handleDeviceVoiceChunk(client, message) {
+    if (!this.isCurrentVoiceClient(client)) return;
+    this.voiceInput?.chunk(client, message);
+  }
+
+  handleDeviceVoiceEnd(client, message) {
+    if (!this.isCurrentVoiceClient(client)) return;
+    this.voiceInput?.end(client, message);
+  }
+
+  promptStateFor(client) {
+    let state = this.promptStates.get(client);
+    if (!state) {
+      state = { results: new Map(), inFlight: new Map() };
+      this.promptStates.set(client, state);
+    }
+    return state;
+  }
+
+  dropPromptState(client) {
+    const state = this.promptStates.get(client);
+    if (!state) return;
+    this.promptStates.delete(client);
+    for (const entry of state.inFlight.values()) {
+      entry.canceled = true;
+      try { entry.controller?.abort(); } catch { /* ignore */ }
+    }
+    state.inFlight.clear();
+    state.results.clear();
+  }
+
+  clearPromptStates() {
+    for (const client of [...this.promptStates.keys()]) this.dropPromptState(client);
+  }
+
+  promptResultMessage(id, outcome) {
+    if (outcome.ok) {
+      return { v: PROTOCOL_VERSION, type: 'prompt_result', id, ok: true };
+    }
+    return {
+      v: PROTOCOL_VERSION,
+      type: 'prompt_result',
+      id,
+      ok: false,
+      code: outcome.code,
+      message: promptErrorMessage(outcome.code),
+    };
+  }
+
+  sendPromptOutcome(client, id, outcome) {
+    if (!this.isCurrentDeviceClient(client)) return false;
+    try {
+      return client.send(this.promptResultMessage(id, outcome)) === true;
+    } catch (error) {
+      this.log.warn?.(`prompt result send failed: ${String(error?.message ?? error)}`);
+      return false;
+    }
+  }
+
+  cachePromptOutcome(state, id, outcome) {
+    // Kept for the lifetime of the connection so a duplicate id can never
+    // resubmit work; the whole cache is discarded when the client closes.
+    state.results.set(id, outcome);
+  }
+
+  finishPrompt(client, state, id, outcome) {
+    this.cachePromptOutcome(state, id, outcome);
+    this.sendPromptOutcome(client, id, outcome);
+  }
+
+  promptErrorCode(error) {
+    const code = typeof error?.code === 'string' ? error.code : '';
+    if (code === 'session/agent-busy' || code === 'gateway/agent-busy') return 'agent_busy';
+    if (code === 'session/not-found' || code === 'session/not-attached') return 'no_session';
+    if (code === 'gateway/bad-request' || code === 'session/attachment-invalid') return 'invalid_text';
+    return 'submit_failed';
+  }
+
+  /**
+   * Forward one device prompt to the currently focused idle root agent through
+   * DSH's Host session controller. The controller's `prompt` method is the
+   * same admission path used by the desktop input box; `mode: "queue"` is a
+   * normal next-turn user message (not a system instruction, shell command or
+   * session switch). The call resolves after admission, not after the turn.
+   */
+  async handleDevicePrompt(client, message) {
+    if (!this.isCurrentDeviceClient(client)) return;
+    const rawId = message?.id;
+    const id = typeof rawId === 'string' ? rawId : null;
+    if (client.supports?.(VOICE_INPUT_FEATURE) !== true) {
+      if (id && id.length <= 64) {
+        this.sendPromptOutcome(client, id, { ok: false, code: 'unsupported' });
+      }
+      return;
+    }
+    if (!isValidPromptId(id)) {
+      if (id && id.length <= 64) {
+        this.sendPromptOutcome(client, id, { ok: false, code: 'unsupported' });
+      }
+      return;
+    }
+
+    const state = this.promptStateFor(client);
+    const prior = state.results.get(id);
+    if (prior) {
+      this.sendPromptOutcome(client, id, prior);
+      return;
+    }
+    if (state.inFlight.has(id)) return;
+    if (state.inFlight.size > 0) {
+      this.finishPrompt(client, state, id, { ok: false, code: 'agent_busy' });
+      return;
+    }
+
+    const text = message?.text;
+    if (typeof text !== 'string' || !isWellFormedString(text) || text.trim().length === 0
+      || Buffer.byteLength(text, 'utf8') > VOICE_TEXT_MAX_BYTES) {
+      this.finishPrompt(client, state, id, { ok: false, code: 'invalid_text' });
+      return;
+    }
+    if (this.testRun) {
+      this.finishPrompt(client, state, id, { ok: false, code: 'test_running' });
+      return;
+    }
+
+    const agent = this.mirror.getCurrentAgent();
+    const sessionId = this.mirror.getCurrentId();
+    const binding = this.mirror.getCurrentBinding();
+    if (!agent || !sessionId || !binding || typeof agent.followup !== 'function') {
+      this.finishPrompt(client, state, id, { ok: false, code: 'no_session' });
+      return;
+    }
+    if (agent.status === 'running') {
+      this.finishPrompt(client, state, id, { ok: false, code: 'agent_busy' });
+      return;
+    }
+    if (this.broker.hasPending()) {
+      this.finishPrompt(client, state, id, { ok: false, code: 'approval_pending' });
+      return;
+    }
+
+    const controller = this.resolveSessionController();
+    if (!controller) {
+      this.log.warn?.('sessionController.prompt is unavailable; device prompt rejected');
+      this.finishPrompt(client, state, id, { ok: false, code: 'submit_failed' });
+      return;
+    }
+
+    const request = {
+      requestId: `device-${randomBytes(12).toString('hex')}`,
+      sessionId,
+      mode: 'queue',
+      content: [{ type: 'text', text }],
+    };
+    const abort = new AbortController();
+    const inFlight = { controller: abort, canceled: false };
+    state.inFlight.set(id, inFlight);
+    let timer = null;
+    let outcome;
+    try {
+      const aborted = new Promise((_, reject) => {
+        abort.signal.addEventListener('abort', () => {
+          const error = new Error('prompt submission cancelled');
+          error.name = 'AbortError';
+          reject(error);
+        }, { once: true });
+      });
+      timer = setTimeout(() => abort.abort(), this.promptTimeoutMs);
+      const accepted = await Promise.race([
+        Promise.resolve().then(() => controller.prompt(request, abort.signal)),
+        aborted,
+      ]);
+      if (accepted?.accepted !== true) throw new Error('prompt was not accepted');
+      outcome = { ok: true };
+    } catch (error) {
+      outcome = { ok: false, code: this.promptErrorCode(error) };
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+
+    if (this.promptStates.get(client) !== state) return;
+    state.inFlight.delete(id);
+    if (inFlight.canceled) return;
+    this.finishPrompt(client, state, id, outcome);
+    if (outcome.ok) {
+      this.log.info?.(`device prompt accepted id=${id} session=${sessionId} bytes=${Buffer.byteLength(text, 'utf8')}`);
+    } else {
+      this.log.warn?.(`device prompt rejected id=${id} code=${outcome.code}`);
+    }
   }
 
   handleDeviceStop(client, message) {

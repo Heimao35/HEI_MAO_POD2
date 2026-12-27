@@ -24,6 +24,7 @@ test('host entrypoint registers approvals, the focus route, the in-DSH console r
   const routes = [];
   const cleanups = [];
   const logs = [];
+  const injections = [];
   const originalLog = console.log;
   const originalWarn = console.warn;
   console.log = (...args) => logs.push(args.join(' '));
@@ -41,6 +42,7 @@ test('host entrypoint registers approvals, the focus route, the in-DSH console r
       if (typeof cleanup === 'function') cleanups.push(cleanup);
     },
     inject(names, callback) {
+      injections.push(names.join(','));
       if (names.includes('connection')) {
         const routeScope = {
           connection: {
@@ -59,6 +61,14 @@ test('host entrypoint registers approvals, the focus route, the in-DSH console r
         callback(routeScope);
       } else if (names.includes('agents')) {
         callback({ agents: { roots: () => [] } });
+      } else if (names.includes('sessionController')) {
+        callback({
+          sessionController: {
+            async prompt() {
+              return { accepted: true };
+            },
+          },
+        });
       }
     },
   };
@@ -73,6 +83,9 @@ test('host entrypoint registers approvals, the focus route, the in-DSH console r
     assert.equal(questions.options.prepend, true);
     assert.equal(questions.options.global, true);
     assert.ok(events.some((event) => event.name === 'session/event'));
+    assert.ok(injections.some((names) => names.includes('sessionController')));
+    assert.ok(injections.some((names) => names.includes('agents')));
+    assert.ok(injections.some((names) => names.includes('connection')));
     assert.equal(routes.length, CONSOLE_ROUTES.length + 1);
     const focus = routes.find((route) => route.path === '/api/dsh-device-bridge/focus');
     assert.ok(focus);

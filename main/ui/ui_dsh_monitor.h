@@ -40,17 +40,37 @@
 extern "C" {
 #endif
 
-/** 页面按钮动作：停止本轮、审批允许/拒绝、配对确认同意/拒绝。 */
+/** 页面按钮动作：停止本轮、审批允许/拒绝、配对确认同意/拒绝、语音输入。 */
 typedef enum {
     UI_DSH_ACTION_STOP = 0,
     UI_DSH_ACTION_ALLOW,
     UI_DSH_ACTION_DENY,
     UI_DSH_ACTION_PAIR_ACCEPT,
     UI_DSH_ACTION_PAIR_DENY,
+    /** 语音输入模式中按住麦克风按键，开始录音。 */
+    UI_DSH_ACTION_VOICE_START,
+    /** 松开麦克风按键，结束录音并请求识别。 */
+    UI_DSH_ACTION_VOICE_STOP,
+    /** 关闭语音输入模式/锁屏/任务开始等：取消正在进行的录音或识别。 */
+    UI_DSH_ACTION_VOICE_CANCEL,
 } ui_dsh_action_t;
 
 /** 按钮动作回调（在 LVGL 任务上下文执行）。 */
 typedef void (*ui_dsh_action_cb_t)(ui_dsh_action_t action);
+
+/** 语音输入文字最大字节数（UTF-8，含输入框编辑后的内容）。 */
+#define UI_DSH_VOICE_TEXT_MAX 1024U
+
+/**
+ * @brief 语音输入发送回调（LVGL 任务上下文、持有 LVGL 锁时执行）。
+ *
+ * text 为输入框中用户确认后的 UTF-8 文本（已保证非空且 <=1024 字节）。
+ * 后端只能复制字符串并投递队列，不能阻塞或做网络/JSON/Flash 操作。
+ */
+typedef void (*ui_dsh_text_cb_t)(const char *text);
+
+/** 注册语音输入“发送”按键回调；NULL 表示暂不支持发送。 */
+void ui_dsh_monitor_set_send_text_callback(ui_dsh_text_cb_t cb);
 
 /**
  * @brief 权限审批显示内容，对应 DSH 设备协议中的 approval 对象。
@@ -72,13 +92,13 @@ void ui_dsh_monitor_create(lv_obj_t *parent);
 /** 获取页面对象，供 ui_manager 存入模式页数组。 */
 lv_obj_t *ui_dsh_monitor_get_page(void);
 
-/** 进入 DSH 模式时调用（当前仅保留生命周期钩子，后续接连接管理）。 */
+/** 进入 DSH 模式时调用（恢复按钮位置与可见窗口；不重播页面滑入）。 */
 void ui_dsh_monitor_on_mode_enter(void);
 
-/** 离开 DSH 模式时调用：关闭审批弹窗，避免顶层模态残留在其他页面上。 */
+/** 离开 DSH 模式时调用：取消语音输入并关闭审批等顶层弹窗。 */
 void ui_dsh_monitor_on_mode_leave(void);
 
-/** 锁屏/关机前调用：立即隐藏审批弹窗，不改变页面标题/状态内容。 */
+/** 锁屏/关机前调用：取消语音输入并隐藏顶层弹窗，不改变标题/状态内容。 */
 void ui_dsh_monitor_close_for_lock(void);
 
 /** 注册停止/审批按钮动作回调；NULL 表示暂无后端处理。 */
@@ -259,6 +279,58 @@ void ui_dsh_monitor_set_stop_enabled(bool enabled);
  * 调用会从当前横向位置平滑转向，不阻塞 LVGL 任务。
  */
 void ui_dsh_monitor_set_stop_visible(bool visible);
+
+/**
+ * @brief 由后端一次性设置右侧按钮组合状态（避免中途产生错误动画）。
+ *
+ * stop_visible=true 时显示停止键（任务运行中）；否则当麦克风模块存在且
+ * mic_visible=true 时，同一位置显示麦克风按键（已连接且空闲）。两者都为
+ * false 时按键隐藏在屏幕右侧外。麦克风模式下按钮图案变为话筒，按下进入
+ * 语音输入模式；任务运行时话筒向右滑出，切换为停止图案后滑回原位；任务
+ * 结束/空闲时停止键以相同方式切换回话筒。
+ */
+void ui_dsh_monitor_set_controls(bool stop_visible, bool mic_visible);
+
+/**
+ * @brief 通知 UI 麦克风扩展模块是否插入。
+ *
+ * 模块只在开机识别一次。未插入时不显示麦克风按键、不进入语音输入模式；
+ * 首次调用应发生在页面创建后、后端发布 controls 之前。
+ */
+void ui_dsh_monitor_set_microphone_present(bool present);
+
+/**
+ * @brief 更新语音输入框中的识别文字（空字符串显示默认占位）。
+ *
+ * 仅影响 UI 本地文本；后端在识别完成后调用。文本按 UTF-8 字节截断到
+ * UI_DSH_VOICE_TEXT_MAX，超出部分丢弃，不拆分 UTF-8 字符。
+ */
+void ui_dsh_monitor_set_voice_text(const char *text);
+
+/**
+ * @brief 设置/清除语音输入模式的状态提示（显示在输入框底部）。
+ *
+ * status=NULL/空字符串时隐藏提示；error=true 使用错误色。不会修改输入框
+ * 中的识别文字。
+ */
+void ui_dsh_monitor_set_voice_status(const char *status, bool error);
+
+/**
+ * @brief 设置语音识别/发送进行中状态。
+ *
+ * busy=true 时忽略按住麦克风、退格和发送操作，避免并发请求；识别结果
+ * 或错误到达后后端应设回 false。不影响输入框已有文字。
+ */
+void ui_dsh_monitor_set_voice_busy(bool busy);
+
+/**
+ * @brief 上报发送结果：ok=true 关闭语音输入模式并收起输入框；false 时保留
+ * 输入内容并在输入框底部显示 message（失败原因）。
+ */
+void ui_dsh_monitor_voice_sent(bool ok, const char *message);
+
+/** 立即关闭语音输入模式（取消录音/识别并复位按钮，用于锁屏/断线）。 */
+void ui_dsh_monitor_close_voice_mode(void);
 
 /**
  * @brief 显示权限审批弹窗并重置按钮为可点击。

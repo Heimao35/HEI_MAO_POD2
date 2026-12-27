@@ -364,6 +364,22 @@ export class DeviceClient {
       this.callHook('onStop', message);
       return;
     }
+    if (message.type === 'voice_begin') {
+      this.callHook('onVoiceBegin', message);
+      return;
+    }
+    if (message.type === 'voice_chunk') {
+      this.callHook('onVoiceChunk', message);
+      return;
+    }
+    if (message.type === 'voice_end') {
+      this.callHook('onVoiceEnd', message);
+      return;
+    }
+    if (message.type === 'prompt') {
+      this.callHook('onPrompt', message);
+      return;
+    }
     if (message.type === 'error') {
       this.callHook('onError', new DeviceLinkError(String(message.code ?? 'device_error'), String(message.message ?? 'device reported an error')));
       return;

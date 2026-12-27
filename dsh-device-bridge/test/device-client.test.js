@@ -180,6 +180,72 @@ test('DeviceClient records advertised handshake features and routes question ans
   }
 });
 
+test('DeviceClient routes voice and prompt messages only after authentication', async () => {
+  const fake = await startFakeDevice({ features: ['voice-input'] });
+  const seen = {
+    begin: [],
+    chunk: [],
+    end: [],
+    prompt: [],
+  };
+  const client = new DeviceClient({
+    log: { info() {}, warn() {} },
+    pcName: 'Test PC',
+    heartbeatIntervalMs: 1000,
+    heartbeatTimeoutMs: 5000,
+    hooks: {
+      onVoiceBegin: (message) => seen.begin.push(message),
+      onVoiceChunk: (message) => seen.chunk.push(message),
+      onVoiceEnd: (message) => seen.end.push(message),
+      onPrompt: (message) => seen.prompt.push(message),
+    },
+  });
+  try {
+    await client.open({
+      host: '127.0.0.1',
+      port: fake.port,
+      mode: 'pair',
+      token: 'pair-token',
+      timeoutMs: 500,
+    });
+    assert.equal(client.supports('voice-input'), true);
+    const connection = fake.connections[0];
+    connection.send({ v: PROTOCOL_VERSION, type: 'voice_begin', id: 'voice-1', bytes: 100, chunks: 1 });
+    connection.send({ v: PROTOCOL_VERSION, type: 'voice_chunk', id: 'voice-1', seq: 0, data: 'AA==' });
+    connection.send({ v: PROTOCOL_VERSION, type: 'voice_end', id: 'voice-1', chunks: 1, bytes: 100 });
+    connection.send({ v: PROTOCOL_VERSION, type: 'prompt', id: 'prompt-1', text: '你好' });
+    await waitFor(() => seen.begin.length === 1 && seen.chunk.length === 1
+      && seen.end.length === 1 && seen.prompt.length === 1);
+    assert.equal(seen.begin[0].id, 'voice-1');
+    assert.equal(seen.chunk[0].data, 'AA==');
+    assert.equal(seen.end[0].bytes, 100);
+    assert.equal(seen.prompt[0].text, '你好');
+    assert.equal(client.isConnected(), true);
+
+    const unauthenticated = new DeviceClient({
+      log: { info() {}, warn() {} },
+      pcName: 'Test PC',
+      hooks: {
+        onVoiceBegin: (message) => seen.begin.push(message),
+        onVoiceChunk: (message) => seen.chunk.push(message),
+        onVoiceEnd: (message) => seen.end.push(message),
+        onPrompt: (message) => seen.prompt.push(message),
+      },
+    });
+    unauthenticated.handleMessage({ v: PROTOCOL_VERSION, type: 'voice_begin', id: 'voice-9' });
+    unauthenticated.handleMessage({ v: PROTOCOL_VERSION, type: 'voice_chunk', id: 'voice-9', seq: 0, data: '' });
+    unauthenticated.handleMessage({ v: PROTOCOL_VERSION, type: 'voice_end', id: 'voice-9', chunks: 1, bytes: 0 });
+    unauthenticated.handleMessage({ v: PROTOCOL_VERSION, type: 'prompt', id: 'prompt-9', text: 'hi' });
+    assert.equal(seen.begin.length, 1);
+    assert.equal(seen.chunk.length, 1);
+    assert.equal(seen.end.length, 1);
+    assert.equal(seen.prompt.length, 1);
+  } finally {
+    client.close('cleanup');
+    await fake.close();
+  }
+});
+
 test('DeviceClient authenticates existing pairings and reports rejected tokens', async () => {
   const fake = await startFakeDevice();
   const good = new DeviceClient({

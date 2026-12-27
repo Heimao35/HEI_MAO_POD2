@@ -116,6 +116,34 @@
 #define DSH_STOP_ICON_HEIGHT    22
 #define DSH_STOP_ICON_RADIUS    6
 
+/* 语音输入模式（仅插入麦克风扩展模块时可用）：
+ * - 空闲时同一枚右侧圆形按键显示话筒图案；
+ * - 点击进入后按键移动到屏幕下方居中（188,360 84px），输入框在屏幕中心
+ *   展开 392x150，退格键/发送键为 64px 白色圆键，分列按键左右；
+ * - 按住麦克风按键开始录音，松开停止；点击输入框外区域关闭并收起；
+ * - 任务开始运行时话筒向右滑出，图标切换为停止矩形后再滑回右侧原位。 */
+#define DSH_VOICE_BTN_X        ((UI_HOR_RES - DSH_STOP_SIZE) / 2)
+#define DSH_VOICE_BTN_Y        (UI_VER_RES - DSH_STOP_SIZE - 22)
+#define DSH_VOICE_AUX_SIZE     64
+#define DSH_VOICE_AUX_GAP      16
+#define DSH_VOICE_BACK_X       (DSH_VOICE_BTN_X - DSH_VOICE_AUX_GAP - DSH_VOICE_AUX_SIZE)
+#define DSH_VOICE_SEND_X       (DSH_VOICE_BTN_X + DSH_STOP_SIZE + DSH_VOICE_AUX_GAP)
+#define DSH_VOICE_AUX_Y        (DSH_VOICE_BTN_Y + \
+                                (DSH_STOP_SIZE - DSH_VOICE_AUX_SIZE) / 2)
+#define DSH_VOICE_INPUT_W      392
+#define DSH_VOICE_INPUT_H      150
+#define DSH_VOICE_INPUT_X      ((UI_HOR_RES - DSH_VOICE_INPUT_W) / 2)
+#define DSH_VOICE_INPUT_PAD    14
+#define DSH_VOICE_INPUT_SCROLL_H 96
+#define DSH_VOICE_INPUT_HINT_Y (DSH_VOICE_INPUT_PAD + DSH_VOICE_INPUT_SCROLL_H + 4)
+#define DSH_VOICE_INPUT_HINT_H 20
+#define DSH_VOICE_INPUT_RADIUS 18
+#define DSH_VOICE_SWAP_MS      UI_ANIM_FAST_MS
+#define DSH_VOICE_INPUT_ANIM_MS UI_ANIM_FAST_MS
+#define DSH_MIC_ICON_W         30
+#define DSH_MIC_ICON_H         40
+#define DSH_VOICE_ERROR_HEX    0xF85149
+
 /* 选项问答弹窗：与审批弹窗同风格但更宽更高，内部问题/选项可上下滚动。 */
 #define DSH_Q_CARD_W            424
 #define DSH_Q_CARD_H            400
@@ -166,10 +194,62 @@ static lv_obj_t *s_rows[DSH_VISIBLE_ROWS]; /**< 固定数量可见行标签 */
 static lv_obj_t *s_loading_label; /**< 滚动区内“正在加载...”占位（无页面时） */
 static lv_obj_t *s_new_hint;      /**< 滚动区内“有新内容”浮层徽标 */
 static lv_timer_t *s_tick_timer;  /**< running 行 200ms 本地刷新 */
-static lv_obj_t *s_stop_btn;   /**< 右侧中部圆形停止键 */
-static lv_obj_t *s_stop_icon;  /**< 停止键内的黑色圆角矩形 */
+static lv_obj_t *s_stop_btn;   /**< 右侧中部圆形停止/麦克风键（语音模式移到底部居中） */
+static lv_obj_t *s_stop_icon;  /**< 停止图标：黑色圆角矩形 */
+static lv_obj_t *s_mic_icon;   /**< 麦克风图标：黑色胶囊+U 形支架+底座 */
 static bool s_stop_enabled = true; /**< 后端按 running+binding 启用停止键 */
-static bool s_stop_visible;        /**< 非空闲时显示（右侧滑入/滑出） */
+static bool s_stop_visible;        /**< running 时显示停止键（右侧滑入/滑出） */
+static bool s_mic_present;         /**< 开机检测到麦克风扩展模块 */
+static bool s_mic_visible;         /**< 已认证空闲时后端允许显示麦克风键 */
+
+/* 语音输入模式对象（覆盖层/输入框/退格/发送），创建时隐藏。 */
+static lv_obj_t *s_voice_overlay;      /**< 全屏透明点击层：点击其他区域关闭 */
+static lv_obj_t *s_voice_input;        /**< 屏幕中心输入框卡片 */
+static lv_obj_t *s_voice_input_scroll; /**< 输入框内可滚动文本区 */
+static lv_obj_t *s_voice_text_label;   /**< 识别文字/默认占位 */
+static lv_obj_t *s_voice_hint_label;   /**< 底部状态/错误提示 */
+static lv_obj_t *s_voice_back_btn;     /**< 麦克风左侧退格键 */
+static lv_obj_t *s_voice_send_btn;     /**< 麦克风右侧发送键 */
+static ui_dsh_text_cb_t s_text_cb;     /**< 发送按键回调（由后端注册） */
+
+static bool s_voice_mode;      /**< 语音输入模式打开（输入框+底部麦克风） */
+static bool s_voice_recording; /**< 正按住麦克风录音 */
+static bool s_voice_busy;      /**< 后端识别中，忽略编辑/录音 */
+static bool s_voice_sending;   /**< 已按发送，等待 prompt_result */
+static bool s_voice_closing;   /**< 输入框收起动画进行中 */
+static char s_voice_text[UI_DSH_VOICE_TEXT_MAX + 1]; /**< 当前输入文字 */
+static char s_voice_status[128]; /**< 输入框底部状态/错误提示 */
+static bool s_voice_status_error;
+
+/* 圆形主按键动画状态：
+ * kind 表示当前显示的图标；pose 是已到达/目标停靠点（右侧/底部/屏外）。
+ * 切换话筒↔停止时先滑出屏幕，phase=SWAP_OUT 完成后在屏幕外切换图标，
+ * 再以 SWAP_IN 滑回右侧原位；语音模式进出使用 VOICE_IN/VOICE_OUT。 */
+enum {
+    BTN_KIND_HIDDEN = 0,
+    BTN_KIND_STOP,
+    BTN_KIND_MIC,
+};
+enum {
+    BTN_POSE_HIDDEN = 0,
+    BTN_POSE_SHOWN,
+    BTN_POSE_VOICE,
+};
+enum {
+    BTN_PHASE_IDLE = 0,
+    BTN_PHASE_SLIDE,
+    BTN_PHASE_SWAP_OUT,
+    BTN_PHASE_SWAP_IN,
+    BTN_PHASE_VOICE_IN,
+    BTN_PHASE_VOICE_OUT,
+};
+static uint8_t s_btn_kind = BTN_KIND_STOP;
+static uint8_t s_btn_pose = BTN_POSE_HIDDEN;
+static uint8_t s_btn_phase = BTN_PHASE_IDLE;
+static uint8_t s_btn_pending_kind = BTN_KIND_STOP;
+static uint8_t s_btn_pending_pose = BTN_POSE_HIDDEN;
+static uint32_t s_btn_anim_gen;
+static uint32_t s_voice_input_anim_gen;
 
 /* ---- v5 两页固定行缓冲 ---- */
 enum {
@@ -899,21 +979,577 @@ static void tick_timer_cb(lv_timer_t *timer)
     refresh_visible_rows();
 }
 
-/* ============================ 停止键 ============================ */
+/* ============================ 停止/麦克风键与语音输入 ============================ */
 
 static void stop_anim_x_cb(void *obj, int32_t v)
 {
     lv_obj_set_x((lv_obj_t *)obj, v);
 }
 
+static void stop_anim_y_cb(void *obj, int32_t v)
+{
+    lv_obj_set_y((lv_obj_t *)obj, v);
+}
+
+static void voice_input_anim_cb(void *obj, int32_t v)
+{
+    if (!obj) return;
+    if (v < 1) v = 1;
+    lv_obj_set_height((lv_obj_t *)obj, v);
+    /* 上下从屏幕中心展开/收起：高度变化时保持水平居中轴不变。 */
+    lv_obj_set_y((lv_obj_t *)obj, (UI_VER_RES - v) / 2);
+}
+
+static void btn_set_icon_kind(uint8_t kind)
+{
+    s_btn_kind = kind;
+    if (s_stop_icon) {
+        if (kind == BTN_KIND_STOP)
+            lv_obj_remove_flag(s_stop_icon, LV_OBJ_FLAG_HIDDEN);
+        else
+            lv_obj_add_flag(s_stop_icon, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_mic_icon) {
+        if (kind == BTN_KIND_MIC)
+            lv_obj_remove_flag(s_mic_icon, LV_OBJ_FLAG_HIDDEN);
+        else
+            lv_obj_add_flag(s_mic_icon, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+/* 只有停止图标受 s_stop_enabled 控制；话筒图标始终可点击（语音忙时由回调
+ * 忽略按下），避免后端在空闲时调用 set_stop_enabled(false) 把话筒键禁用。 */
+static void btn_update_enabled(void)
+{
+    if (!s_stop_btn) return;
+    if (s_btn_kind == BTN_KIND_STOP && !s_stop_enabled)
+        lv_obj_add_state(s_stop_btn, LV_STATE_DISABLED);
+    else
+        lv_obj_remove_state(s_stop_btn, LV_STATE_DISABLED);
+}
+
+static void btn_anim_delete_all(void)
+{
+    if (!s_stop_btn) return;
+    lv_anim_delete(s_stop_btn, stop_anim_x_cb);
+    lv_anim_delete(s_stop_btn, stop_anim_y_cb);
+}
+
+static void btn_animate_to(int32_t to_x, int32_t to_y, uint32_t ms, uint8_t phase);
+
+static void btn_finish_phase(void)
+{
+    switch (s_btn_phase) {
+    case BTN_PHASE_SLIDE:
+        s_btn_phase = BTN_PHASE_IDLE;
+        s_btn_pose = s_btn_pending_pose;
+        btn_set_icon_kind(s_btn_pending_kind);
+        btn_update_enabled();
+        break;
+    case BTN_PHASE_SWAP_OUT:
+        /* 已滑到屏幕右侧外：在屏幕外换图标，再滑回右侧原位。 */
+        btn_set_icon_kind(s_btn_pending_kind);
+        btn_update_enabled();
+        btn_animate_to(DSH_STOP_SHOWN_X, DSH_STOP_Y, DSH_VOICE_SWAP_MS,
+                       BTN_PHASE_SWAP_IN);
+        break;
+    case BTN_PHASE_SWAP_IN:
+    case BTN_PHASE_VOICE_OUT:
+        s_btn_phase = BTN_PHASE_IDLE;
+        s_btn_pose = s_btn_pending_pose;
+        btn_set_icon_kind(s_btn_pending_kind);
+        btn_update_enabled();
+        break;
+    case BTN_PHASE_VOICE_IN:
+        s_btn_phase = BTN_PHASE_IDLE;
+        s_btn_pose = BTN_POSE_VOICE;
+        s_btn_kind = BTN_KIND_MIC;
+        btn_update_enabled();
+        break;
+    default:
+        s_btn_phase = BTN_PHASE_IDLE;
+        break;
+    }
+}
+
+static void btn_anim_completed_cb(lv_anim_t *anim)
+{
+    uint32_t gen = (uint32_t)(uintptr_t)lv_anim_get_user_data(anim);
+    if (!s_stop_btn || gen != s_btn_anim_gen) return;
+    btn_finish_phase();
+}
+
+static void btn_animate_to(int32_t to_x, int32_t to_y, uint32_t ms, uint8_t phase)
+{
+    if (!s_stop_btn) return;
+    btn_anim_delete_all();
+    s_btn_anim_gen++;
+    uint32_t gen = s_btn_anim_gen;
+    s_btn_phase = phase;
+    int32_t from_x = lv_obj_get_style_x(s_stop_btn, 0);
+    int32_t from_y = lv_obj_get_style_y(s_stop_btn, 0);
+    bool started = false;
+    if (from_x != to_x) {
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, s_stop_btn);
+        lv_anim_set_values(&a, from_x, to_x);
+        lv_anim_set_duration(&a, ms);
+        lv_anim_set_path_cb(&a, UI_ANIM_PATH);
+        lv_anim_set_exec_cb(&a, stop_anim_x_cb);
+        lv_anim_set_user_data(&a, (void *)(uintptr_t)gen);
+        lv_anim_set_completed_cb(&a, btn_anim_completed_cb);
+        lv_anim_start(&a);
+        started = true;
+    }
+    if (from_y != to_y) {
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, s_stop_btn);
+        lv_anim_set_values(&a, from_y, to_y);
+        lv_anim_set_duration(&a, ms);
+        lv_anim_set_path_cb(&a, UI_ANIM_PATH);
+        lv_anim_set_exec_cb(&a, stop_anim_y_cb);
+        lv_anim_set_user_data(&a, (void *)(uintptr_t)gen);
+        if (!started) lv_anim_set_completed_cb(&a, btn_anim_completed_cb);
+        lv_anim_start(&a);
+        started = true;
+    }
+    if (!started) btn_finish_phase();
+}
+
+/* 根据后端目标（停止/空闲话筒/隐藏）更新右侧圆形按键。animate=false 用于
+ * 锁屏/模式离开/初始化等场景，直接同步到位。 */
+static void btn_apply_controls(bool animate)
+{
+    if (!s_stop_btn) return;
+    uint8_t desired_kind = s_stop_visible
+                               ? BTN_KIND_STOP
+                               : ((s_mic_present && s_mic_visible)
+                                      ? BTN_KIND_MIC : BTN_KIND_HIDDEN);
+    uint8_t desired_pose = desired_kind == BTN_KIND_HIDDEN
+                               ? BTN_POSE_HIDDEN : BTN_POSE_SHOWN;
+    if (!animate) {
+        btn_anim_delete_all();
+        s_btn_anim_gen++;
+        s_btn_phase = BTN_PHASE_IDLE;
+        s_btn_pending_kind = desired_kind;
+        s_btn_pending_pose = desired_pose;
+        btn_set_icon_kind(desired_kind);
+        s_btn_pose = desired_pose;
+        lv_obj_set_pos(s_stop_btn,
+                       desired_pose == BTN_POSE_SHOWN
+                           ? DSH_STOP_SHOWN_X : DSH_STOP_HIDDEN_X,
+                       DSH_STOP_Y);
+        btn_update_enabled();
+        return;
+    }
+    if (s_voice_mode) return;
+    if (s_btn_phase != BTN_PHASE_IDLE || s_btn_pose == BTN_POSE_VOICE) {
+        /* 动画或语音过渡未完成又收到新的控制状态：直接同步到新目标，
+         * 避免两段滑出/滑入互相覆盖留下错误位置。 */
+        btn_apply_controls(false);
+        return;
+    }
+    if (s_btn_pose == desired_pose && s_btn_kind == desired_kind) {
+        /* 幂等调用：若动画因熄屏/暂停被冻结，恢复后直接对齐到目标位置。 */
+        int32_t target_x = desired_pose == BTN_POSE_SHOWN
+                               ? DSH_STOP_SHOWN_X : DSH_STOP_HIDDEN_X;
+        if (!lv_anim_get(s_stop_btn, stop_anim_x_cb) &&
+            !lv_anim_get(s_stop_btn, stop_anim_y_cb) &&
+            (lv_obj_get_style_x(s_stop_btn, 0) != target_x ||
+             lv_obj_get_style_y(s_stop_btn, 0) != DSH_STOP_Y))
+            lv_obj_set_pos(s_stop_btn, target_x, DSH_STOP_Y);
+        return;
+    }
+    if (desired_pose == BTN_POSE_HIDDEN) {
+        s_btn_pending_kind = BTN_KIND_HIDDEN;
+        s_btn_pending_pose = BTN_POSE_HIDDEN;
+        btn_animate_to(DSH_STOP_HIDDEN_X, DSH_STOP_Y, UI_ANIM_DURATION_MS,
+                       BTN_PHASE_SLIDE);
+        return;
+    }
+    if (s_btn_pose == BTN_POSE_HIDDEN) {
+        /* 从屏幕右侧外滑入右侧中部：先定好图标再滑入。 */
+        btn_set_icon_kind(desired_kind);
+        btn_update_enabled();
+        s_btn_pending_kind = desired_kind;
+        s_btn_pending_pose = BTN_POSE_SHOWN;
+        btn_animate_to(DSH_STOP_SHOWN_X, DSH_STOP_Y, UI_ANIM_DURATION_MS,
+                       BTN_PHASE_SLIDE);
+        return;
+    }
+    /* 同在原位的话筒↔停止切换：向右滑出，屏幕外换图标，再向左滑回原位。 */
+    s_btn_pending_kind = desired_kind;
+    s_btn_pending_pose = BTN_POSE_SHOWN;
+    btn_animate_to(DSH_STOP_HIDDEN_X, DSH_STOP_Y, DSH_VOICE_SWAP_MS,
+                   BTN_PHASE_SWAP_OUT);
+}
+
+/* 创建黑色矢量麦克风图标：胶囊话筒 + U 形支架 + 竖杆/底座。 */
+static lv_obj_t *voice_mic_icon_create(lv_obj_t *parent)
+{
+    lv_obj_t *icon = lv_obj_create(parent);
+    lv_obj_remove_style_all(icon);
+    lv_obj_set_size(icon, DSH_MIC_ICON_W, DSH_MIC_ICON_H);
+    lv_obj_remove_flag(icon, LV_OBJ_FLAG_CLICKABLE |
+                                   LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_pad_all(icon, 0, 0);
+    lv_obj_set_style_border_width(icon, 0, 0);
+    lv_obj_set_style_bg_opa(icon, LV_OPA_TRANSP, 0);
+
+    lv_obj_t *capsule = lv_obj_create(icon);
+    lv_obj_remove_style_all(capsule);
+    lv_obj_set_size(capsule, 12, 21);
+    lv_obj_set_pos(capsule, 9, 0);
+    lv_obj_set_style_bg_color(capsule, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(capsule, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(capsule, 6, 0);
+    lv_obj_remove_flag(capsule, LV_OBJ_FLAG_CLICKABLE |
+                                     LV_OBJ_FLAG_SCROLLABLE);
+
+    static const lv_point_precise_t holder_pts[] = {
+        {3, 13}, {3, 22}, {6, 28}, {10, 31}, {15, 32},
+        {20, 31}, {24, 28}, {27, 22}, {27, 13},
+    };
+    lv_obj_t *holder = lv_line_create(icon);
+    lv_line_set_points(holder, holder_pts,
+                       sizeof(holder_pts) / sizeof(holder_pts[0]));
+    lv_obj_set_size(holder, DSH_MIC_ICON_W, DSH_MIC_ICON_H);
+    lv_obj_set_pos(holder, 0, 0);
+    lv_obj_set_style_line_color(holder, lv_color_black(), 0);
+    lv_obj_set_style_line_width(holder, 3, 0);
+    lv_obj_set_style_line_rounded(holder, true, 0);
+    lv_obj_remove_flag(holder, LV_OBJ_FLAG_CLICKABLE |
+                                    LV_OBJ_FLAG_SCROLLABLE);
+
+    static const lv_point_precise_t stem_pts[] = {{15, 32}, {15, 37}};
+    lv_obj_t *stem = lv_line_create(icon);
+    lv_line_set_points(stem, stem_pts,
+                       sizeof(stem_pts) / sizeof(stem_pts[0]));
+    lv_obj_set_size(stem, DSH_MIC_ICON_W, DSH_MIC_ICON_H);
+    lv_obj_set_pos(stem, 0, 0);
+    lv_obj_set_style_line_color(stem, lv_color_black(), 0);
+    lv_obj_set_style_line_width(stem, 3, 0);
+    lv_obj_set_style_line_rounded(stem, true, 0);
+    lv_obj_remove_flag(stem, LV_OBJ_FLAG_CLICKABLE |
+                                  LV_OBJ_FLAG_SCROLLABLE);
+
+    static const lv_point_precise_t base_pts[] = {{8, 38}, {22, 38}};
+    lv_obj_t *base = lv_line_create(icon);
+    lv_line_set_points(base, base_pts,
+                       sizeof(base_pts) / sizeof(base_pts[0]));
+    lv_obj_set_size(base, DSH_MIC_ICON_W, DSH_MIC_ICON_H);
+    lv_obj_set_pos(base, 0, 0);
+    lv_obj_set_style_line_color(base, lv_color_black(), 0);
+    lv_obj_set_style_line_width(base, 3, 0);
+    lv_obj_set_style_line_rounded(base, true, 0);
+    lv_obj_remove_flag(base, LV_OBJ_FLAG_CLICKABLE |
+                                  LV_OBJ_FLAG_SCROLLABLE);
+    return icon;
+}
+
+static void voice_update_aux_enabled(void)
+{
+    bool can_edit = s_voice_mode && !s_voice_busy && !s_voice_sending &&
+                    !s_voice_recording;
+    bool has_text = s_voice_text[0] != '\0';
+    if (s_voice_back_btn) {
+        if (can_edit && has_text)
+            lv_obj_remove_state(s_voice_back_btn, LV_STATE_DISABLED);
+        else
+            lv_obj_add_state(s_voice_back_btn, LV_STATE_DISABLED);
+    }
+    if (s_voice_send_btn) {
+        if (can_edit && has_text)
+            lv_obj_remove_state(s_voice_send_btn, LV_STATE_DISABLED);
+        else
+            lv_obj_add_state(s_voice_send_btn, LV_STATE_DISABLED);
+    }
+}
+
+static void voice_refresh_ui(void)
+{
+    if (s_voice_text_label) {
+        const char *display = s_voice_text[0] ? s_voice_text
+                                               : "按住麦克风说话";
+        set_label_if_changed(s_voice_text_label, display);
+        lv_obj_set_style_text_color(
+            s_voice_text_label,
+            s_voice_text[0] ? UI_COLOR_TEXT : UI_COLOR_TEXT_MUTED, 0);
+    }
+    if (s_voice_hint_label) {
+        if (s_voice_status[0]) {
+            set_label_if_changed(s_voice_hint_label, s_voice_status);
+            lv_obj_remove_flag(s_voice_hint_label, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_style_text_color(
+                s_voice_hint_label,
+                s_voice_status_error ? lv_color_hex(DSH_VOICE_ERROR_HEX)
+                                     : UI_COLOR_TEXT_SECONDARY, 0);
+        } else {
+            set_label_if_changed(s_voice_hint_label, "");
+            lv_obj_add_flag(s_voice_hint_label, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (s_voice_mode && s_voice_input_scroll) {
+        lv_obj_update_layout(s_voice_input_scroll);
+        lv_obj_scroll_to_y(s_voice_input_scroll, LV_COORD_MAX, LV_ANIM_OFF);
+    }
+    voice_update_aux_enabled();
+}
+
+static void voice_set_status_local(const char *status, bool error)
+{
+    if (status && status[0])
+        snprintf(s_voice_status, sizeof(s_voice_status), "%s", status);
+    else
+        s_voice_status[0] = '\0';
+    s_voice_status_error = error;
+    voice_refresh_ui();
+}
+
+static void voice_set_text_local(const char *text)
+{
+    size_t keep = 0;
+    if (text && text[0]) {
+        keep = strlen(text);
+        if (keep > UI_DSH_VOICE_TEXT_MAX) {
+            keep = UI_DSH_VOICE_TEXT_MAX;
+            /* 截断位置若落在 UTF-8 续字节上，退到该字符起始字节之前。 */
+            while (keep > 0 &&
+                   (((unsigned char)text[keep]) & 0xC0U) == 0x80U)
+                keep--;
+        }
+        memcpy(s_voice_text, text, keep);
+    }
+    s_voice_text[keep] = '\0';
+    voice_refresh_ui();
+}
+
+static void voice_backspace_local(void)
+{
+    size_t len = strlen(s_voice_text);
+    if (!len) return;
+    /* 逐“字”退格：删除最后一个完整 UTF-8 字符（中文 3 字节/emoji 4 字节）。 */
+    while (len > 0 &&
+           (((unsigned char)s_voice_text[len - 1] & 0xC0U) == 0x80U))
+        len--;
+    if (len > 0) len--;
+    s_voice_text[len] = '\0';
+    voice_refresh_ui();
+}
+
+static void voice_input_anim_completed(lv_anim_t *anim)
+{
+    uint32_t gen = (uint32_t)(uintptr_t)lv_anim_get_user_data(anim);
+    if (gen != s_voice_input_anim_gen || !s_voice_input) return;
+    if (!s_voice_mode) {
+        lv_obj_add_flag(s_voice_input, LV_OBJ_FLAG_HIDDEN);
+        s_voice_closing = false;
+    } else {
+        voice_input_anim_cb(s_voice_input, DSH_VOICE_INPUT_H);
+    }
+}
+
+static void voice_input_animate(int32_t from_h, int32_t to_h, uint32_t ms)
+{
+    if (!s_voice_input) return;
+    lv_anim_delete(s_voice_input, voice_input_anim_cb);
+    s_voice_input_anim_gen++;
+    uint32_t gen = s_voice_input_anim_gen;
+    voice_input_anim_cb(s_voice_input, from_h);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, s_voice_input);
+    lv_anim_set_values(&a, from_h, to_h);
+    lv_anim_set_duration(&a, ms);
+    lv_anim_set_path_cb(&a, UI_ANIM_PATH);
+    lv_anim_set_exec_cb(&a, voice_input_anim_cb);
+    lv_anim_set_user_data(&a, (void *)(uintptr_t)gen);
+    lv_anim_set_completed_cb(&a, voice_input_anim_completed);
+    lv_anim_start(&a);
+}
+
+static void voice_enter_mode(void)
+{
+    if (!s_stop_btn || !s_voice_input || s_voice_mode) return;
+    if (!s_mic_present || !s_mic_visible || s_stop_visible) return;
+    if (s_btn_phase != BTN_PHASE_IDLE || s_btn_pose != BTN_POSE_SHOWN ||
+        s_btn_kind != BTN_KIND_MIC)
+        return;
+
+    s_voice_mode = true;
+    s_voice_closing = false;
+    s_voice_recording = false;
+    s_voice_busy = false;
+    s_voice_sending = false;
+    s_voice_text[0] = '\0';
+    s_voice_status[0] = '\0';
+    s_voice_status_error = false;
+
+    if (s_voice_overlay)
+        lv_obj_remove_flag(s_voice_overlay, LV_OBJ_FLAG_HIDDEN);
+    if (s_voice_input) {
+        lv_obj_remove_flag(s_voice_input, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_width(s_voice_input, DSH_VOICE_INPUT_W);
+        lv_obj_set_pos(s_voice_input, DSH_VOICE_INPUT_X, (UI_VER_RES - 1) / 2);
+        voice_input_animate(1, DSH_VOICE_INPUT_H, DSH_VOICE_INPUT_ANIM_MS);
+    }
+    if (s_voice_back_btn) {
+        lv_obj_set_pos(s_voice_back_btn, DSH_VOICE_BACK_X, DSH_VOICE_AUX_Y);
+        lv_obj_remove_flag(s_voice_back_btn, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_voice_send_btn) {
+        lv_obj_set_pos(s_voice_send_btn, DSH_VOICE_SEND_X, DSH_VOICE_AUX_Y);
+        lv_obj_remove_flag(s_voice_send_btn, LV_OBJ_FLAG_HIDDEN);
+    }
+    voice_refresh_ui();
+
+    btn_set_icon_kind(BTN_KIND_MIC);
+    btn_update_enabled();
+    s_btn_pending_kind = BTN_KIND_MIC;
+    s_btn_pending_pose = BTN_POSE_VOICE;
+    btn_animate_to(DSH_VOICE_BTN_X, DSH_VOICE_BTN_Y, UI_ANIM_DURATION_MS,
+                   BTN_PHASE_VOICE_IN);
+}
+
+static void voice_close_internal(bool animate, bool notify_cancel)
+{
+    if (!s_voice_mode && !s_voice_closing) return;
+    bool was_active = s_voice_recording || s_voice_busy || s_voice_sending;
+    s_voice_recording = false;
+    s_voice_busy = false;
+    s_voice_sending = false;
+    s_voice_mode = false;
+    s_voice_text[0] = '\0';
+    s_voice_status[0] = '\0';
+    s_voice_status_error = false;
+
+    if (s_voice_overlay)
+        lv_obj_add_flag(s_voice_overlay, LV_OBJ_FLAG_HIDDEN);
+    if (s_voice_back_btn)
+        lv_obj_add_flag(s_voice_back_btn, LV_OBJ_FLAG_HIDDEN);
+    if (s_voice_send_btn)
+        lv_obj_add_flag(s_voice_send_btn, LV_OBJ_FLAG_HIDDEN);
+    if (s_voice_hint_label)
+        lv_obj_add_flag(s_voice_hint_label, LV_OBJ_FLAG_HIDDEN);
+    if (s_voice_text_label)
+        set_label_if_changed(s_voice_text_label, "按住麦克风说话");
+    if (notify_cancel && was_active && s_action_cb)
+        s_action_cb(UI_DSH_ACTION_VOICE_CANCEL);
+
+    if (s_voice_input) {
+        if (animate) {
+            s_voice_closing = true;
+            int32_t cur_h = lv_obj_get_height(s_voice_input);
+            if (cur_h < 1) cur_h = 1;
+            voice_input_animate(cur_h, 1, DSH_VOICE_INPUT_ANIM_MS);
+        } else {
+            lv_anim_delete(s_voice_input, voice_input_anim_cb);
+            s_voice_input_anim_gen++;
+            lv_obj_set_height(s_voice_input, DSH_VOICE_INPUT_H);
+            lv_obj_add_flag(s_voice_input, LV_OBJ_FLAG_HIDDEN);
+            s_voice_closing = false;
+        }
+    } else {
+        s_voice_closing = false;
+    }
+    voice_update_aux_enabled();
+
+    if (!animate) {
+        btn_apply_controls(false);
+        return;
+    }
+    uint8_t desired_kind = s_stop_visible
+                               ? BTN_KIND_STOP
+                               : ((s_mic_present && s_mic_visible)
+                                      ? BTN_KIND_MIC : BTN_KIND_HIDDEN);
+    if (desired_kind == BTN_KIND_HIDDEN) {
+        s_btn_pending_kind = BTN_KIND_HIDDEN;
+        s_btn_pending_pose = BTN_POSE_HIDDEN;
+        btn_animate_to(DSH_STOP_HIDDEN_X, DSH_STOP_Y, DSH_VOICE_SWAP_MS,
+                       BTN_PHASE_VOICE_OUT);
+    } else if (desired_kind == BTN_KIND_MIC) {
+        s_btn_pending_kind = BTN_KIND_MIC;
+        s_btn_pending_pose = BTN_POSE_SHOWN;
+        btn_animate_to(DSH_STOP_SHOWN_X, DSH_STOP_Y, UI_ANIM_DURATION_MS,
+                       BTN_PHASE_VOICE_OUT);
+    } else {
+        /* 任务开始运行：话筒先向右滑出，在右侧外换为停止图标，再滑回原位。 */
+        s_btn_pending_kind = BTN_KIND_STOP;
+        s_btn_pending_pose = BTN_POSE_SHOWN;
+        btn_animate_to(DSH_STOP_HIDDEN_X, DSH_STOP_Y, DSH_VOICE_SWAP_MS,
+                       BTN_PHASE_SWAP_OUT);
+    }
+}
+
 static void stop_clicked_cb(lv_event_t *event)
 {
     (void)event;
-    /* 仅 running 且有 binding 时后端才启用；隐藏/禁用状态忽略点击。 */
-    if (!s_stop_enabled || !s_stop_visible) return;
-    /* 只通知后端；后端负责发送 stop 并更新状态/禁用按钮。按钮本身在按下
-     * 时由 LVGL PRESSED 状态提供浅灰反馈，并由全局输入钩子播放点击震动。 */
-    if (s_action_cb) s_action_cb(UI_DSH_ACTION_STOP);
+    if (s_btn_phase != BTN_PHASE_IDLE) return;
+    if (s_btn_kind == BTN_KIND_STOP) {
+        /* 仅 running 且有 binding 时后端才启用；隐藏/禁用状态忽略点击。 */
+        if (!s_stop_enabled || !s_stop_visible) return;
+        /* 只通知后端；后端负责发送 stop 并更新状态/禁用按钮。 */
+        if (s_action_cb) s_action_cb(UI_DSH_ACTION_STOP);
+    } else if (s_btn_kind == BTN_KIND_MIC && !s_voice_mode &&
+               s_btn_pose == BTN_POSE_SHOWN) {
+        voice_enter_mode();
+    }
+}
+
+static void stop_pressed_cb(lv_event_t *event)
+{
+    (void)event;
+    if (s_btn_phase != BTN_PHASE_IDLE || !s_voice_mode) return;
+    if (!s_mic_present || s_btn_kind != BTN_KIND_MIC) return;
+    if (s_voice_busy || s_voice_sending || s_voice_recording) return;
+    s_voice_recording = true;
+    voice_set_status_local("正在聆听...", false);
+    voice_update_aux_enabled();
+    if (s_action_cb) s_action_cb(UI_DSH_ACTION_VOICE_START);
+}
+
+static void stop_released_cb(lv_event_t *event)
+{
+    (void)event;
+    if (!s_voice_mode || !s_voice_recording) return;
+    s_voice_recording = false;
+    voice_set_status_local("正在识别...", false);
+    voice_update_aux_enabled();
+    if (s_action_cb) s_action_cb(UI_DSH_ACTION_VOICE_STOP);
+}
+
+static void voice_overlay_cb(lv_event_t *event)
+{
+    (void)event;
+    if (!s_voice_mode || s_voice_sending) return;
+    voice_close_internal(true, true);
+}
+
+static void voice_backspace_cb(lv_event_t *event)
+{
+    (void)event;
+    if (!s_voice_mode || s_voice_busy || s_voice_sending ||
+        s_voice_recording)
+        return;
+    voice_backspace_local();
+}
+
+static void voice_send_cb(lv_event_t *event)
+{
+    (void)event;
+    if (!s_voice_mode || s_voice_busy || s_voice_sending ||
+        s_voice_recording || !s_voice_text[0])
+        return;
+    if (!s_text_cb) {
+        voice_set_status_local("发送不可用", true);
+        return;
+    }
+    s_voice_sending = true;
+    voice_set_status_local("正在发送...", false);
+    voice_update_aux_enabled();
+    s_text_cb(s_voice_text);
 }
 
 /* ============================ 审批弹窗 ============================ */
@@ -934,6 +1570,7 @@ static void approval_clicked_cb(lv_event_t *event)
 /* 创建审批弹窗：样式与 ui_power_dialog / ui_wifi_settings 的确认弹窗一致。 */
 static void create_approval_dialog(void)
 {
+    if (s_voice_mode || s_voice_closing) voice_close_internal(false, true);
     s_ap_overlay = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(s_ap_overlay);
     lv_obj_set_size(s_ap_overlay, UI_HOR_RES, UI_VER_RES);
@@ -1062,6 +1699,7 @@ static void pair_clicked_cb(lv_event_t *event)
 
 static void create_pair_dialog(void)
 {
+    if (s_voice_mode || s_voice_closing) voice_close_internal(false, true);
     s_pair_overlay = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(s_pair_overlay);
     lv_obj_set_size(s_pair_overlay, UI_HOR_RES, UI_VER_RES);
@@ -1214,6 +1852,7 @@ static lv_obj_t *question_add_label(lv_obj_t *parent, int32_t width,
 
 static void create_question_dialog(void)
 {
+    if (s_voice_mode || s_voice_closing) voice_close_internal(false, true);
     s_q_overlay = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(s_q_overlay);
     lv_obj_set_size(s_q_overlay, UI_HOR_RES, UI_VER_RES);
@@ -1333,6 +1972,7 @@ void ui_dsh_monitor_show_question(const char *prompt_id,
         ui_dsh_monitor_hide_question();
         return;
     }
+    if (s_voice_mode || s_voice_closing) voice_close_internal(false, true);
     if (!s_q_overlay) create_question_dialog();
     if (!s_q_overlay || !s_q_scroll) return;
     if (question_count > UI_DSH_QUESTION_MAX_QUESTIONS)
@@ -1640,13 +2280,139 @@ void ui_dsh_monitor_create(lv_obj_t *parent)
     }
     s_tick_timer = lv_timer_create(tick_timer_cb, 200, NULL);
 
-    /* ---- 右侧中部：圆形白底停止键 + 黑色圆角矩形（初始在屏幕右侧外） ---- */
+    /* ---- 语音输入模式（默认隐藏）：全屏点击关闭层 + 中心输入框 + 副键 ----
+     * 子对象顺序刻意保持 overlay → input → back/send → 主按键，主按键始终
+     * 位于最上层；输入框/副键在 onclick 展开后可直接接收触摸。 */
+    s_voice_overlay = lv_obj_create(s_page);
+    lv_obj_remove_style_all(s_voice_overlay);
+    lv_obj_set_size(s_voice_overlay, UI_HOR_RES, UI_VER_RES);
+    lv_obj_set_pos(s_voice_overlay, 0, 0);
+    lv_obj_add_flag(s_voice_overlay, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(s_voice_overlay, LV_OBJ_FLAG_SCROLLABLE |
+                                       LV_OBJ_FLAG_EVENT_BUBBLE |
+                                       LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(s_voice_overlay, voice_overlay_cb, LV_EVENT_CLICKED,
+                        NULL);
+    lv_obj_add_flag(s_voice_overlay, LV_OBJ_FLAG_HIDDEN);
+
+    s_voice_input = lv_obj_create(s_page);
+    lv_obj_set_size(s_voice_input, DSH_VOICE_INPUT_W, DSH_VOICE_INPUT_H);
+    lv_obj_set_pos(s_voice_input, DSH_VOICE_INPUT_X,
+                   (UI_VER_RES - DSH_VOICE_INPUT_H) / 2);
+    lv_obj_add_flag(s_voice_input, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(s_voice_input, LV_OBJ_FLAG_SCROLLABLE |
+                                     LV_OBJ_FLAG_EVENT_BUBBLE |
+                                     LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_set_style_bg_color(s_voice_input, lv_color_hex(0x242424), 0);
+    lv_obj_set_style_bg_opa(s_voice_input, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_color(s_voice_input, lv_color_white(), 0);
+    lv_obj_set_style_border_opa(s_voice_input, LV_OPA_30, 0);
+    lv_obj_set_style_border_width(s_voice_input, 1, 0);
+    lv_obj_set_style_radius(s_voice_input, DSH_VOICE_INPUT_RADIUS, 0);
+    lv_obj_set_style_pad_all(s_voice_input, 0, 0);
+    lv_obj_set_style_text_font(s_voice_input, ui_font_18(), 0);
+
+    s_voice_input_scroll = lv_obj_create(s_voice_input);
+    lv_obj_remove_style_all(s_voice_input_scroll);
+    lv_obj_set_size(s_voice_input_scroll,
+                    DSH_VOICE_INPUT_W - 2 * DSH_VOICE_INPUT_PAD,
+                    DSH_VOICE_INPUT_SCROLL_H);
+    lv_obj_set_pos(s_voice_input_scroll, DSH_VOICE_INPUT_PAD,
+                   DSH_VOICE_INPUT_PAD);
+    lv_obj_set_scroll_dir(s_voice_input_scroll, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(s_voice_input_scroll, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_flag(s_voice_input_scroll, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(s_voice_input_scroll,
+                       LV_OBJ_FLAG_SCROLL_CHAIN_VER |
+                       LV_OBJ_FLAG_SCROLL_CHAIN_HOR |
+                       LV_OBJ_FLAG_EVENT_BUBBLE |
+                       LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_set_style_pad_all(s_voice_input_scroll, 0, 0);
+
+    s_voice_text_label = lv_label_create(s_voice_input_scroll);
+    lv_obj_set_width(s_voice_text_label,
+                     DSH_VOICE_INPUT_W - 2 * DSH_VOICE_INPUT_PAD);
+    lv_label_set_long_mode(s_voice_text_label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(s_voice_text_label, ui_font_18(), 0);
+    lv_obj_set_style_text_color(s_voice_text_label, UI_COLOR_TEXT_MUTED, 0);
+    lv_label_set_text(s_voice_text_label, "按住麦克风说话");
+    lv_obj_remove_flag(s_voice_text_label, LV_OBJ_FLAG_CLICKABLE);
+
+    s_voice_hint_label = lv_label_create(s_voice_input);
+    lv_obj_set_pos(s_voice_hint_label, DSH_VOICE_INPUT_PAD,
+                   DSH_VOICE_INPUT_HINT_Y);
+    lv_obj_set_size(s_voice_hint_label,
+                    DSH_VOICE_INPUT_W - 2 * DSH_VOICE_INPUT_PAD,
+                    DSH_VOICE_INPUT_HINT_H);
+    lv_label_set_long_mode(s_voice_hint_label, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_font(s_voice_hint_label, ui_font_18(), 0);
+    lv_obj_set_style_text_color(s_voice_hint_label,
+                                UI_COLOR_TEXT_SECONDARY, 0);
+    lv_label_set_text(s_voice_hint_label, "");
+    lv_obj_remove_flag(s_voice_hint_label, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_voice_hint_label, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_voice_input, LV_OBJ_FLAG_HIDDEN);
+
+    /* 退格键（左）/发送键（右）：64px 白色圆键，黑色图标/文字。 */
+    s_voice_back_btn = lv_button_create(s_page);
+    lv_obj_set_size(s_voice_back_btn, DSH_VOICE_AUX_SIZE,
+                    DSH_VOICE_AUX_SIZE);
+    lv_obj_set_pos(s_voice_back_btn, DSH_VOICE_BACK_X, DSH_VOICE_AUX_Y);
+    lv_obj_set_style_bg_color(s_voice_back_btn, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(s_voice_back_btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(s_voice_back_btn, UI_COLOR_TEXT_SECONDARY,
+                              LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(s_voice_back_btn, UI_COLOR_TEXT_MUTED,
+                              LV_STATE_DISABLED);
+    lv_obj_set_style_radius(s_voice_back_btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_shadow_width(s_voice_back_btn, 0, 0);
+    lv_obj_set_style_border_width(s_voice_back_btn, 0, 0);
+    lv_obj_set_style_pad_all(s_voice_back_btn, 0, 0);
+    lv_obj_remove_flag(s_voice_back_btn, LV_OBJ_FLAG_SCROLLABLE |
+                                           LV_OBJ_FLAG_EVENT_BUBBLE |
+                                           LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(s_voice_back_btn, voice_backspace_cb,
+                        LV_EVENT_CLICKED, NULL);
+    lv_obj_t *back_label = lv_label_create(s_voice_back_btn);
+    lv_label_set_text(back_label, LV_SYMBOL_BACKSPACE);
+    lv_obj_set_style_text_color(back_label, lv_color_black(), 0);
+    lv_obj_set_style_text_font(back_label, &lv_font_montserrat_22, 0);
+    lv_obj_center(back_label);
+    lv_obj_add_flag(s_voice_back_btn, LV_OBJ_FLAG_HIDDEN);
+
+    s_voice_send_btn = lv_button_create(s_page);
+    lv_obj_set_size(s_voice_send_btn, DSH_VOICE_AUX_SIZE,
+                    DSH_VOICE_AUX_SIZE);
+    lv_obj_set_pos(s_voice_send_btn, DSH_VOICE_SEND_X, DSH_VOICE_AUX_Y);
+    lv_obj_set_style_bg_color(s_voice_send_btn, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(s_voice_send_btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(s_voice_send_btn, UI_COLOR_TEXT_SECONDARY,
+                              LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(s_voice_send_btn, UI_COLOR_TEXT_MUTED,
+                              LV_STATE_DISABLED);
+    lv_obj_set_style_radius(s_voice_send_btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_shadow_width(s_voice_send_btn, 0, 0);
+    lv_obj_set_style_border_width(s_voice_send_btn, 0, 0);
+    lv_obj_set_style_pad_all(s_voice_send_btn, 0, 0);
+    lv_obj_remove_flag(s_voice_send_btn, LV_OBJ_FLAG_SCROLLABLE |
+                                           LV_OBJ_FLAG_EVENT_BUBBLE |
+                                           LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(s_voice_send_btn, voice_send_cb, LV_EVENT_CLICKED,
+                        NULL);
+    lv_obj_t *send_label = lv_label_create(s_voice_send_btn);
+    lv_label_set_text(send_label, "发送");
+    lv_obj_set_style_text_color(send_label, lv_color_black(), 0);
+    lv_obj_set_style_text_font(send_label, ui_font_18(), 0);
+    lv_obj_center(send_label);
+    lv_obj_add_flag(s_voice_send_btn, LV_OBJ_FLAG_HIDDEN);
+
+    /* ---- 右侧中部：圆形白底停止/麦克风主键（初始在屏幕右侧外） ---- */
     s_stop_btn = lv_obj_create(s_page);
     lv_obj_remove_style_all(s_stop_btn);
     lv_obj_set_size(s_stop_btn, DSH_STOP_SIZE, DSH_STOP_SIZE);
     lv_obj_set_style_bg_color(s_stop_btn, lv_color_white(), 0);
     lv_obj_set_style_bg_opa(s_stop_btn, LV_OPA_COVER, 0);
-    /* 按下反馈：白底变浅灰，内部黑色圆角矩形保持清晰可见。 */
+    /* 按下反馈：白底变浅灰，内部黑色图标保持清晰可见。 */
     lv_obj_set_style_bg_color(s_stop_btn, UI_COLOR_TEXT_SECONDARY,
                               LV_STATE_PRESSED);
     lv_obj_set_style_bg_color(s_stop_btn, UI_COLOR_TEXT_MUTED,
@@ -1658,9 +2424,14 @@ void ui_dsh_monitor_create(lv_obj_t *parent)
     lv_obj_add_flag(s_stop_btn, LV_OBJ_FLAG_CLICKABLE);
     /* 自定义 lv_obj 按钮：纳入全局点击触觉反馈。 */
     ui_haptic_button_mark(s_stop_btn);
-    /* 初始停在屏幕右边界外；显示/隐藏由 set_stop_visible 动画驱动。 */
+    /* 初始停在屏幕右边界外；显示/隐藏与模式切换由控制状态动画驱动。 */
     lv_obj_set_pos(s_stop_btn, DSH_STOP_HIDDEN_X, DSH_STOP_Y);
     lv_obj_add_event_cb(s_stop_btn, stop_clicked_cb, LV_EVENT_CLICKED, NULL);
+    /* 语音输入模式中按住=开始录音、松开/滑出=结束录音。 */
+    lv_obj_add_event_cb(s_stop_btn, stop_pressed_cb, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(s_stop_btn, stop_released_cb, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(s_stop_btn, stop_released_cb, LV_EVENT_PRESS_LOST,
+                        NULL);
 
     s_stop_icon = lv_obj_create(s_stop_btn);
     lv_obj_remove_style_all(s_stop_icon);
@@ -1673,6 +2444,10 @@ void ui_dsh_monitor_create(lv_obj_t *parent)
     lv_obj_remove_flag(s_stop_icon, LV_OBJ_FLAG_CLICKABLE |
                                         LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_center(s_stop_icon);
+
+    s_mic_icon = voice_mic_icon_create(s_stop_btn);
+    lv_obj_center(s_mic_icon);
+    lv_obj_add_flag(s_mic_icon, LV_OBJ_FLAG_HIDDEN);
 }
 
 lv_obj_t *ui_dsh_monitor_get_page(void)
@@ -1682,15 +2457,18 @@ lv_obj_t *ui_dsh_monitor_get_page(void)
 
 void ui_dsh_monitor_on_mode_enter(void)
 {
-    /* 进入页面时恢复当前可见窗口的绘制；实际内容由 DSH 后端 reset 刷新。 */
+    /* 进入页面时恢复当前可见窗口的绘制；实际内容由 DSH 后端 reset 刷新。
+     * 语音输入模式不跨模式保留：若上次离页前仍打开，直接收起并同步按钮。 */
+    if (s_voice_mode || s_voice_closing) voice_close_internal(false, true);
     refresh_visible_rows();
-    ui_dsh_monitor_set_stop_visible(s_stop_visible);
+    btn_apply_controls(false);
 }
 
 void ui_dsh_monitor_on_mode_leave(void)
 {
     /* 顶层模态弹窗不属于模式页子树，离开模式时必须显式隐藏，避免盖住
      * 下一个模式或锁屏。待审批退回桌面由后续后端在断线时处理。 */
+    if (s_voice_mode || s_voice_closing) voice_close_internal(false, true);
     ui_dsh_monitor_hide_approval();
     ui_dsh_monitor_hide_pair_request();
     ui_dsh_monitor_hide_question();
@@ -1698,6 +2476,7 @@ void ui_dsh_monitor_on_mode_leave(void)
 
 void ui_dsh_monitor_close_for_lock(void)
 {
+    if (s_voice_mode || s_voice_closing) voice_close_internal(false, true);
     ui_dsh_monitor_hide_approval();
     ui_dsh_monitor_hide_pair_request();
     ui_dsh_monitor_hide_question();
@@ -1706,6 +2485,11 @@ void ui_dsh_monitor_close_for_lock(void)
 void ui_dsh_monitor_set_action_callback(ui_dsh_action_cb_t cb)
 {
     s_action_cb = cb;
+}
+
+void ui_dsh_monitor_set_send_text_callback(ui_dsh_text_cb_t cb)
+{
+    s_text_cb = cb;
 }
 
 void ui_dsh_monitor_set_session_title(const char *title)
@@ -2110,39 +2894,88 @@ void ui_dsh_monitor_set_stop_enabled(bool enabled)
 {
     if (!s_stop_btn) return;
     s_stop_enabled = enabled;
-    if (enabled) lv_obj_remove_state(s_stop_btn, LV_STATE_DISABLED);
-    else lv_obj_add_state(s_stop_btn, LV_STATE_DISABLED);
+    /* 像素状态只对停止图标生效：空闲时同一对象显示话筒，不能被后端
+     * set_stop_enabled(false) 禁用成灰色。 */
+    btn_update_enabled();
 }
 
 void ui_dsh_monitor_set_stop_visible(bool visible)
 {
     if (!s_stop_btn) return;
-    int32_t target_x = visible ? DSH_STOP_SHOWN_X : DSH_STOP_HIDDEN_X;
-    if (visible == s_stop_visible) {
-        /* 幂等调用：若动画因熄屏/暂停被冻结，恢复后直接对齐到目标位置。 */
-        if (!lv_anim_get(s_stop_btn, stop_anim_x_cb) &&
-            lv_obj_get_style_x(s_stop_btn, 0) != target_x) {
-            lv_obj_set_x(s_stop_btn, target_x);
-        }
+    if (s_voice_mode && visible) {
+        /* 运行中点击/状态切换：先收起语音输入，再走话筒滑出→停止滑入。 */
+        s_stop_visible = true;
+        voice_close_internal(true, true);
         return;
     }
     s_stop_visible = visible;
-    int32_t start_x = lv_obj_get_style_x(s_stop_btn, 0);
-    lv_anim_delete(s_stop_btn, stop_anim_x_cb);
-    if (start_x == target_x) return;
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, s_stop_btn);
-    lv_anim_set_values(&a, start_x, target_x);
-    lv_anim_set_duration(&a, UI_ANIM_DURATION_MS);
-    /* 滑入和滑出都采用项目统一的渐慢曲线。 */
-    lv_anim_set_path_cb(&a, UI_ANIM_PATH);
-    lv_anim_set_exec_cb(&a, stop_anim_x_cb);
-    lv_anim_start(&a);
+    if (s_voice_mode) return;
+    btn_apply_controls(true);
+}
+
+void ui_dsh_monitor_set_controls(bool stop_visible, bool mic_visible)
+{
+    if (!s_stop_btn) return;
+    s_stop_visible = stop_visible;
+    s_mic_visible = mic_visible;
+    if (s_voice_mode) {
+        bool mic_ok = s_mic_present && s_mic_visible && !s_stop_visible;
+        if (!mic_ok) voice_close_internal(true, true);
+        return;
+    }
+    btn_apply_controls(true);
+}
+
+void ui_dsh_monitor_set_microphone_present(bool present)
+{
+    s_mic_present = present;
+    if (!present && (s_voice_mode || s_voice_closing))
+        voice_close_internal(false, true);
+    else if (!s_voice_mode)
+        btn_apply_controls(true);
+}
+
+void ui_dsh_monitor_set_voice_text(const char *text)
+{
+    if (!s_voice_mode) return;
+    voice_set_text_local(text);
+}
+
+void ui_dsh_monitor_set_voice_status(const char *status, bool error)
+{
+    if (!s_voice_mode) return;
+    voice_set_status_local(status, error);
+}
+
+void ui_dsh_monitor_set_voice_busy(bool busy)
+{
+    if (!s_voice_mode) return;
+    s_voice_busy = busy;
+    voice_update_aux_enabled();
+}
+
+void ui_dsh_monitor_voice_sent(bool ok, const char *message)
+{
+    if (!s_voice_mode) return;
+    s_voice_sending = false;
+    s_voice_busy = false;
+    if (ok) {
+        voice_close_internal(true, false);
+    } else {
+        voice_set_status_local((message && message[0]) ? message
+                                                       : "发送失败，请重试",
+                               true);
+    }
+}
+
+void ui_dsh_monitor_close_voice_mode(void)
+{
+    if (s_voice_mode || s_voice_closing) voice_close_internal(false, true);
 }
 
 void ui_dsh_monitor_show_approval(const ui_dsh_approval_t *info)
 {
+    if (s_voice_mode || s_voice_closing) voice_close_internal(false, true);
     if (!s_ap_overlay) create_approval_dialog();
     if (!s_ap_overlay) return;
 
@@ -2188,6 +3021,7 @@ bool ui_dsh_monitor_is_approval_visible(void)
 void ui_dsh_monitor_show_pair_request(const char *pc_name,
                                       const char *peer_ip)
 {
+    if (s_voice_mode || s_voice_closing) voice_close_internal(false, true);
     if (!s_pair_overlay) create_pair_dialog();
     if (!s_pair_overlay) return;
     if (s_pair_pc)

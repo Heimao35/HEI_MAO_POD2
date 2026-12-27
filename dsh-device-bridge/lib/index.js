@@ -2,6 +2,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DeviceBridge } from './bridge.js';
 import { CONSOLE_ROUTES, handleConsoleRequest } from './console-api.js';
+import { DEFAULT_WHISPER_DIR } from './whisper-sidecar.js';
 
 const PREFIX = '[dsh-device-bridge]';
 
@@ -56,6 +57,7 @@ export function apply(ctx) {
   const adminPort = readPort(log, 'DSH_DEVICE_BRIDGE_ADMIN_PORT', 47_322);
   const dataDir = resolveDataDir(log);
   const pcName = process.env.DSH_DEVICE_BRIDGE_PC_NAME?.trim() || os.hostname();
+  const whisperDir = process.env.DSH_DEVICE_BRIDGE_WHISPER_DIR?.trim() || DEFAULT_WHISPER_DIR;
 
   let bridge;
   try {
@@ -65,6 +67,7 @@ export function apply(ctx) {
       discoveryPort,
       adminPort,
       pcName,
+      whisperDir,
       log,
     });
   } catch (error) {
@@ -107,6 +110,30 @@ export function apply(ctx) {
     }
   } else {
     seed(ctx.get?.('agents'));
+  }
+
+  // Device prompts are admitted through DSH's Host session controller, the
+  // same service the desktop input box uses. It creates the ordinary user-rpc
+  // message, resolves/reuses the addressed root Session, and returns after the
+  // Agent accepts the prompt (not after the turn completes).
+  if (typeof ctx.inject === 'function') {
+    try {
+      ctx.inject(['sessionController'], (scope) => {
+        bridge.setSessionController(scope.sessionController);
+        if (scope.sessionController) log.info('DSH prompt submission route ready');
+        try {
+          if (typeof scope.effect === 'function') {
+            scope.effect(() => () => bridge.setSessionController(null), 'dsh-device-bridge: session controller');
+          }
+        } catch (error) {
+          log.warn(`cannot attach session controller cleanup: ${String(error?.message ?? error)}`);
+        }
+      });
+    } catch (error) {
+      log.warn(`cannot wait for the session controller service: ${String(error?.message ?? error)}`);
+    }
+  } else {
+    bridge.setSessionController(ctx.get?.('sessionController'));
   }
 
   // The browser half reports the Session selected in the DSH main view.

@@ -35,6 +35,7 @@
 #include "freertos/task.h"
 #include "haptic.h"
 #include "link_protocol.h"
+#include "microphone_module.h"
 #include "player_settings.h"
 #include "screen_power.h"
 #include "ui_dsh_monitor.h"
@@ -43,6 +44,7 @@
 #include "ui_power_dialog.h"
 #include "ui_settings.h"
 #include "wifi_audio.h"
+#include "worker_task.h"
 
 static const char *TAG = "dsh_monitor";
 
@@ -109,6 +111,29 @@ static const char *TAG = "dsh_monitor";
 #define DSH_STATE_PERIOD_US      (500LL * 1000)
 #define DSH_PAGE_TX_TIMEOUT_US   (10LL * 1000 * 1000)
 #define DSH_PAGE_RETRY_US        (1000LL * 1000)
+
+/* ---- 语音输入（协议 v5 可选扩展，仅插入麦克风模块时启用） ----
+ * 设备端把 16kHz/16-bit 单声道 PCM 即时编码为 G.711 mu-law 8-bit WAV
+ * （16 KB/s，比 PCM16 减少一半上传时间；已用本机 faster-whisper sidecar
+ * 验证可直接识别）。音频在 PSRAM 缓冲中完成后按 base64 分块通过现有 DSH
+ * JSON 帧发送给电脑插件；插件调用本机 Whisper 后回传 voice_result。 */
+#define DSH_VOICE_SAMPLE_RATE    16000U
+#define DSH_VOICE_MAX_MS         15000U
+#define DSH_VOICE_MIN_MS         300U
+#define DSH_VOICE_MAX_BYTES      (DSH_VOICE_SAMPLE_RATE * (DSH_VOICE_MAX_MS / 1000U))
+#define DSH_VOICE_MIN_BYTES      ((DSH_VOICE_SAMPLE_RATE * DSH_VOICE_MIN_MS) / 1000U)
+#define DSH_VOICE_WAV_HEADER     44U
+/* 5376 为 3 的倍数，base64 后 7168 字符，加 JSON 开销仍 < DSH_TX_JSON_MAX。 */
+#define DSH_VOICE_CHUNK_RAW      5376U
+#define DSH_VOICE_B64_MAX        ((((DSH_VOICE_CHUNK_RAW + 2U) / 3U) * 4U) + 1U)
+#define DSH_VOICE_TEXT_MAX       UI_DSH_VOICE_TEXT_MAX
+#define DSH_VOICE_ID_MAX         32U
+#define DSH_VOICE_STATUS_MAX     128U
+#define DSH_VOICE_ASR_TIMEOUT_US (30LL * 1000 * 1000)
+#define DSH_VOICE_PROMPT_TIMEOUT_US (10LL * 1000 * 1000)
+#define DSH_VOICE_WORKER_STACK   4096U
+#define DSH_VOICE_WORKER_PRIO    4U
+#define DSH_VOICE_CMD_START      1U
 
 /* ============================ 数据结构 ============================ */
 
@@ -196,6 +221,31 @@ typedef struct {
     uint8_t question_count;
     uint16_t selected_masks[DSH_Q_MAX_QUESTIONS];
 } dsh_qans_msg_t;
+
+/* 语音采集 worker -> dsh worker 的完成事件（PSRAM 栈任务，不访问 Flash）。 */
+typedef struct {
+    uint8_t type;
+    uint32_t bytes;       /* mu-law 数据字节数（不含 WAV 头） */
+    uint32_t duration_ms;
+} dsh_voice_evt_t;
+enum {
+    DSH_VOICE_EVT_DONE = 1,
+    DSH_VOICE_EVT_ERROR,
+    DSH_VOICE_EVT_CANCELLED,
+};
+
+/* UI -> dsh worker 的发送文本队列项（队列深度 1，避免并发 prompt）。 */
+typedef struct {
+    char text[DSH_VOICE_TEXT_MAX + 1];
+} dsh_prompt_msg_t;
+
+typedef enum {
+    DSH_VOICE_IDLE = 0,
+    DSH_VOICE_RECORDING,
+    DSH_VOICE_UPLOADING,
+    DSH_VOICE_WAIT_RESULT,
+    DSH_VOICE_SENDING_PROMPT,
+} dsh_voice_state_t;
 
 typedef struct {
     char id[DSH_AP_ID_MAX + 1];
@@ -383,6 +433,45 @@ static char s_applied_pair_pc[DSH_PC_NAME_MAX + 1];
 static char s_applied_pair_ip[DSH_IP_MAX + 1];
 static bool s_applied_ap_shown;
 static char s_applied_ap_id[DSH_AP_ID_MAX + 1];
+
+/* 语音输入运行时状态（仅 dsh worker 访问；worker_busy 在采集任务结束时清零）。 */
+static bool s_voice_present;       /* 开机检测到 SPK0838HT4H-1 麦克风模块 */
+static TaskHandle_t s_voice_task;
+static QueueHandle_t s_voice_cmd_q;
+static QueueHandle_t s_voice_evt_q;
+static QueueHandle_t s_prompt_q;
+static uint8_t *s_voice_wav;       /* PSRAM：44B WAV 头 + max mu-law 数据 */
+static char *s_voice_b64;          /* PSRAM：单个 chunk 的 base64 缓冲 */
+static atomic_bool s_voice_stop_req;
+static atomic_bool s_voice_cancel_req;
+static atomic_bool s_prompt_drop;
+static bool s_voice_worker_busy;
+static uint8_t s_voice_state = DSH_VOICE_IDLE;
+static char s_voice_id[DSH_VOICE_ID_MAX];
+static uint32_t s_voice_counter;
+static uint32_t s_voice_ulaw_bytes;
+static uint32_t s_voice_wav_bytes;
+static uint32_t s_voice_duration_ms;
+static uint32_t s_voice_chunk_total;
+static uint32_t s_voice_chunk_seq;
+static bool s_voice_begin_sent;
+static bool s_voice_end_sent;
+static int64_t s_voice_deadline_us;
+static char s_prompt_id[DSH_VOICE_ID_MAX];
+static uint32_t s_prompt_counter;
+static dsh_prompt_msg_t s_prompt_rx;
+
+/* worker -> UI 待发布状态；只在 dsh worker 写，apply_ui 持 LVGL 锁消费。 */
+static bool s_voice_ui_text_dirty;
+static char s_voice_ui_text[DSH_VOICE_TEXT_MAX + 1];
+static bool s_voice_ui_status_dirty;
+static char s_voice_ui_status[DSH_VOICE_STATUS_MAX];
+static bool s_voice_ui_status_error;
+static bool s_voice_ui_busy_dirty;
+static bool s_voice_ui_busy;
+static bool s_voice_ui_result_dirty;
+static bool s_voice_ui_result_ok;
+static char s_voice_ui_result_msg[DSH_VOICE_STATUS_MAX];
 
 /* 本轮任务计时：用户消息发出（新轮次 reset 或 idle→running）时从 0 开始，
  * runState 变为 idle 时冻结；显示保留最终用时，下一轮重新开始。只保存在
@@ -927,6 +1016,13 @@ void dsh_monitor_link_reset(void)
 
 /* ============================ UI 动作回调 ============================ */
 
+static void voice_reset_on_disconnect(void);
+static void voice_handle_action(ui_dsh_action_t action);
+static void voice_handle_prompt_text(const char *text);
+static void voice_service(int64_t now);
+static void voice_service_events(void);
+static void drain_prompt_msgs(void);
+
 static void dsh_ui_action_cb(ui_dsh_action_t action)
 {
     if (!s_action_q) return;
@@ -957,6 +1053,19 @@ static void dsh_ui_question_answer_cb(const char *prompt_id,
     for (size_t i = 0; i < question_count; ++i)
         msg.selected_masks[i] = selected_masks[i];
     (void)xQueueSend(s_qans_q, &msg, 0);
+}
+
+/* UI 发送文本回调（LVGL 任务上下文）：只复制到队列，不阻塞/不访问网络。 */
+static void dsh_ui_send_text_cb(const char *text)
+{
+    if (!text || !text[0] || !s_prompt_q) return;
+    size_t len = strnlen(text, DSH_VOICE_TEXT_MAX + 1);
+    if (len == 0 || len > DSH_VOICE_TEXT_MAX) return;
+    static dsh_prompt_msg_t msg;
+    memcpy(msg.text, text, len);
+    msg.text[len] = '\0';
+    if (xQueueSend(s_prompt_q, &msg, 0) != pdTRUE)
+        atomic_store(&s_prompt_drop, true);
 }
 
 /* ============================ 页面缓存/传输辅助 ============================ */
@@ -1054,6 +1163,7 @@ static void conn_close_local(uint8_t conn_id, bool notify_u4)
         s_active_conn = -1;
         s_stop_pending = false;
         s_stop_ack_until_us = 0;
+        voice_reset_on_disconnect();
         dsh_clear_model();
     }
     if (was_pair) {
@@ -1078,6 +1188,7 @@ static void drop_all_connections(bool notify_u4)
     s_pair_pending = false;
     s_stop_pending = false;
     s_stop_ack_until_us = 0;
+    voice_reset_on_disconnect();
     tx_clear_all();
     dsh_clear_model();
     s_ui_dirty = true;
@@ -1175,6 +1286,560 @@ static bool send_error_json(uint8_t conn_id, const char *code,
     return ok;
 }
 
+/* ============================ 语音输入：采集与协议 ============================ */
+
+static inline uint8_t voice_linear_to_ulaw(int16_t pcm)
+{
+    /* ITU-T G.711 mu-law：16-bit 线性 PCM -> 8-bit 对数码，16kHz 单声道
+     * 下数据率 16KB/s（原始 PCM16 的一半）。 */
+    int32_t sample = pcm;
+    uint8_t sign = 0;
+    if (sample < 0) {
+        sample = -sample;
+        sign = 0x80;
+    }
+    if (sample > 32635) sample = 32635;
+    sample += 0x84;
+    int exponent = 7;
+    for (int mask = 0x4000; (sample & mask) == 0 && exponent > 0; mask >>= 1)
+        exponent--;
+    int mantissa = (sample >> (exponent + 3)) & 0x0F;
+    return (uint8_t)~(sign | (uint8_t)(exponent << 4) | (uint8_t)mantissa);
+}
+
+static void voice_put_le16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void voice_put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+/* 标准 44 字节 RIFF/WAVE 头：format=7(mu-law)、1 声道、16000Hz、8-bit。 */
+static void voice_build_wav_header(uint8_t *h, uint32_t data_bytes)
+{
+    memcpy(h, "RIFF", 4);
+    voice_put_le32(h + 4, 36U + data_bytes);
+    memcpy(h + 8, "WAVE", 4);
+    memcpy(h + 12, "fmt ", 4);
+    voice_put_le32(h + 16, 16U);
+    voice_put_le16(h + 20, 7U);        /* WAVE_FORMAT_MULAW */
+    voice_put_le16(h + 22, 1U);        /* mono */
+    voice_put_le32(h + 24, DSH_VOICE_SAMPLE_RATE);
+    voice_put_le32(h + 28, DSH_VOICE_SAMPLE_RATE); /* 8-bit mono byte/s */
+    voice_put_le16(h + 32, 1U);        /* block align */
+    voice_put_le16(h + 34, 8U);        /* bits per sample */
+    memcpy(h + 36, "data", 4);
+    voice_put_le32(h + 40, data_bytes);
+}
+
+static size_t voice_base64_encode(const uint8_t *src, size_t len, char *dst)
+{
+    static const char table[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t out = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = (uint32_t)src[i] << 16;
+        if (i + 1 < len) v |= (uint32_t)src[i + 1] << 8;
+        if (i + 2 < len) v |= src[i + 2];
+        dst[out++] = table[(v >> 18) & 0x3FU];
+        dst[out++] = table[(v >> 12) & 0x3FU];
+        dst[out++] = (i + 1 < len) ? table[(v >> 6) & 0x3FU] : '=';
+        dst[out++] = (i + 2 < len) ? table[v & 0x3FU] : '=';
+    }
+    dst[out] = '\0';
+    return out;
+}
+
+/* PSRAM 栈采集任务：只访问 PDM 麦克风 I2S0 与队列/原子标志，不访问
+ * NVS/Flash/OTA；任务常驻，正常路径不退出。持续读取 20ms PCM，即时编码
+ * mu-law 写入 PSRAM WAV 数据区；松开（stop_req）或达到最长时长后结束
+ * 并上报 dsh worker。 */
+static void voice_capture_task(void *arg)
+{
+    (void)arg;
+    uint8_t cmd;
+    for (;;) {
+        if (xQueueReceive(s_voice_cmd_q, &cmd, portMAX_DELAY) != pdTRUE)
+            continue;
+        if (cmd != DSH_VOICE_CMD_START) continue;
+        dsh_voice_evt_t evt;
+        memset(&evt, 0, sizeof(evt));
+        if (!s_voice_wav || !microphone_module_is_present()) {
+            evt.type = DSH_VOICE_EVT_ERROR;
+            (void)xQueueSend(s_voice_evt_q, &evt, pdMS_TO_TICKS(100));
+            continue;
+        }
+        if (microphone_module_start() != ESP_OK) {
+            evt.type = DSH_VOICE_EVT_ERROR;
+            (void)xQueueSend(s_voice_evt_q, &evt, pdMS_TO_TICKS(100));
+            continue;
+        }
+        uint8_t *dst = s_voice_wav + DSH_VOICE_WAV_HEADER;
+        uint32_t bytes = 0;
+        bool canceled = false;
+        bool read_failed = false;
+        int16_t raw[320]; /* 20 ms @ 16 kHz，640 字节 */
+        while (bytes < DSH_VOICE_MAX_BYTES) {
+            if (atomic_load(&s_voice_cancel_req)) { canceled = true; break; }
+            if (atomic_load(&s_voice_stop_req)) break;
+            size_t got = 0;
+            esp_err_t ret = microphone_module_read(raw, sizeof(raw), &got, 30);
+            if (ret == ESP_OK && got >= sizeof(int16_t)) {
+                size_t samples = got / sizeof(int16_t);
+                uint32_t room = DSH_VOICE_MAX_BYTES - bytes;
+                if (samples > room) samples = room;
+                for (size_t i = 0; i < samples; ++i)
+                    dst[bytes++] = voice_linear_to_ulaw(raw[i]);
+            } else if (ret != ESP_OK && ret != ESP_ERR_TIMEOUT) {
+                read_failed = true;
+                break;
+            }
+        }
+        microphone_module_stop();
+        if (canceled) {
+            evt.type = DSH_VOICE_EVT_CANCELLED;
+        } else if (read_failed) {
+            evt.type = DSH_VOICE_EVT_ERROR;
+        } else {
+            evt.type = DSH_VOICE_EVT_DONE;
+            evt.bytes = bytes;
+            evt.duration_ms = (uint32_t)(((uint64_t)bytes * 1000ULL) /
+                                         DSH_VOICE_SAMPLE_RATE);
+        }
+        if (xQueueSend(s_voice_evt_q, &evt, pdMS_TO_TICKS(100)) != pdTRUE)
+            ESP_LOGW(TAG, "Voice event queue full");
+    }
+}
+
+static void voice_ui_set_text(const char *text)
+{
+    snprintf(s_voice_ui_text, sizeof(s_voice_ui_text), "%s",
+             text ? text : "");
+    s_voice_ui_text_dirty = true;
+    s_ui_dirty = true;
+}
+
+static void voice_ui_set_status(const char *status, bool error)
+{
+    if (status && status[0])
+        snprintf(s_voice_ui_status, sizeof(s_voice_ui_status), "%s", status);
+    else
+        s_voice_ui_status[0] = '\0';
+    s_voice_ui_status_error = error;
+    s_voice_ui_status_dirty = true;
+    s_ui_dirty = true;
+}
+
+static void voice_ui_set_busy(bool busy)
+{
+    s_voice_ui_busy = busy;
+    s_voice_ui_busy_dirty = true;
+    s_ui_dirty = true;
+}
+
+static void voice_ui_set_result(bool ok, const char *message)
+{
+    s_voice_ui_result_ok = ok;
+    if (message && message[0])
+        snprintf(s_voice_ui_result_msg, sizeof(s_voice_ui_result_msg), "%s",
+                 message);
+    else
+        s_voice_ui_result_msg[0] = '\0';
+    s_voice_ui_result_dirty = true;
+    s_ui_dirty = true;
+}
+
+static bool voice_is_authed(void)
+{
+    return s_active_conn >= 0 && conn_is_active((uint8_t)s_active_conn);
+}
+
+static void voice_reset_on_disconnect(void)
+{
+    if (s_voice_state == DSH_VOICE_RECORDING && s_voice_worker_busy)
+        atomic_store(&s_voice_cancel_req, true);
+    s_voice_state = DSH_VOICE_IDLE;
+    s_voice_begin_sent = false;
+    s_voice_end_sent = false;
+    s_voice_chunk_seq = 0;
+    s_voice_deadline_us = 0;
+    voice_ui_set_busy(false);
+    voice_ui_set_status(NULL, false);
+}
+
+static void voice_handle_start(void)
+{
+    if (!s_voice_present || !s_voice_task || !s_voice_cmd_q ||
+        !s_voice_wav || !voice_is_authed() ||
+        s_voice_state != DSH_VOICE_IDLE || s_voice_worker_busy)
+        return;
+    if (!s_model || s_model->running) return;
+    /* 新录音重置停止/取消标志；上一轮采集已在 worker_busy 清空后结束。 */
+    atomic_store(&s_voice_stop_req, false);
+    atomic_store(&s_voice_cancel_req, false);
+    ++s_voice_counter;
+    if (!s_voice_counter) s_voice_counter = 1;
+    snprintf(s_voice_id, sizeof(s_voice_id), "voice-%lu",
+             (unsigned long)s_voice_counter);
+    uint8_t cmd = DSH_VOICE_CMD_START;
+    s_voice_worker_busy = true;
+    if (xQueueSend(s_voice_cmd_q, &cmd, 0) != pdTRUE) {
+        s_voice_worker_busy = false;
+        voice_ui_set_status("麦克风忙", true);
+        return;
+    }
+    s_voice_state = DSH_VOICE_RECORDING;
+    ESP_LOGI(TAG, "Voice recording start (%s)", s_voice_id);
+}
+
+static void voice_handle_stop(void)
+{
+    if (s_voice_state != DSH_VOICE_RECORDING) {
+        /* 采集可能已因最长时长自动结束；若确实仍在空闲，清掉 UI 本地的
+         * “正在识别...”提示，避免启动失败后提示一直停留。 */
+        if (s_voice_state == DSH_VOICE_IDLE)
+            voice_ui_set_status(NULL, false);
+        return;
+    }
+    atomic_store(&s_voice_stop_req, true);
+    voice_ui_set_busy(true);
+    voice_ui_set_status("正在识别...", false);
+}
+
+static void voice_handle_cancel(void)
+{
+    if (s_voice_state == DSH_VOICE_RECORDING) {
+        atomic_store(&s_voice_cancel_req, true);
+        s_voice_state = DSH_VOICE_IDLE;
+    } else if (s_voice_state == DSH_VOICE_UPLOADING ||
+               s_voice_state == DSH_VOICE_WAIT_RESULT ||
+               s_voice_state == DSH_VOICE_SENDING_PROMPT) {
+        s_voice_state = DSH_VOICE_IDLE;
+    }
+    s_voice_begin_sent = false;
+    s_voice_end_sent = false;
+    s_voice_chunk_seq = 0;
+    s_voice_deadline_us = 0;
+    voice_ui_set_busy(false);
+    voice_ui_set_status(NULL, false);
+}
+
+static void voice_handle_action(ui_dsh_action_t action)
+{
+    switch (action) {
+    case UI_DSH_ACTION_VOICE_START: voice_handle_start(); break;
+    case UI_DSH_ACTION_VOICE_STOP: voice_handle_stop(); break;
+    case UI_DSH_ACTION_VOICE_CANCEL: voice_handle_cancel(); break;
+    default: break;
+    }
+}
+
+static void voice_fail(const char *message)
+{
+    s_voice_state = DSH_VOICE_IDLE;
+    s_voice_begin_sent = false;
+    s_voice_end_sent = false;
+    s_voice_chunk_seq = 0;
+    s_voice_deadline_us = 0;
+    voice_ui_set_busy(false);
+    voice_ui_set_status(message, true);
+}
+
+static void voice_service_events(void)
+{
+    if (!s_voice_evt_q) return;
+    dsh_voice_evt_t evt;
+    while (xQueueReceive(s_voice_evt_q, &evt, 0) == pdTRUE) {
+        s_voice_worker_busy = false;
+        if (evt.type == DSH_VOICE_EVT_ERROR) {
+            if (s_voice_state == DSH_VOICE_RECORDING) {
+                s_voice_state = DSH_VOICE_IDLE;
+                voice_ui_set_busy(false);
+                voice_ui_set_status("麦克风启动失败", true);
+            }
+            continue;
+        }
+        if (s_voice_state != DSH_VOICE_RECORDING) continue;
+        if (evt.type != DSH_VOICE_EVT_DONE ||
+            evt.bytes < DSH_VOICE_MIN_BYTES) {
+            s_voice_state = DSH_VOICE_IDLE;
+            voice_ui_set_busy(false);
+            voice_ui_set_status(evt.type == DSH_VOICE_EVT_CANCELLED
+                                    ? NULL : "说话时间太短",
+                                evt.type != DSH_VOICE_EVT_CANCELLED);
+            continue;
+        }
+        if (evt.bytes > DSH_VOICE_MAX_BYTES) evt.bytes = DSH_VOICE_MAX_BYTES;
+        s_voice_ulaw_bytes = evt.bytes;
+        s_voice_duration_ms = evt.duration_ms;
+        voice_build_wav_header(s_voice_wav, s_voice_ulaw_bytes);
+        s_voice_wav_bytes = DSH_VOICE_WAV_HEADER + s_voice_ulaw_bytes;
+        s_voice_chunk_total =
+            (s_voice_wav_bytes + DSH_VOICE_CHUNK_RAW - 1U) /
+            DSH_VOICE_CHUNK_RAW;
+        s_voice_chunk_seq = 0;
+        s_voice_begin_sent = false;
+        s_voice_end_sent = false;
+        s_voice_deadline_us = now_us() + DSH_VOICE_ASR_TIMEOUT_US;
+        s_voice_state = DSH_VOICE_UPLOADING;
+        voice_ui_set_busy(true);
+        voice_ui_set_status("正在识别...", false);
+        ESP_LOGI(TAG, "Voice recording done: %u ms, %u bytes (%u chunks)",
+                 (unsigned)s_voice_duration_ms, (unsigned)s_voice_wav_bytes,
+                 (unsigned)s_voice_chunk_total);
+    }
+}
+
+/* 上传状态机：每个 dsh 主循环最多入队一帧，并保留至少 1 个 TX 槽给控制帧。 */
+static void voice_service(int64_t now)
+{
+    if (!s_voice_present || s_voice_state == DSH_VOICE_IDLE) return;
+    if (!voice_is_authed()) {
+        voice_reset_on_disconnect();
+        return;
+    }
+    if (s_voice_state == DSH_VOICE_UPLOADING) {
+        if (now >= s_voice_deadline_us) {
+            voice_fail("语音上传超时");
+            return;
+        }
+        if (s_tx_count >= DSH_TX_SLOTS - 1U) return;
+        uint8_t cid = (uint8_t)s_active_conn;
+        if (!s_voice_begin_sent) {
+            cJSON *root = cJSON_CreateObject();
+            if (!root) { voice_fail("内存不足"); return; }
+            cJSON_AddNumberToObject(root, "v", DSH_PROTOCOL_VERSION);
+            cJSON_AddStringToObject(root, "type", "voice_begin");
+            cJSON_AddStringToObject(root, "id", s_voice_id);
+            cJSON_AddStringToObject(root, "format", "wav_mulaw");
+            cJSON_AddNumberToObject(root, "sampleRate",
+                                    DSH_VOICE_SAMPLE_RATE);
+            cJSON_AddNumberToObject(root, "channels", 1);
+            cJSON_AddNumberToObject(root, "bits", 8);
+            cJSON_AddNumberToObject(root, "durationMs",
+                                    (double)s_voice_duration_ms);
+            cJSON_AddNumberToObject(root, "bytes",
+                                    (double)s_voice_wav_bytes);
+            cJSON_AddNumberToObject(root, "chunks",
+                                    (double)s_voice_chunk_total);
+            if (!dsh_send_json(cid, root, false)) return;
+            s_voice_begin_sent = true;
+            return;
+        }
+        if (s_voice_chunk_seq < s_voice_chunk_total) {
+            uint32_t off = s_voice_chunk_seq * DSH_VOICE_CHUNK_RAW;
+            uint32_t n = s_voice_wav_bytes - off;
+            if (n > DSH_VOICE_CHUNK_RAW) n = DSH_VOICE_CHUNK_RAW;
+            voice_base64_encode(s_voice_wav + off, n, s_voice_b64);
+            cJSON *root = cJSON_CreateObject();
+            if (!root) { voice_fail("内存不足"); return; }
+            cJSON_AddNumberToObject(root, "v", DSH_PROTOCOL_VERSION);
+            cJSON_AddStringToObject(root, "type", "voice_chunk");
+            cJSON_AddStringToObject(root, "id", s_voice_id);
+            cJSON_AddNumberToObject(root, "seq", (double)s_voice_chunk_seq);
+            cJSON_AddStringToObject(root, "data", s_voice_b64);
+            if (!dsh_send_json(cid, root, false)) return;
+            s_voice_chunk_seq++;
+            return;
+        }
+        if (!s_voice_end_sent) {
+            cJSON *root = cJSON_CreateObject();
+            if (!root) { voice_fail("内存不足"); return; }
+            cJSON_AddNumberToObject(root, "v", DSH_PROTOCOL_VERSION);
+            cJSON_AddStringToObject(root, "type", "voice_end");
+            cJSON_AddStringToObject(root, "id", s_voice_id);
+            cJSON_AddNumberToObject(root, "chunks",
+                                    (double)s_voice_chunk_total);
+            cJSON_AddNumberToObject(root, "bytes",
+                                    (double)s_voice_wav_bytes);
+            if (!dsh_send_json(cid, root, false)) return;
+            s_voice_end_sent = true;
+            s_voice_state = DSH_VOICE_WAIT_RESULT;
+            s_voice_deadline_us = now + DSH_VOICE_ASR_TIMEOUT_US;
+        }
+        return;
+    }
+    if (s_voice_state == DSH_VOICE_WAIT_RESULT &&
+        now >= s_voice_deadline_us) {
+        voice_fail("识别超时");
+        return;
+    }
+    if (s_voice_state == DSH_VOICE_SENDING_PROMPT &&
+        now >= s_voice_deadline_us) {
+        s_voice_state = DSH_VOICE_IDLE;
+        voice_ui_set_result(false, "发送超时");
+    }
+}
+
+static void handle_voice_result(const cJSON *root)
+{
+    if (!root) return;
+    char id[DSH_VOICE_ID_MAX + 1];
+    if (!json_get_string(root, "id", id, sizeof(id), DSH_VOICE_ID_MAX, true) ||
+        !id[0])
+        return;
+    if (s_voice_state != DSH_VOICE_WAIT_RESULT ||
+        strcmp(id, s_voice_id) != 0)
+        return;
+    bool ok = false;
+    if (!json_get_bool(root, "ok", &ok)) return;
+    char code[32] = "";
+    char message[DSH_VOICE_STATUS_MAX] = "";
+    (void)json_get_string(root, "code", code, sizeof(code),
+                          sizeof(code) - 1, false);
+    (void)json_get_string(root, "message", message, sizeof(message),
+                          sizeof(message) - 1, false);
+    s_voice_state = DSH_VOICE_IDLE;
+    if (!ok) {
+        const char *err = message[0] ? message
+                                     : (code[0] ? code : "识别失败");
+        voice_ui_set_busy(false);
+        voice_ui_set_status(err, true);
+        return;
+    }
+    const cJSON *txt = cJSON_GetObjectItemCaseSensitive(root, "text");
+    if (!cJSON_IsString(txt) || !txt->valuestring) {
+        voice_ui_set_busy(false);
+        voice_ui_set_status("识别结果为空", true);
+        return;
+    }
+    size_t len = strlen(txt->valuestring);
+    if (len == 0 || len > DSH_VOICE_TEXT_MAX ||
+        !utf8_valid(txt->valuestring, len)) {
+        voice_ui_set_busy(false);
+        voice_ui_set_status(len == 0 ? "识别结果为空" : "识别文本无效", true);
+        return;
+    }
+    voice_ui_set_busy(false);
+    voice_ui_set_status(NULL, false);
+    voice_ui_set_text(txt->valuestring);
+    ESP_LOGI(TAG, "DSH voice result received (%u bytes)", (unsigned)len);
+}
+
+static void handle_prompt_result(const cJSON *root)
+{
+    if (!root) return;
+    char id[DSH_VOICE_ID_MAX + 1];
+    if (!json_get_string(root, "id", id, sizeof(id), DSH_VOICE_ID_MAX, true) ||
+        !id[0])
+        return;
+    if (s_voice_state != DSH_VOICE_SENDING_PROMPT ||
+        strcmp(id, s_prompt_id) != 0)
+        return;
+    bool ok = false;
+    if (!json_get_bool(root, "ok", &ok)) return;
+    char code[32] = "";
+    char message[DSH_VOICE_STATUS_MAX] = "";
+    (void)json_get_string(root, "code", code, sizeof(code),
+                          sizeof(code) - 1, false);
+    (void)json_get_string(root, "message", message, sizeof(message),
+                          sizeof(message) - 1, false);
+    s_voice_state = DSH_VOICE_IDLE;
+    if (ok) {
+        voice_ui_set_result(true, NULL);
+    } else {
+        const char *err = message[0] ? message
+                                     : (code[0] ? code : "发送失败");
+        voice_ui_set_result(false, err);
+    }
+}
+
+static void voice_handle_prompt_text(const char *text)
+{
+    if (!text || !text[0]) return;
+    if (!voice_is_authed()) {
+        voice_ui_set_result(false, "未连接电脑");
+        return;
+    }
+    if (s_voice_state != DSH_VOICE_IDLE) {
+        voice_ui_set_result(false, "语音处理中，请稍候");
+        return;
+    }
+    if (s_model && s_model->running) {
+        voice_ui_set_result(false, "任务运行中");
+        return;
+    }
+    size_t len = strnlen(text, DSH_VOICE_TEXT_MAX + 1);
+    if (len == 0 || len > DSH_VOICE_TEXT_MAX) {
+        voice_ui_set_result(false, "文本过长");
+        return;
+    }
+    ++s_prompt_counter;
+    if (!s_prompt_counter) s_prompt_counter = 1;
+    snprintf(s_prompt_id, sizeof(s_prompt_id), "prompt-%lu",
+             (unsigned long)s_prompt_counter);
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        voice_ui_set_result(false, "内存不足");
+        return;
+    }
+    cJSON_AddNumberToObject(root, "v", DSH_PROTOCOL_VERSION);
+    cJSON_AddStringToObject(root, "type", "prompt");
+    cJSON_AddStringToObject(root, "id", s_prompt_id);
+    cJSON_AddStringToObject(root, "text", text);
+    if (!dsh_send_json((uint8_t)s_active_conn, root, false)) {
+        voice_ui_set_result(false, "发送失败");
+        return;
+    }
+    s_voice_state = DSH_VOICE_SENDING_PROMPT;
+    s_voice_deadline_us = now_us() + DSH_VOICE_PROMPT_TIMEOUT_US;
+    ESP_LOGI(TAG, "DSH voice prompt sent (%s, %u bytes)",
+             s_prompt_id, (unsigned)len);
+}
+
+static void drain_prompt_msgs(void)
+{
+    if (!s_prompt_q) return;
+    while (xQueueReceive(s_prompt_q, &s_prompt_rx, 0) == pdTRUE)
+        voice_handle_prompt_text(s_prompt_rx.text);
+    if (atomic_exchange(&s_prompt_drop, false))
+        voice_ui_set_result(false, "发送繁忙，请重试");
+}
+
+static esp_err_t voice_runtime_init(void)
+{
+    if (!s_voice_present || s_voice_task) return ESP_OK;
+    s_voice_wav = heap_caps_malloc(DSH_VOICE_WAV_HEADER + DSH_VOICE_MAX_BYTES,
+                                   DSH_PSRAM_CAPS);
+    s_voice_b64 = heap_caps_malloc(DSH_VOICE_B64_MAX, DSH_PSRAM_CAPS);
+    s_voice_cmd_q = xQueueCreate(1, sizeof(uint8_t));
+    s_voice_evt_q = xQueueCreate(2, sizeof(dsh_voice_evt_t));
+    s_prompt_q = xQueueCreate(1, sizeof(dsh_prompt_msg_t));
+    if (!s_voice_wav || !s_voice_b64 || !s_voice_cmd_q ||
+        !s_voice_evt_q || !s_prompt_q) {
+        ESP_LOGW(TAG, "Voice runtime allocation failed");
+        goto fail;
+    }
+    atomic_init(&s_voice_stop_req, false);
+    atomic_init(&s_voice_cancel_req, false);
+    atomic_init(&s_prompt_drop, false);
+    if (worker_task_create(voice_capture_task, "dsh_voice",
+                           DSH_VOICE_WORKER_STACK, NULL,
+                           DSH_VOICE_WORKER_PRIO, &s_voice_task,
+                           tskNO_AFFINITY) != pdPASS) {
+        worker_task_log_create_failure(TAG, "DSH voice");
+        s_voice_task = NULL;
+        goto fail;
+    }
+    ESP_LOGI(TAG, "DSH voice capture ready (PDM mic, max %u ms)",
+             (unsigned)DSH_VOICE_MAX_MS);
+    return ESP_OK;
+fail:
+    if (s_voice_cmd_q) { vQueueDelete(s_voice_cmd_q); s_voice_cmd_q = NULL; }
+    if (s_voice_evt_q) { vQueueDelete(s_voice_evt_q); s_voice_evt_q = NULL; }
+    if (s_prompt_q) { vQueueDelete(s_prompt_q); s_prompt_q = NULL; }
+    if (s_voice_wav) { heap_caps_free(s_voice_wav); s_voice_wav = NULL; }
+    if (s_voice_b64) { heap_caps_free(s_voice_b64); s_voice_b64 = NULL; }
+    return ESP_ERR_NO_MEM;
+}
+
 /* 在成功握手结果中声明设备支持的可选协议能力。 */
 static void add_device_features(cJSON *root)
 {
@@ -1187,6 +1852,10 @@ static void add_device_features(cJSON *root)
         return;
     }
     cJSON_AddItemToArray(features, item);
+    if (s_voice_present) {
+        item = cJSON_CreateString("voice-input");
+        if (item) cJSON_AddItemToArray(features, item);
+    }
     cJSON_AddItemToObject(root, "features", features);
 }
 
@@ -2511,6 +3180,10 @@ static void process_message(uint8_t conn_id, dsh_conn_t *c, cJSON *root)
         handle_pc_error_msg(root);
     } else if (strcmp(type, "ack") == 0) {
         handle_ack_msg(conn_id, root);
+    } else if (strcmp(type, "voice_result") == 0) {
+        handle_voice_result(root);
+    } else if (strcmp(type, "prompt_result") == 0) {
+        handle_prompt_result(root);
     } else if (strcmp(type, "welcome") == 0) {
         /* Duplicate welcome: ignore. */
     } else {
@@ -2652,6 +3325,12 @@ static void handle_ui_action(uint8_t action)
     }
     if (action == UI_DSH_ACTION_PAIR_DENY) {
         handle_pair_decision(false);
+        return;
+    }
+    if (action == UI_DSH_ACTION_VOICE_START ||
+        action == UI_DSH_ACTION_VOICE_STOP ||
+        action == UI_DSH_ACTION_VOICE_CANCEL) {
+        voice_handle_action((ui_dsh_action_t)action);
         return;
     }
     if (s_active_conn < 0 || !conn_is_active((uint8_t)s_active_conn)) return;
@@ -3089,8 +3768,31 @@ static void apply_ui(void)
         ui_dsh_monitor_set_stop_enabled(stop_enabled);
         s_applied_stop_enabled = stop_enabled;
     }
-    /* 每次 UI 刷新都同步一次；UI 幂等处理，可修复熄屏暂停后冻结的滑入/滑出。 */
-    ui_dsh_monitor_set_stop_visible(stop_visible);
+    /* 每次 UI 刷新都同步一次；UI 幂等处理，可修复熄屏暂停后冻结的滑入/滑出。
+     * 麦克风键只在已认证且空闲（runState=idle）时显示；麦克风模块未插入时
+     * UI 内部自动忽略 mic_visible。 */
+    bool mic_visible = authed && s_model && !s_model->running;
+    ui_dsh_monitor_set_controls(stop_visible, mic_visible);
+
+    /* 语音输入状态/文本/发送结果：只在持 LVGL 锁时发布到 UI。 */
+    if (s_voice_ui_text_dirty) {
+        ui_dsh_monitor_set_voice_text(s_voice_ui_text);
+        s_voice_ui_text_dirty = false;
+    }
+    if (s_voice_ui_status_dirty) {
+        ui_dsh_monitor_set_voice_status(s_voice_ui_status,
+                                        s_voice_ui_status_error);
+        s_voice_ui_status_dirty = false;
+    }
+    if (s_voice_ui_busy_dirty) {
+        ui_dsh_monitor_set_voice_busy(s_voice_ui_busy);
+        s_voice_ui_busy_dirty = false;
+    }
+    if (s_voice_ui_result_dirty) {
+        ui_dsh_monitor_voice_sent(s_voice_ui_result_ok,
+                                  s_voice_ui_result_msg);
+        s_voice_ui_result_dirty = false;
+    }
 
     /* 配对确认弹窗：仅在后端 pending 且页面在前台/亮屏时显示。 */
     bool show_pair = s_pair_pending && s_ui_visible;
@@ -3370,6 +4072,9 @@ static void dsh_task(void *arg)
         drain_actions();
         drain_view_msgs();
         drain_question_answers();
+        drain_prompt_msgs();
+        voice_service_events();
+        voice_service(now);
         service_events();
         now = now_us();
         service_pages(now);
@@ -3409,6 +4114,9 @@ static void make_device_id(void)
 esp_err_t dsh_monitor_init(void)
 {
     if (s_initialized) return ESP_OK;
+    /* 麦克风模块由 module_manager 在 dsh_monitor_init 之前完成开机识别；
+     * 未插入时界面不显示话筒键、握手能力列表不声明 voice-input。 */
+    s_voice_present = microphone_module_is_present();
     cJSON_Hooks hooks = {.malloc_fn = psram_malloc, .free_fn = psram_free};
     cJSON_InitHooks(&hooks);
 
@@ -3476,11 +4184,18 @@ esp_err_t dsh_monitor_init(void)
         ESP_LOGE(TAG, "DSH queue allocation failed");
         return ESP_ERR_NO_MEM;
     }
+    if (s_voice_present && voice_runtime_init() != ESP_OK) {
+        ESP_LOGW(TAG, "Voice input unavailable: runtime init failed");
+        s_voice_present = false;
+    }
     if (lvgl_port_lock(50)) {
         ui_dsh_monitor_set_action_callback(dsh_ui_action_cb);
         ui_dsh_monitor_set_view_callback(dsh_ui_view_cb);
         ui_dsh_monitor_set_question_answer_callback(
             dsh_ui_question_answer_cb);
+        ui_dsh_monitor_set_send_text_callback(dsh_ui_send_text_cb);
+        ui_dsh_monitor_set_microphone_present(s_voice_present);
+        ui_dsh_monitor_set_controls(false, false);
         ui_dsh_monitor_set_session_title("未连接");
         ui_dsh_monitor_set_task_status("等待连接");
         ui_dsh_monitor_set_stop_enabled(false);
