@@ -319,11 +319,14 @@ typedef enum {
  *   ramp 0→+4 over 1 tb (0x84，1.36 ms)
  *   step hold +4 for 6 tb (0x54，8.16 ms)
  *   显式反相刹车：step to -5 for 3 tb (0x2B，4.08 ms)，总 13.6 ms。
- * Snippet 3 —— 开关起始：+7/7 拨动（沿用快上升+保持+反相刹车）：
- *   ramp 0→+7 over 1 tb   (0x87)
- *   step hold +7 for 2 tb (0x17)
- *   step to -7 for 3 tb   (0x29，刹车 4.08 ms；随后静音帧归零)
- *   总 1+2+3=6 tb × 1.36 ms = 8.16 ms，时长不变，驱动幅度提高到满幅 +7。
+ * Snippet 3 —— 开关起始（拨动第一段，重点加强冲击力）：
+ *   ramp 0→+7 over 1 tb   (0x87，1.36 ms 快上升)
+ *   step hold +7 for 8 tb (0x77，10.88 ms 满幅保持)
+ *   step to -7 for 3 tb   (0x29，4.08 ms 反相刹车；随后静音帧归零)
+ *   总 1+8+3=12 tb × 1.36 ms = 16.32 ms。旧版仅保持 2 tb（总 8.16 ms），
+ *   正向驱动时间只有 4.08 ms，用户反馈第一段“冲击力不足”；现在保持满幅
+ *   +7 并把正向驱动延长到 12.24 ms（约为单击按下的 1.3 倍），反相刹车
+ *   仍为 3 tb，收束干脆且不增加峰值幅度。
  * Snippet 4 —— 开机/关机长震动：第一/第三段渐强 (~48.96 ms @5.44 ms 时基)
  *   +6：ramp 0→+6 over 3 tb (0xA6)
  *       hold +6 for 3 tb    (0x26)
@@ -365,14 +368,16 @@ typedef enum {
  * Sequence 0 —— click down：frame SNP1，gain 0 dB，fast 1.36 ms → 0x01
  * Sequence 1 —— click up  ：frame SNP2，gain 0 dB，fast 1.36 ms → 0x02
  * Sequence 2 —— switch：与 LVGL 默认 switch 旋钮 120 ms 动画同步
- *   frame 0: SNP3，fast 1.36 ms → 0x03（起始脉冲 8.16 ms，满幅含反相刹车）
- *   frame 1: 内置 SNP0 静音（2 tb），5.44 ms 时基，循环 10 次：
+ *   frame 0: SNP3，fast 1.36 ms → 0x03（加强后的起始脉冲 16.32 ms，
+ *            满幅保持 10.88 ms + 4.08 ms 反相刹车）
+ *   frame 1: 内置 SNP0 静音（2 tb），5.44 ms 时基，循环 9 次：
  *            Byte1=0x08(COMMAND_TYPE=0, GAIN=0, TIMEBASE=01, SNP=0)
- *            Byte2=0xC8(COMMAND_TYPE=1, SNP_ID_LOOP=9 → 10 次)
- *            10 × 2 × 5.44 ms = 108.8 ms
+ *            Byte2=0xC0(COMMAND_TYPE=1, SNP_ID_LOOP=8 → 9 次)
+ *            9 × 2 × 5.44 ms = 97.92 ms
  *   frame 2: 复用 SNP1，fast 1.36 ms → 0x01（落位脉冲 10 tb=13.6 ms，含反相刹车）
- *   起始 5.44 ms + 静音 108.8 ms 后开始落位脉冲，落位脉冲中心约
- *   120.4 ms，加上 I2C/worker 触发延迟正好落在 120 ms 动画末尾附近。
+ *   起始脉冲加长 8.16 ms 后，静音由 10 次减为 9 次（少 10.88 ms），
+ *   落位脉冲从 16.32 + 97.92 = 114.24 ms 开始，中心约 121.04 ms，
+ *   仍落在 120 ms 动画末尾附近，不改变开关动画时长与落位同步。
  * Sequence 3 —— 开机/关机长震动：三段“中—强—中”渐强波形，约 206.72 ms
  *   frame 0: SNP4，5.44 ms 时基 → 0x0C（48.96 ms）
  *   frame 1: 静音 SNP0，5.44 ms 时基，循环 2 次 → 0x08,0x88（21.76 ms）
@@ -422,8 +427,8 @@ static const uint8_t s_waveform_mem[100] = {
     HAPTIC_SNP1_CLICK_BYTES,
     /* index 0x15..0x17: SNP2 click-up (+4, 刹车 -5) */
     HAPTIC_SNP2_CLICK_BYTES,
-    /* index 0x18..0x1A: SNP3 switch-start (+7 1+2 tb, 刹车 -7 3 tb=8.16 ms) */
-    0x87, 0x17, 0x29,
+    /* index 0x18..0x1A: SNP3 switch-start (+7 1+8 tb, 刹车 -7 3 tb=16.32 ms) */
+    0x87, 0x77, 0x29,
     /* index 0x1B..0x1D: SNP4 long swell A (+6 @5.44 ms, 旧序列保留) */
     0xA6, 0x26, 0xA0,
     /* index 0x1E..0x20: SNP5 long swell B (+7 @5.44 ms, 旧序列保留) */
@@ -438,8 +443,8 @@ static const uint8_t s_waveform_mem[100] = {
     0x01,
     /* index 0x2E: SEQ1 click-up */
     0x02,
-    /* index 0x2F..0x32: SEQ2 switch (start + 108.8 ms silence + SNP1 end) */
-    0x03, 0x08, 0xC8, 0x01,
+    /* index 0x2F..0x32: SEQ2 switch (16.32 ms start + 97.92 ms silence + SNP1 end) */
+    0x03, 0x08, 0xC0, 0x01,
     /* index 0x33..0x39: SEQ3 boot/shutdown long pattern (206.72 ms) */
     0x0C, 0x08, 0x88, 0x0D, 0x08, 0x88, 0x0C,
     /* index 0x3A: SEQ4 roller ratchet tick */
