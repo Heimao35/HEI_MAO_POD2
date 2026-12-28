@@ -10,7 +10,9 @@
  *   - PDM RX 硬件只能注册在 I2S_NUM_0，不能使用 I2S_NUM_AUTO（避免分配到
  *     I2S1/I2S2 后初始化失败）。
  *
- * 本文件不处理录音业务/UI/文件写入；当前仅提供识别状态和可用的驱动接口。
+ * 本文件属于 MAX98357A + SPK0838HT4H-1 组合模块：IO28(BCLK) 上 10 kΩ 上拉
+ * 兼作组合模块识别，IO31(CLK)/IO30(DATA) 由本驱动使用；不触碰扬声器
+ * DIN/LRCLK 或 SD_MODE。不处理录音业务/UI/文件写入。
  */
 #include "microphone_module.h"
 

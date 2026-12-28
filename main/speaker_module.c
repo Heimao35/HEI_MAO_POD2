@@ -1,15 +1,15 @@
 /**
  * @file speaker_module.c
- * @brief MAX98357A 扬声器模块的 SD_MODE 控制与存在状态。
+ * @brief 组合模块 MAX98357A 扬声器的存在状态（SD_MODE 固定常使能）。
  *
- * 本文件不访问 I2S、DMA 或 SD：I2S 通道复用由 audio_output 统一管理，
- * 这样扬声器与 CS43131 共用同一 TX channel/DMA，不额外占用内部 DMA 内存。
+ * IO30/IO31 已改作 PDM 麦克风 DATA/CLK，本文件不配置任何 GPIO；I2S 通道/
+ * DMA 仍由 audio_output 统一管理并与 CS43131 复用同一 TX channel。静音由
+ * audio_output 的数字 PCM 增益和停止 BCLK 完成。
  */
 #include "speaker_module.h"
 
 #include <stdatomic.h>
 
-#include "driver/gpio.h"
 #include "esp_log.h"
 
 static const char *TAG = "speaker_module";
@@ -19,29 +19,14 @@ static atomic_bool s_enabled;
 
 esp_err_t speaker_module_init(void)
 {
-    /* IO30 -> 634 kΩ -> SD_MODE；模块侧 SD_MODE 内部约 100 kΩ 下拉。
-     * 先由 P4 输出低电平，确保识别后功放保持关闭，直到音频路由选中它。 */
-    const gpio_config_t cfg = {
-        .pin_bit_mask = 1ULL << SPEAKER_MODULE_SD_MODE_GPIO,
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    esp_err_t ret = gpio_config(&cfg);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "SD_MODE GPIO30 config failed: %s", esp_err_to_name(ret));
-        return ret;
-    }
-    ret = gpio_set_level(SPEAKER_MODULE_SD_MODE_GPIO, 0);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "SD_MODE GPIO30 low failed: %s", esp_err_to_name(ret));
-        return ret;
-    }
+    /* SD_MODE 由模块侧 634 kΩ 固定上拉到 3.3 V；MAX98357A 内部约 100 kΩ
+     * 下拉，分压约 0.45 V，处于 B0~B1 门限之间，固定选择 (L/2+R/2) 常使能。
+     * IO30(PDM DATA)/IO31(PDM CLK) 绝不能在这里配置为输出。 */
     atomic_store(&s_enabled, false);
     atomic_store(&s_present, true);
-    ESP_LOGI(TAG, "MAX98357A speaker module ready: DIN=IO27 BCLK=IO28 LRCLK=IO29 "
-                  "SD_MODE=IO30 (634k -> L/2+R/2, max 96kHz), amp shutdown");
+    ESP_LOGI(TAG, "MAX98357A combined speaker ready: DIN=IO27 BCLK=IO28(10k pull-up) "
+                  "LRCLK=IO29, SD_MODE fixed 634k->3.3V (L/2+R/2, always enabled), "
+                  "IO30/31 reserved for PDM mic, max 96kHz");
     return ESP_OK;
 }
 
@@ -53,13 +38,8 @@ bool speaker_module_is_present(void)
 esp_err_t speaker_module_set_enabled(bool enable)
 {
     if (!atomic_load(&s_present)) return ESP_ERR_INVALID_STATE;
-    esp_err_t ret = gpio_set_level(SPEAKER_MODULE_SD_MODE_GPIO, enable ? 1 : 0);
-    if (ret == ESP_OK) {
-        atomic_store(&s_enabled, enable);
-        ESP_LOGI(TAG, "MAX98357A SD_MODE -> %s", enable ? "enabled (L/2+R/2)" : "shutdown");
-    } else {
-        ESP_LOGW(TAG, "SD_MODE GPIO30 -> %d failed: %s", enable ? 1 : 0,
-                 esp_err_to_name(ret));
-    }
-    return ret;
+    /* 组合模块无 SD_MODE 控制脚：只更新逻辑状态，避免 audio_output 的
+     * speaker_amp_set() 缓存误判；实际静音由 PCM 增益 0 + 停止 BCLK 完成。 */
+    atomic_store(&s_enabled, enable);
+    return ESP_OK;
 }

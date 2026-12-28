@@ -1,17 +1,17 @@
 /**
  * @file microphone_module.h
- * @brief 可插拔插座上的 SPK0838HT4H-1 PDM 数字 MEMS 麦克风模块。
+ * @brief 组合模块上的 SPK0838HT4H-1 PDM 数字 MEMS 麦克风驱动。
  *
- * 模块识别由 module_manager 通过 IO28 上拉完成；本文件负责已识别模块的
- * I2S PDM RX 驱动（ESP32-P4 硬件 PDM-to-PCM 转换）。当前阶段不实现录音
- * 业务、UI 或音频路由，仅提供已初始化好的驱动入口，供后续功能按需启动。
+ * 当前扩展模块是 MAX98357A 扬声器 + SPK0838HT4H-1 麦克风组合模块；
+ * 本文件负责其中的 PDM RX 驱动（ESP32-P4 硬件 PDM-to-PCM 转换）。当前
+ * 阶段不实现录音业务、UI 或音频路由，仅提供已初始化好的驱动入口。
  *
- * 模块引脚（与扬声器模块复用同一插座，同一时间只能插入一个）：
+ * 模块引脚（与 MAX98357A 共用插座/同一模块）：
  *   - IO30 = DATA（麦克风输出，接 P4 I2S PDM RX 数据输入）；
  *   - IO31 = CLK（P4 输出 PDM 时钟）；
  *   - SELECT 在模块上直接接地 -> 左声道（PDM clock 下降沿更新数据）；
- *   - IO28 模块外部上拉用于开机识别（10 kΩ 级），由 module_manager 临时
- *     内部下拉读取高电平判定。
+ *   - IO28 是扬声器 BCLK，同时模块侧 10 kΩ 上拉用于开机识别；由
+ *     module_manager 临时内部下拉读取高电平判定为组合模块。
  *
  * 乐鑫 ESP-IDF v5.5.4 的 PDM RX 示例（peripherals/i2s/i2s_basic/i2s_pdm）
  * 说明非 ESP32-S3 芯片的 PDM 麦克风正是 SELECT 下拉、CLK/DATA 接对应引脚，
@@ -19,8 +19,9 @@
  * 本驱动按 16 kHz 单声道 16-bit PCM 配置，硬件 PDM 时钟为 1.024 MHz。
  *
  * 资源说明：I2S PDM RX 硬件只能注册在 I2S_NUM_0（ESP-IDF 驱动限制），
- * 因此插入麦克风模块时 audio_output 的播放 TX 会固定使用 I2S_NUM_1，
- * 预先让出 I2S0。PDM RX 通道在首次 microphone_module_start() 时懒创建，
+ * 因此组合模块检测成功后 audio_output 的播放 TX 会固定使用 I2S_NUM_1，
+ * 预先让出 I2S0；MAX98357A 播放（I2S1）与 PDM 录音（I2S0）可在不同控制器
+ * 上同时工作。PDM RX 通道在首次 microphone_module_start() 时懒创建，
  * 开机识别阶段不分配内部 DMA；stop() 会释放通道和 DMA。
  */
 #ifndef MICROPHONE_MODULE_H
