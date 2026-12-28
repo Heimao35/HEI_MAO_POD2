@@ -176,6 +176,12 @@ enum {
 #define LINK_REG_FLAGS          3
 #define LINK_REG_PCM_CREDIT     4
 #define LINK_REG_AUDIO_RATE     5
+/* Optional U4 online heap diagnostics (1 KiB units, saturated at 255).
+ * Written by newer U4 firmware roughly once per second; old firmware leaves
+ * them at 0 so the host treats all-zero as unavailable. Read-only for P4. */
+#define LINK_REG_U4_HEAP_FREE_KB    6
+#define LINK_REG_U4_HEAP_MIN_KB     7
+#define LINK_REG_U4_HEAP_LARGEST_KB 8
 
 #define LINK_FLAG_HOST_PRESENT  0x01
 #define LINK_FLAG_TEST_TONE     0x02

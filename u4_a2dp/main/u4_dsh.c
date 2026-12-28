@@ -474,8 +474,13 @@ static void dsh_task(void *arg)
     (void)arg;
     int64_t last_log_us = 0;
     int64_t last_heap_log_us = 0;
+    int64_t last_heap_reg_us = 0;
     for (;;) {
         int64_t now = esp_timer_get_time();
+        if (now - last_heap_reg_us >= 1000000LL) {
+            last_heap_reg_us = now;
+            link_update_heap_diag();
+        }
         service_cmds();
         service_pending_tx(now);
 

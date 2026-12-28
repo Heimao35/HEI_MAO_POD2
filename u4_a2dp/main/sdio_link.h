@@ -69,6 +69,11 @@ void link_send_dsh_error(uint8_t code);
 /* Update the negotiated SBC sample rate; resets the test-tone phase. */
 void link_set_audio_rate(uint32_t rate);
 
+/* Publish current/minimum free heap and largest free block (1 KiB units) into
+ * the optional diagnostic registers; call periodically so the P4 can log U4
+ * memory health without a separate UART connection. */
+void link_update_heap_diag(void);
+
 #ifdef __cplusplus
 }
 #endif

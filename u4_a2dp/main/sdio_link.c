@@ -70,6 +70,24 @@ static uint32_t s_dropped_pcm;
 
 static void send_event(uint8_t code, const void *payload, size_t len);
 
+static uint8_t heap_kb_u8(size_t bytes)
+{
+    size_t kb = bytes / 1024U;
+    return kb > 255U ? 255U : (uint8_t)kb;
+}
+
+void link_update_heap_diag(void)
+{
+    if (!s_link_ready) return;
+    const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    sdio_slave_write_reg(LINK_REG_U4_HEAP_FREE_KB,
+                         heap_kb_u8(heap_caps_get_free_size(caps)));
+    sdio_slave_write_reg(LINK_REG_U4_HEAP_MIN_KB,
+                         heap_kb_u8(heap_caps_get_minimum_free_size(caps)));
+    sdio_slave_write_reg(LINK_REG_U4_HEAP_LARGEST_KB,
+                         heap_kb_u8(heap_caps_get_largest_free_block(caps)));
+}
+
 static void update_credit(void)
 {
     if (!s_link_ready) return;
@@ -578,6 +596,7 @@ void link_init(link_cmd_cb_t cmd_cb)
     sdio_slave_write_reg(LINK_REG_AUDIO_RATE, LINK_AUDIO_RATE_48K);
     sdio_slave_write_reg(LINK_REG_FLAGS, LINK_FLAG_TEST_TONE);
     update_credit();
+    link_update_heap_diag();
 
     if (xTaskCreate(link_recv_task, "u4_link_rx", LINK_TASK_STACK, NULL,
                     LINK_RECV_PRIO, NULL) != pdPASS ||

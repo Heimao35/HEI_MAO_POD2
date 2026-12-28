@@ -171,6 +171,7 @@ static int64_t s_connect_not_before_us;
 static int64_t s_connect_deadline_us;
 static int64_t s_last_hello_us;
 static int64_t s_last_reg_us;
+static int64_t s_last_u4_heap_us;
 static int64_t s_last_open_log_us;
 static int64_t s_u4_reset_us;
 static uint16_t s_tx_seq;
@@ -941,6 +942,7 @@ static esp_err_t link_open_inner(void)
     bt_stream_reset();
     s_last_hello_us = 0;
     s_last_reg_us = 0;
+    s_last_u4_heap_us = 0;
     s_proto_version = 0;
     s_fw_info_requested = false;
     s_wifi_cmd_sent = false;
@@ -1055,6 +1057,22 @@ static void poll_registers(int64_t now)
         }
     }
     s_reg_failures = 0;
+
+    /* U4 堆诊断每 5 秒读取一次（可选寄存器，旧 U4 固件全 0）。读取失败
+     * 不计入版本/链路失败计数，避免额外诊断拖垮正常链路判定。 */
+    if (now - s_last_u4_heap_us >= 5000000LL) {
+        s_last_u4_heap_us = now;
+        uint8_t free_kb = 0, min_kb = 0, largest_kb = 0;
+        if (bt_essl_read_reg(s_essl, LINK_REG_U4_HEAP_FREE_KB, &free_kb, 100) == ESP_OK &&
+            bt_essl_read_reg(s_essl, LINK_REG_U4_HEAP_MIN_KB, &min_kb, 100) == ESP_OK &&
+            bt_essl_read_reg(s_essl, LINK_REG_U4_HEAP_LARGEST_KB, &largest_kb, 100) == ESP_OK) {
+            if (free_kb || min_kb || largest_kb) {
+                ESP_LOGI(TAG, "U4 heap free=%uKB min=%uKB largest=%uKB",
+                         (unsigned)free_kb, (unsigned)min_kb,
+                         (unsigned)largest_kb);
+            }
+        }
+    }
 }
 
 /* ============================ 命令处理 ============================ */

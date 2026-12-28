@@ -43,3 +43,7 @@ CONFIG_LWIP_MAX_SOCKETS=8
 CONFIG_LWIP_MAX_ACTIVE_TCP=8
 CONFIG_LWIP_MAX_LISTENING_TCP=4
 CONFIG_LWIP_MAX_UDP_PCBS=8
+# DSH relay is stop-and-wait/backpressured and low bandwidth; 2*MSS TCP
+# buffers reduce U4 heap peak while a large transcript page is in flight.
+CONFIG_LWIP_TCP_WND_DEFAULT=2880
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=2880

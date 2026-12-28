@@ -197,6 +197,19 @@ static lv_obj_t *s_bubble_layer; /**< 气泡背景层（在行标签层下方）
 static lv_obj_t *s_bubble_bgs[DSH_BUBBLE_MAX_VISIBLE]; /**< 固定气泡背景对象 */
 static lv_obj_t *s_rows_layer; /**< 固定视口内裁剪的 17 行标签层 */
 static lv_obj_t *s_rows[DSH_VISIBLE_ROWS]; /**< 固定数量可见行标签 */
+/* 行标签文本签名：LV_LABEL_LONG_DOT 会在标签内部文本里写入“...”，
+ * lv_label_get_text() 返回的是被截断后的字符串，不能直接与原始行文本比较；
+ * 否则大量文本行每次 200ms 刷新都会误判为“变化”并反复 free/malloc 标签
+ * 文本、重新测量与重绘，在锁屏/解锁和大文本页面叠加时放大 PSRAM 抖动。
+ * 这里缓存原始文本哈希、长度、宽度与 recolor 状态，只有真实变化才更新。 */
+typedef struct {
+    uint64_t hash;
+    size_t len;
+    int32_t width;
+    bool recolor;
+    bool valid;
+} ui_row_sig_t;
+static ui_row_sig_t s_row_sig[DSH_VISIBLE_ROWS];
 static lv_obj_t *s_loading_label; /**< 滚动区内“正在加载...”占位（无页面时） */
 static lv_obj_t *s_new_hint;      /**< 滚动区内“有新内容”浮层徽标 */
 static lv_timer_t *s_tick_timer;  /**< running 行 200ms 本地刷新 */
@@ -831,6 +844,16 @@ static bool get_line_view(size_t line, ui_line_view_t *out)
     return false;
 }
 
+static uint64_t row_text_hash(const char *text, size_t len)
+{
+    uint64_t h = UINT64_C(1469598103934665603);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint8_t)text[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
 static void refresh_visible_rows(void)
 {
     if (!s_list || !s_rows_layer) return;
@@ -856,6 +879,7 @@ static void refresh_visible_rows(void)
         if (!have || !view.text) {
             if (!lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN))
                 lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
+            s_row_sig[i].valid = false;
             continue;
         }
         if (view.has_bubble) {
@@ -879,7 +903,21 @@ static void refresh_visible_rows(void)
             lv_obj_set_width(row, view.width);
         if (lv_label_get_recolor(row) != view.recolor)
             lv_label_set_recolor(row, view.recolor);
-        set_label_if_changed(row, view.text);
+        size_t text_len = strlen(view.text);
+        uint64_t text_hash = row_text_hash(view.text, text_len);
+        ui_row_sig_t *sig = &s_row_sig[i];
+        bool text_changed = !sig->valid || sig->len != text_len ||
+                            sig->hash != text_hash ||
+                            sig->width != view.width ||
+                            sig->recolor != view.recolor;
+        if (text_changed) {
+            lv_label_set_text(row, view.text);
+            sig->hash = text_hash;
+            sig->len = text_len;
+            sig->width = view.width;
+            sig->recolor = view.recolor;
+            sig->valid = true;
+        }
         lv_obj_set_style_text_color(row, view.color, 0);
         lv_obj_set_pos(row, view.x, (int32_t)i * DSH_ROW_PITCH - frac);
         if (lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN))
