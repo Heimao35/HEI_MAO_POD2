@@ -11,10 +11,15 @@ static ssize_t checked_audio_read(int fd,void *buf,size_t bytes);
  * only, so BT is never connected and the PCM tap/reset are no-ops. */
 static bool bt_connected_double;
 bool bt_audio_is_connected(void) { return bt_connected_double; }
-/* Speaker module is absent in the existing local-DAC regression; these doubles
- * keep the route selection path linkable and assert the default CS43131 route. */
-bool speaker_module_is_present(void) { return false; }
-esp_err_t speaker_module_set_enabled(bool enable) { (void)enable; return ESP_OK; }
+/* Speaker module is absent in the existing local-DAC regression; the route
+ * switch test near the end flips speaker_present and checks GPIO teardown. */
+static bool speaker_present;
+static bool speaker_enabled_double;
+bool speaker_module_is_present(void) { return speaker_present; }
+esp_err_t speaker_module_set_enabled(bool enable)
+{
+    speaker_enabled_double=enable;return ESP_OK;
+}
 bool microphone_module_is_present(void) { return false; }
 size_t bt_stream_write(const void *pcm,size_t frames,unsigned bits,
                        unsigned channels,uint32_t rate)
@@ -105,6 +110,27 @@ esp_err_t gpio_config(const gpio_config_t *c) {assert(c->pin_bit_mask==1ULL<<53)
 esp_err_t gpio_isr_handler_add(gpio_num_t pin,void(*cb)(void*),void *arg) {(void)cb;(void)arg;assert(pin==53);return ESP_OK;}
 esp_err_t gpio_isr_handler_remove(gpio_num_t p) {(void)p;return ESP_OK;}
 int gpio_get_level(gpio_num_t pin) {assert(pin==53);return 0;}
+/* I2S 路由切换时旧引脚的矩阵断开/复位记录，供末尾的路由回归断言。 */
+static uint64_t pin_reset_mask,pin_detach_mask;
+static uint64_t pin_pull_clear_mask;
+esp_err_t gpio_reset_pin(gpio_num_t pin)
+{
+    assert(pin>=0 && pin<64);pin_reset_mask|=1ULL<<pin;return ESP_OK;
+}
+esp_err_t gpio_pullup_dis(gpio_num_t pin)
+{
+    assert(pin>=0 && pin<64);pin_pull_clear_mask|=1ULL<<pin;return ESP_OK;
+}
+esp_err_t gpio_pulldown_dis(gpio_num_t pin)
+{
+    assert(pin>=0 && pin<64);pin_pull_clear_mask|=1ULL<<pin;return ESP_OK;
+}
+void esp_rom_gpio_connect_out_signal(uint32_t pin,uint32_t signal_idx,
+                                     bool out_inv,bool oen_inv)
+{
+    assert(pin<64 && signal_idx==SIG_GPIO_OUT_IDX && !out_inv && !oen_inv);
+    pin_detach_mask|=1ULL<<pin;
+}
 bool lvgl_port_lock(uint32_t wait) {(void)wait;assert(!sd_locked && !ui_locked);if(ui_lock_unavailable)return false;ui_locked=true;return true;}
 void lvgl_port_unlock(void) {assert(ui_locked);ui_locked=false;}
 ui_device_state_t *ui_get_device_state(void) {assert(ui_locked);return &device_state;}
@@ -163,8 +189,26 @@ esp_err_t i2s_channel_init_std_mode(i2s_chan_handle_t tx,const i2s_std_config_t 
  ++configures;return ESP_OK;}
 esp_err_t i2s_channel_reconfig_std_clock(i2s_chan_handle_t tx,const i2s_std_clk_config_t *c)
 {assert(tx && c && !tx_enabled);last_rate=c->sample_rate_hz;++clock_reconfigs;return ESP_OK;}
+static unsigned route_gpio_reconfigs;
+static int route_last_speaker;
 esp_err_t i2s_channel_reconfig_std_gpio(i2s_chan_handle_t tx,const i2s_std_gpio_config_t *c)
-{assert(tx && c && !tx_enabled);return ESP_OK;}
+{
+    assert(tx && c && !tx_enabled && c->din==I2S_GPIO_UNUSED);
+    if(c->bclk==SPEAKER_MODULE_I2S_BCLK_GPIO) {
+        assert(c->mclk==I2S_GPIO_UNUSED &&
+               c->ws==SPEAKER_MODULE_I2S_LRCLK_GPIO &&
+               c->dout==SPEAKER_MODULE_I2S_DOUT_GPIO);
+        route_last_speaker=1;
+    } else {
+        assert(c->mclk==AUDIO_I2S_MCLK_GPIO &&
+               c->bclk==AUDIO_I2S_BCLK_GPIO &&
+               c->ws==AUDIO_I2S_WS_GPIO &&
+               c->dout==AUDIO_I2S_DOUT_GPIO);
+        route_last_speaker=0;
+    }
+    ++route_gpio_reconfigs;
+    return ESP_OK;
+}
 esp_err_t i2s_channel_preload_data(i2s_chan_handle_t tx,const void *src,size_t size,size_t *loaded)
 {
     assert(tx && !tx_enabled && src && size==AUDIO_DMA_FRAMES*8 && loaded);
@@ -581,5 +625,41 @@ int main(void)
     bt_connected_double=false;
     assert(dac_volume()==user_volume);
     puts("PASS Bluetooth connection mutes the local DAC and restores user volume on disconnect");
+    /* 扬声器/耳机路由切换：IDF 的 i2s_channel_reconfig_std_gpio() 不会断开
+     * 旧引脚的 GPIO 矩阵输出，切到耳机后 IO27/28/29 若仍输出 I2S 信号，
+     * MAX98357A 会与耳机同时出声。断言切换时旧路由引脚被复位并显式断开，
+     * 新路由引脚在重配前清除上下拉，反向切换也同样处理。 */
+    assert(s_tx && !s_tx_on && !s_route_speaker);
+    speaker_present=true;hp_present=false;
+    const uint64_t dac_mask=(1ULL<<AUDIO_I2S_MCLK_GPIO)|(1ULL<<AUDIO_I2S_BCLK_GPIO)|
+                            (1ULL<<AUDIO_I2S_WS_GPIO)|(1ULL<<AUDIO_I2S_DOUT_GPIO);
+    const uint64_t spk_mask=(1ULL<<SPEAKER_MODULE_I2S_DOUT_GPIO)|
+                            (1ULL<<SPEAKER_MODULE_I2S_BCLK_GPIO)|
+                            (1ULL<<SPEAKER_MODULE_I2S_LRCLK_GPIO);
+    pin_reset_mask=pin_detach_mask=pin_pull_clear_mask=0;
+    unsigned rcfg_before=route_gpio_reconfigs;
+    assert(i2s_select_route(true)==ESP_OK);
+    assert(s_route_speaker && route_last_speaker==1 &&
+           route_gpio_reconfigs==rcfg_before+1);
+    assert((pin_pull_clear_mask&spk_mask)==spk_mask);
+    assert((pin_reset_mask&dac_mask)==dac_mask &&
+           (pin_detach_mask&dac_mask)==dac_mask);
+    assert((pin_reset_mask&spk_mask)==0 && (pin_detach_mask&spk_mask)==0);
+    assert(speaker_enabled_double==false);
+    pin_reset_mask=pin_detach_mask=pin_pull_clear_mask=0;
+    hp_present=true;
+    assert(i2s_select_route(false)==ESP_OK);
+    assert(!s_route_speaker && route_last_speaker==0 &&
+           route_gpio_reconfigs==rcfg_before+2);
+    assert((pin_pull_clear_mask&dac_mask)==dac_mask);
+    assert((pin_reset_mask&spk_mask)==spk_mask &&
+           (pin_detach_mask&spk_mask)==spk_mask);
+    assert((pin_reset_mask&dac_mask)==0 && (pin_detach_mask&dac_mask)==0);
+    /* Same-route request remains a no-op and never touches pins. */
+    pin_reset_mask=pin_detach_mask=pin_pull_clear_mask=0;
+    assert(i2s_select_route(false)==ESP_OK &&
+           route_gpio_reconfigs==rcfg_before+2 &&
+           pin_reset_mask==0 && pin_detach_mask==0 && pin_pull_clear_mask==0);
+    puts("PASS speaker/headphone route switch detaches old I2S pins and clears pulls on new pins");
     return 0;
 }

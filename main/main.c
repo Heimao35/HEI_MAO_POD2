@@ -475,18 +475,19 @@ void app_main(void)
     if (pmic_ret != ESP_OK) ESP_LOGE(TAG, "PMIC monitor init failed: %s", esp_err_to_name(pmic_ret));
 
     /* 扩展模块插座（IO27~IO31）开机只识别一次，运行中不再热插拔轮询。
-     * module_manager 先判断 IO31 扬声器上拉、再判断 IO28 麦克风上拉，最后
-     * 判断 IO28 摄像头下拉，并分发到 speaker_module_init()、
-     * microphone_module_init() 或 camera_module_init()；模块物理上不可能
-     * 同时插入，因此不会出现摄像头/扬声器/麦克风同时占用引脚的情况。
-     * 麦克风模块当前只完成识别和 PDM RX 驱动，不发布 UI 入口或录音功能。 */
+     * 当前音频模块是 MAX98357A + SPK0838HT4H-1 组合模块：module_manager
+     * 先判断 IO28(BCLK) 组合模块上拉，初始化 speaker_module 与
+     * microphone_module；否则判断 IO28 摄像头下拉并初始化 camera_module。
+     * 组合模块的 IO30/IO31 留给 PDM DATA/CLK，SD_MODE 固定常使能；
+     * 摄像头模块仍与其他模块互斥，不会出现同时占用引脚的情况。 */
     esp_err_t module_ret = module_manager_init();
     if (module_ret != ESP_OK)
         ESP_LOGW(TAG, "Expansion module init failed: %s", esp_err_to_name(module_ret));
     const module_type_t module_type = module_manager_get_type();
     const bool camera_present = module_type == MODULE_TYPE_CAMERA_OV5647 &&
                                 camera_module_is_present();
-    const bool speaker_present = module_type == MODULE_TYPE_SPEAKER_MAX98357;
+    const bool speaker_present =
+        module_type == MODULE_TYPE_SPEAKER_MIC_COMBINED;
     /* 拍照入口仍只在 OV5647 初始化成功时出现；无模块/扬声器模块都隐藏。 */
     ui_manager_set_camera_available(camera_present);
     /* 状态栏扬声器图标：与摄像头入口相同，在模块识别完成后再发布。

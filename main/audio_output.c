@@ -10,6 +10,8 @@
 #include "pmic_axp2101.h"
 #include "driver/i2s_std.h"
 #include "driver/gpio.h"
+#include "esp_rom_gpio.h"
+#include "soc/gpio_sig_map.h"
 #include "esp_audio_simple_dec.h"
 #include "audio_mp3.h"
 #include "bt_audio.h"
@@ -83,6 +85,9 @@ static size_t s_read_size;
  * GPIO46 在板上飞线经电平转换接 DAC XTI；DAC 侧有源晶振已移除。
  * 该 MCLK 必须按采样率输出 22.5792/24.576MHz，不能输出 P4 BCLK 的任意值。 */
 #define AUDIO_I2S_MCLK_GPIO 46
+#define AUDIO_I2S_BCLK_GPIO 51
+#define AUDIO_I2S_WS_GPIO   50
+#define AUDIO_I2S_DOUT_GPIO 49
 static size_t s_output_capacity;
 static FILE *s_file; /* 仅在SD锁内访问，包括卸载回调；不将指针交给UI。 */
 static uint64_t s_file_size,s_file_offset,s_sent_total;
@@ -108,9 +113,10 @@ static bool s_have_retry,s_hp_dirty,s_hp;
  *   无 MCLK）还是 CS43131（GPIO46/51/50/49）；两者互斥，复用同一个
  *   I2S TX channel/DMA，不增加内部 DMA 占用。
  * - s_applied_key 缓存已写入硬件的音量状态（bit8=蓝牙连接），避免每轮
- *   重复写 CS43131 I2C/切换 SD_MODE；路由或 TX 启停时置 UINT32_MAX
+ *   重复写 CS43131 I2C/刷新扬声器增益；路由或 TX 启停时置 UINT32_MAX
  *   强制重新应用。
- * - s_speaker_enabled 缓存 SD_MODE 电平，避免重复 GPIO 写/日志。 */
+ * - s_speaker_enabled 缓存扬声器逻辑使能状态；组合模块 SD_MODE 硬件固定
+ *   常使能，静音由 PCM 数字增益和停止 I2S 时钟完成，不再写 GPIO。 */
 static bool s_route_speaker,s_speaker_enabled;
 static unsigned s_applied_key=UINT32_MAX;
 /* 视频 PCM 模式：共用同一 I2S/DAC/ring，但生产者是视频 worker。
@@ -162,8 +168,8 @@ static uint16_t volume_to_q15(unsigned volume)
     if(volume>100U)volume=100U;
     return (uint16_t)((volume*32768U+50U)/100U);
 }
-/* 控制 MAX98357A SD_MODE；只有状态变化时才写 GPIO。失败时不更新缓存，
- * 下一次音量刷新/worker 循环会重试。 */
+/* 更新 MAX98357A 逻辑使能状态；组合模块 SD_MODE 固定 634 kΩ 常使能，
+ * speaker_module_set_enabled() 不再驱动 GPIO。失败时不更新缓存。 */
 static esp_err_t speaker_amp_set(bool enable)
 {
     if(!speaker_module_is_present())return ESP_OK;
@@ -176,8 +182,8 @@ static esp_err_t speaker_amp_set(bool enable)
 /* 把当前用户音量/静音和蓝牙状态应用到当前本地输出后端。
  * - CS43131：保持现有硬件数字衰减行为；蓝牙连接时传 0 静音。
  * - MAX98357A：芯片无音量寄存器，用 audio_pcm Q15 数字增益控制响度；
- *   蓝牙连接时 gain=0 且拉低 SD_MODE 彻底关闭功放（蓝牙优先级最高），
- *   断开后自动恢复用户音量与 SD_MODE。
+ *   蓝牙连接时 gain=0 静音（组合模块 SD_MODE 硬件常使能，无软件关断脚），
+ *   断开后自动恢复用户音量；停止/切换路由时停止 BCLK 由芯片自动 standby。
  * 返回非 ESP_OK 时调用方按现有播放失败/视频重试策略处理。 */
 static esp_err_t local_volume_apply(void)
 {
@@ -376,7 +382,8 @@ static void stop_tx(void)
     s_applied_key=UINT32_MAX; /* 下次启动必须重新应用音量/SD_MODE */
     if(s_tx_on) {
         if(s_route_speaker) {
-            /* 扬声器路由：先让 DMA 只补静音并关断 MAX98357A，再停 I2S；
+            /* 扬声器路由：先把数字增益清零再停 I2S；组合模块 SD_MODE
+             * 固定常使能，停止 BCLK 后 MAX98357A 自动进入 standby。
              * 不调用 cs43131_stop()（DAC 当前并未 prepare/start，调用会
              * 误改 CS43131 状态）。 */
             audio_pcm_set_gain(&s_pcm,0);
@@ -699,7 +706,9 @@ static esp_err_t create_tx(uint32_t sample_rate)
     i2s_std_config_t std={
         .clk_cfg=I2S_STD_CLK_DEFAULT_CONFIG(sample_rate),
         .slot_cfg=I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT,I2S_SLOT_MODE_STEREO),
-        .gpio_cfg={.mclk=AUDIO_I2S_MCLK_GPIO,.bclk=51,.ws=50,.dout=49,.din=I2S_GPIO_UNUSED},
+        .gpio_cfg={.mclk=AUDIO_I2S_MCLK_GPIO,.bclk=AUDIO_I2S_BCLK_GPIO,
+                   .ws=AUDIO_I2S_WS_GPIO,.dout=AUDIO_I2S_DOUT_GPIO,
+                   .din=I2S_GPIO_UNUSED},
     };
     std.clk_cfg.mclk_multiple=i2s_mclk_multiple_for_rate(sample_rate);
     ret=i2s_channel_init_std_mode(s_tx,&std);
@@ -780,6 +789,59 @@ static esp_err_t clear_dma(void)
     s_dma_primed=true;
     return ESP_OK;
 }
+/* 返回某条本地路由占用的 I2S GPIO 列表（speaker=true 为 MAX98357A 的
+ * IO27/28/29，false 为 CS43131 的 GPIO46/51/50/49）。 */
+static const gpio_num_t *route_gpio_list(bool speaker,size_t *count)
+{
+    static const gpio_num_t speaker_pins[]={
+        (gpio_num_t)SPEAKER_MODULE_I2S_DOUT_GPIO,
+        (gpio_num_t)SPEAKER_MODULE_I2S_BCLK_GPIO,
+        (gpio_num_t)SPEAKER_MODULE_I2S_LRCLK_GPIO,
+    };
+    static const gpio_num_t dac_pins[]={
+        (gpio_num_t)AUDIO_I2S_MCLK_GPIO,
+        (gpio_num_t)AUDIO_I2S_BCLK_GPIO,
+        (gpio_num_t)AUDIO_I2S_WS_GPIO,
+        (gpio_num_t)AUDIO_I2S_DOUT_GPIO,
+    };
+    if(speaker) {
+        *count=sizeof(speaker_pins)/sizeof(speaker_pins[0]);
+        return speaker_pins;
+    }
+    *count=sizeof(dac_pins)/sizeof(dac_pins[0]);
+    return dac_pins;
+}
+/* 新路由引脚在交给 I2S 驱动前清除内部上下拉：上一轮路由释放时
+ * gpio_reset_pin() 会遗留内部上拉，若不清除，I2S 推挽输出低电平时
+ * 会通过上拉持续耗电，也影响边沿。 */
+static void prepare_i2s_route_gpios(bool speaker)
+{
+    size_t count=0;
+    const gpio_num_t *pins=route_gpio_list(speaker,&count);
+    for(size_t i=0;i<count;++i) {
+        (void)gpio_pullup_dis(pins[i]);
+        (void)gpio_pulldown_dis(pins[i]);
+    }
+}
+/* ESP-IDF 5.5.4 的 i2s_channel_reconfig_std_gpio() 只通过 esp_gpio_revoke()
+ * 归还旧引脚的占用标记，不会清除旧引脚的 GPIO 矩阵输出选择，也不会关闭
+ * 输出驱动。若切换路由后只绑定新引脚，旧引脚仍会继续输出同一个 I2S 信号：
+ * 从 MAX98357A 切到耳机时，IO27/28/29 仍以 CS43131 路由的 BCLK/WS/DOUT
+ * 驱动功放，表现为扬声器与耳机同时出声，且扬声器拿到的是不受 CS43131
+ * 音量控制的 PCM；反向切换时 GPIO46/51/50/49 也会残留 MCLK/数据。
+ * 这里在重配成功后显式断开旧路由引脚：先把输出矩阵切到简单 GPIO 断开
+ * 外设信号，再用 gpio_reset_pin() 关闭输出驱动、选择 GPIO 功能并释放
+ * 占用位（内部上拉保留为静态高，避免输入浮空）。此时 I2S 尚未 enable，
+ * MAX98357A 没有 BCLK 自动进入 standby，CS43131 也不再收到时钟/数据。 */
+static void release_i2s_route_gpios(bool old_speaker)
+{
+    size_t count=0;
+    const gpio_num_t *pins=route_gpio_list(old_speaker,&count);
+    for(size_t i=0;i<count;++i) {
+        esp_rom_gpio_connect_out_signal((uint32_t)pins[i],SIG_GPIO_OUT_IDX,false,false);
+        (void)gpio_reset_pin(pins[i]);
+    }
+}
 /* 切换 s_tx 的 GPIO 路由（仅在通道 READY/未 enable 时调用，即已 disable）。
  * 两种本地输出复用同一 TX channel 和 DMA，不新增内部 DMA 分配；CS43131
  * 路径需要 GPIO46 输出 MCLK，MAX98357A 路径不需要 MCLK。 */
@@ -795,25 +857,28 @@ static esp_err_t i2s_select_route(bool speaker)
         gpio.ws=(gpio_num_t)SPEAKER_MODULE_I2S_LRCLK_GPIO;
         gpio.dout=(gpio_num_t)SPEAKER_MODULE_I2S_DOUT_GPIO;
         gpio.din=I2S_GPIO_UNUSED;
-        /* 切到扬声器前确保功放已关断（上层在 stop_tx 已关）；保持关闭直到
-         * 新路由的 DMA 静音预载完成、local_volume_apply() 拉高 SD_MODE。 */
+        /* 切到扬声器前先保持数字增益 0，直到新路由的 DMA 静音预载完成、
+         * local_volume_apply() 再应用用户音量；组合模块无 SD_MODE GPIO。 */
         (void)speaker_amp_set(false);
         audio_pcm_set_gain(&s_pcm,0);
     } else {
         gpio.mclk=AUDIO_I2S_MCLK_GPIO;
-        gpio.bclk=51;
-        gpio.ws=50;
-        gpio.dout=49;
+        gpio.bclk=AUDIO_I2S_BCLK_GPIO;
+        gpio.ws=AUDIO_I2S_WS_GPIO;
+        gpio.dout=AUDIO_I2S_DOUT_GPIO;
         gpio.din=I2S_GPIO_UNUSED;
         (void)speaker_amp_set(false);
         audio_pcm_set_gain(&s_pcm,32768U);
     }
+    prepare_i2s_route_gpios(speaker);
+    const bool old_speaker=s_route_speaker;
     esp_err_t ret=i2s_channel_reconfig_std_gpio(s_tx,&gpio);
     if(ret!=ESP_OK) {
         ESP_LOGE(TAG,"I2S GPIO route -> %s failed: %s",
                  speaker?"MAX98357A":"CS43131",esp_err_to_name(ret));
         return ret;
     }
+    release_i2s_route_gpios(old_speaker);
     s_route_speaker=speaker;
     s_applied_key=UINT32_MAX;
     ESP_LOGI(TAG,"I2S route -> %s",speaker?
@@ -824,8 +889,9 @@ static esp_err_t i2s_select_route(bool speaker)
 /* 启动本地 TX（音乐/视频/USB声卡共用）：
  * 1) 按当前耳机/扬声器模块状态选择路由并切换 GPIO（通道此时已 disable）；
  * 2) 预载 8 块静音 DMA、enable I2S；
- * 3) CS43131：先让 I2S 输出 MCLK 再 prepare/start_hp；MAX98357A：只需
- *    SD_MODE 与数字增益，由调用方在确认启动有效后 local_volume_apply()。
+ * 3) CS43131：先让 I2S 输出 MCLK 再 prepare/start_hp；MAX98357A：组合模块
+ *    SD_MODE 固定常使能，只需数字增益，由调用方在确认启动有效后
+ *    local_volume_apply()。
  * 成功时 s_tx_on=true，*speaker_out 标记本次路由；调用方负责 feed/音量。 */
 static esp_err_t local_output_start(uint32_t rate,bool *speaker_out)
 {
