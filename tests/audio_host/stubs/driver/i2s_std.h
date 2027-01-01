@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 typedef void *i2s_chan_handle_t;
+typedef int i2s_port_t;
 typedef struct {void *dma_buf;size_t size;} i2s_event_data_t;
 typedef struct {bool(*on_sent)(i2s_chan_handle_t,i2s_event_data_t*,void*);} i2s_event_callbacks_t;
 typedef int i2s_mclk_multiple_t;
