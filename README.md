@@ -7,10 +7,11 @@ Hei Mao Pod 是一台基于 **ESP32-P4** 的 460×460 便携多媒体播放器�
 - P4 主固件（`main/`）
 - ESP32-U4WDH 蓝牙/Wi-Fi 协处理器固件（`u4_a2dp/`）
 - DSH 设备桥接插件（`dsh-device-bridge/`）
+- DSH 本地语音识别 sidecar 源码（`dsh-whisper/`，不含 Python 虚拟环境和模型权重）
 - Windows 媒体转换工具（`HEI_MAO_POD_TOOL/`）
 - 媒体索引脚本和主机测试
 
-**不包含** PCB、原理图、外壳、物料清单、认证文件；硬件复刻请按本文的引脚和注意事项自行设计。DSH 语音识别使用的本地 faster-whisper 服务也不在仓库内，需要自行在电脑上部署。
+**不包含** PCB、原理图、外壳、物料清单、认证文件；硬件复刻请按本文的引脚和注意事项自行设计。DSH 本地语音服务需按第 7.2 节在电脑上额外部署。
 
 > **音频扩展模块说明**
 >
@@ -32,7 +33,7 @@ Hei Mao Pod 是一台基于 **ESP32-P4** 的 460×460 便携多媒体播放器�
 - **Wi-Fi**：U4 提供 2.4 GHz Wi-Fi STA；设置页可扫描配网、保存最近一个网络并自动重连。
 - **USB 声卡**：P4 原生 USB 高 speed（HS）UAC2，固定 96 kHz / 24-bit 立体声，无麦克风。
 - **DSH 监控**：在电脑 DSH 上查看/操作根会话的步骤、审批和选项问答，支持设备端停止和任务结束提醒。
-- **语音输入**：配合组合音频模块和电脑本地 faster-whisper 服务，把语音识别文字发送给 DSH 会话。
+- **语音输入**：配合组合音频模块和电脑本地 faster-whisper sidecar，识别文字经用户确认后发送给 DSH 会话。
 - **OTA**：从 SD 卡更新 P4/U4 应用固件。
 
 ---
@@ -211,7 +212,7 @@ python scripts\mjpeg_index.py "完整路径\名称_24fps.mjpeg"
 
 ### 4.5 语音输入（DSH 监控）
 
-需要组合音频模块（麦克风）和电脑上运行的本地 faster-whisper sidecar（部署见第 7.2 节）：
+需要组合音频模块（麦克风）和电脑上部署好的本地 faster-whisper sidecar；sidecar 由插件在首次识别时按需启动（见第 7.2 节）：
 
 1. 设备已连接电脑且 DSH 会话空闲时，右侧圆形按钮显示话筒图标；点击进入语音模式。
 2. 按住下方话筒键说话，松开后自动上传识别；再次按住可继续识别，文字会**追加**到已有草稿后面；支持退格、发送和光标编辑。
@@ -321,24 +322,91 @@ Flash voltage (VDD_SDIO) set to 3.3V by efuse
 
 ### 7.2 本地 faster-whisper sidecar
 
-仓库**不包含**语音识别服务实现；需要在运行 DSH 插件的电脑上部署一个本地 sidecar。推荐环境：
+语音输入由电脑本机识别（sidecar 监听 `127.0.0.1:9000`），音频不会上传外网。仓库在 [`dsh-whisper/`](dsh-whisper/) 提供服务端脚本和 `requirements.txt`；模型权重和 Python 虚拟环境需在本地准备。未配置 sidecar 时，DSH 监控、审批等功能仍可正常使用。
 
-- Python 3.11 虚拟环境，安装 `faster-whisper`（含 `CTranslate2`、`onnxruntime`）、`FastAPI`、`uvicorn`、`python-multipart`；
-- NVIDIA GPU + CUDA/cuDNN 运行库（CUDA float16 较快；CPU 用 `int8` 也可，但会明显变慢）；本地 `large-v3-turbo` 模型约 1.6 GB；
-- 服务只监听回环 `127.0.0.1:9000`，需要提供两个 HTTP 接口：
-  - `GET /health`：返回包含 `"status": "ok"` 的 JSON；
-  - `POST /v1/audio/transcriptions`：接收 multipart/form-data，字段 `file`（16 kHz 单声道 μ-law WAV）、`language`（插件传 `zh`）、`response_format`（`json`），返回 `{"text":"识别出的文字"}`；空语音返回空字符串；
-- 建议的识别配置（参考部署默认）：开启 Silero VAD（`vad_filter=True`）过滤静音，避免空录音产生“字幕志愿者/感谢观看”等 Whisper 幻觉；设置简体中文标点 `initial_prompt`（例如“请使用简体中文并正确添加逗号、句号等标点符号”），可改善标点但不保证所有短句都有标点；
-- 在 sidecar 目录放置 `start-whisper.ps1`（启动服务并等待 `/health` 就绪后退出 0）和 `stop-whisper.ps1`（停止服务）；插件在第一次语音输入时会尝试按需启动它，退出时只停止自己启动的实例，不会开机自启，也不会杀掉手动启动的实例；
-- 用插件环境变量 `DSH_DEVICE_BRIDGE_WHISPER_DIR` 指向你的 sidecar 目录（不设置时使用开发机默认示例路径 `F:\PROJECT\HEI_MAO_POD_2\dsh-whisper`，复制项目后请改成自己的路径）；
-- 也可以不提供脚本，自己手动启动兼容服务并保持 `http://127.0.0.1:9000/health` 可访问；`start-whisper.ps1` / `stop-whisper.ps1` 的调用示例：
+#### 7.2.1 安装与模型
+
+需要 Windows 10/11 64 位和 Python 3.11 64 位；GPU 模式还需要 NVIDIA 显卡驱动。没有 NVIDIA GPU 可使用 CPU 模式（见下），但加载和识别明显更慢。模型约 1.6 GB，`venv` 约 2 GB，建议预留至少 6 GB 空间；默认模型在 CUDA float16 下约需 2.6 GB 显存，建议至少 4 GB 显存。
+
+1. 安装 [Python 3.11](https://www.python.org/downloads/windows/)（安装时勾选 **Add python.exe to PATH**）；GPU 模式再安装 [NVIDIA 显卡驱动](https://www.nvidia.cn/geforce/drivers/)。不需要单独安装完整 CUDA Toolkit。
+2. 准备 sidecar 目录并安装依赖。示例使用 `D:\HeiMaoPodWhisper`：
+
+   ```powershell
+   Copy-Item -Recurse "<仓库目录>\dsh-whisper" "D:\HeiMaoPodWhisper"
+   cd D:\HeiMaoPodWhisper
+   py -3.11 -m venv venv   # 没有 py 启动器时，改用 Python 3.11 的 python.exe 完整路径
+   venv\Scripts\python.exe -m pip install -r requirements.txt
+   ```
+
+   也可以直接使用仓库中的 `dsh-whisper/`，其 `.gitignore` 已忽略 `venv/`、`models/`、`logs/`、`tmp/` 和缓存目录。`requirements.txt` 固定了实测的 faster-whisper、CTranslate2、FastAPI 和 CUDA 运行库版本。虚拟环境绑定本机路径，不要跨机器复制。
+
+   没有 NVIDIA GPU 时，编辑 `start-whisper.ps1`，把 `WHISPER_DEVICE` 改为 `cpu`、`WHISPER_COMPUTE_TYPE` 改为 `int8`。
+
+3. 下载模型 `mobiuslabsgmbh/faster-whisper-large-v3-turbo` 的全部文件到 `D:\HeiMaoPodWhisper\models\faster-whisper-large-v3-turbo\`。目录中应包含 `model.bin`（约 1.6 GB）、`config.json`、`configuration.json`、`preprocessor_config.json`、`tokenizer.json`、`vocabulary.json`。
+
+   - ModelScope：<https://www.modelscope.cn/models/mobiuslabsgmbh/faster-whisper-large-v3-turbo>（国内推荐）。也可以安装 CLI 后下载：
+
+     ```powershell
+     venv\Scripts\python.exe -m pip install modelscope
+     venv\Scripts\modelscope.exe download --model mobiuslabsgmbh/faster-whisper-large-v3-turbo --local_dir D:\HeiMaoPodWhisper\models\faster-whisper-large-v3-turbo
+     ```
+   - Hugging Face：<https://huggingface.co/mobiuslabsgmbh/faster-whisper-large-v3-turbo/tree/main>；国内可用镜像 <https://hf-mirror.com/mobiuslabsgmbh/faster-whisper-large-v3-turbo/tree/main>。
+
+   模型目录不完整时 sidecar 会启动失败，不要只下载配置文件。让 faster-whisper 按模型名自动下载也可行，但首次启动依赖网络、耗时不可控，容易超过插件超时，不作为推荐方式。
+
+#### 7.2.2 接入 DSH 插件
+
+请显式设置 `DSH_DEVICE_BRIDGE_WHISPER_DIR` 指向实际 sidecar 目录，不要依赖插件内置默认值：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "<sidecar目录>\start-whisper.ps1"
-powershell -NoProfile -ExecutionPolicy Bypass -File "<sidecar目录>\stop-whisper.ps1"
+# 仅当前终端有效；需从该终端启动 DSH Desktop
+$env:DSH_DEVICE_BRIDGE_WHISPER_DIR = "D:\HeiMaoPodWhisper"
+
+# 或持久化到当前用户环境变量，重新启动 DSH Desktop 后生效
+setx DSH_DEVICE_BRIDGE_WHISPER_DIR "D:\HeiMaoPodWhisper"
 ```
 
-- 调试时先检查 `http://127.0.0.1:9000/health`；如果 sidecar 修改过配置或代码，必须先停止再启动。识别失败时设备会保留输入草稿并显示中文错误，不会把音频发送到外网。
+该目录必须包含 `start-whisper.ps1`、`stop-whisper.ps1`、`whisper_server.py`、`venv\` 和 `models\`。
+
+插件行为：
+
+- 插件加载时不启动 sidecar。收到完整语音并需要识别时才访问 `127.0.0.1:9000/health`；没有服务才调用 `start-whisper.ps1`。
+- 插件启动前已经存在且健康的手动实例会被复用，插件退出时不会停止它；插件只停止自己启动的 sidecar。没有 Windows 服务或开机自启；DSH 异常崩溃留下的 sidecar 可用 `stop-whisper.ps1` 手动停止。
+- 语音上传完成后，插件最多等待约 27 秒，设备端等待 30 秒。首次冷启动可能超时，加载完成后重试即可；也可以先手动运行一次 `start-whisper.ps1`。
+- 默认启用 CUDA float16、中文、Silero VAD 过滤静音和内置简体中文标点提示词；`start-whisper.ps1` 会写入模型、设备、精度、VAD 等默认环境变量，修改这些设置需要编辑脚本。`WHISPER_PROMPT` 可在启动前设置，设为 `off` 关闭提示词。
+- 设备上的识别结果需用户确认后才会作为 prompt 发给当前 DSH 会话。
+- sidecar 自己的 `logs\whisper-server.log` 会记录识别文本，按敏感数据保管；插件日志不输出完整识别文本。
+
+#### 7.2.3 手动验证
+
+```powershell
+# 后台启动并等待 /health 就绪
+powershell -NoProfile -ExecutionPolicy Bypass -File D:\HeiMaoPodWhisper\start-whisper.ps1 -WaitSeconds 90
+
+# 前台运行，便于查看加载或识别错误
+powershell -NoProfile -ExecutionPolicy Bypass -File D:\HeiMaoPodWhisper\start-whisper.ps1 -Foreground
+
+# 检查健康状态
+Invoke-RestMethod http://127.0.0.1:9000/health
+
+# 用任意 16 kHz 单声道 WAV 测试识别（设备实际发送的是 μ-law WAV）
+curl.exe -s -X POST "http://127.0.0.1:9000/v1/audio/transcriptions" `
+  -F "file=@D:\HeiMaoPodWhisper\test.wav;type=audio/wav" `
+  -F "language=zh" -F "response_format=json"
+
+# 停止
+powershell -NoProfile -ExecutionPolicy Bypass -File D:\HeiMaoPodWhisper\stop-whisper.ps1
+```
+
+#### 7.2.4 常见问题
+
+- **`/health` 打不开**：用 `-Foreground` 运行并查看 `logs\whisper-server.log`；确认路径正确、`venv\Scripts\python.exe` 可运行、9000 端口未被占用。
+- **CUDA/DLL 错误（`cublas64_12.dll`、`cudnn64_9.dll` 等）**：确认 NVIDIA 驱动和 `requirements.txt` 中的 CUDA wheel 已安装；临时可改用 CPU 模式验证。
+- **模型加载失败/`model.bin` 找不到**：确认模型目录直接包含 `model.bin`，文件未下载不完整；按 7.2.1 重新下载完整模型。
+- **设备提示语音识别超时**：多为首次冷启动；先手动运行 `start-whisper.ps1` 并等 `/health` 返回 `ok` 后再使用。CPU 模式更慢。
+- **设备提示“没有识别到语音”**：默认 Silero VAD 会过滤纯静音；确认麦克风模块、音量和说话距离。不要直接关闭 VAD，否则空录音可能重新产生“字幕志愿者/感谢观看”等幻觉。
+- **标点缺失或简繁混杂**：默认提示词已偏向简体中文和标点，但短句不保证；可通过 `WHISPER_PROMPT` 调整。
+- **插件退出后 sidecar 仍在运行**：多见于 DSH 异常崩溃；下次插件会把健康实例当作外部实例继续使用，需要时手动运行 `stop-whisper.ps1`。
 
 ---
 
@@ -369,7 +437,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<sidecar目录>\stop-whispe
 - 拍照仅支持 OV5647 单张拍照和点击对焦，不支持录像、变焦、闪光灯；扩展模块只能在开机识别，不能热插拔。
 - 旧独立扬声器/麦克风模块不再支持，需使用 MAX98357A + SPK0838 组合音频模块；组合模块只能在开机时识别，不支持热插拔。
 - DSH 大文本/发送步骤时锁屏再打开，仍偶发内存压力、Wi-Fi 断开或 SD 卡掉线的问题正在继续排查（已有一些缓解）。
-- 本地语音 sidecar 不包含在仓库内，需要自行准备 Python/GPU 环境和模型。
 - 本项目不是消费级认证成品；P4 MCLK 相噪/抖动、量产 EMC、176.4 kHz 等未完成正式测量。
 
 ### 9.2 常见问题
@@ -381,13 +448,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<sidecar目录>\stop-whispe
 - **蓝牙找不到/连上又断开**：确认 U4 已完整烧录当前固件，检查 CHIP_PU/SDIO 上拉；换一个音箱交叉验证是否是耳机自身 wear/multipoint 行为。
 - **Wi-Fi 搜索不到或连不上**：确认 U4 是支持 Wi-Fi 的固件且蓝牙已关闭；仅支持 2.4 GHz 开放/WPA/WPA2，不支持 WPA3-only、企业认证和 5 GHz；检查路由器 AP 隔离。
 - **DSH 连不上/不弹配对**：确认设备在 DSH 模式前台、亮屏未锁屏且 Wi-Fi 已获得 IP；确认电脑防火墙允许 UDP 47320/TCP 47321；配对请求需在 60 秒内于设备弹窗确认。
-- **语音识别失败/发送失败**：先检查 `http://127.0.0.1:9000/health`、sidecar 日志和模型路径；输入框会保留草稿并显示中文失败原因（无活动会话、任务运行中、审批挂起、超时等）。
+- **DSH 语音输入异常**：先检查 `http://127.0.0.1:9000/health` 和 sidecar 日志，详细排查见第 7.2.4 节。
 - **OTA 没有提示**：固件的 bin 文件名需正确且版本号必须严格高于当前版本；U4 更新前关闭蓝牙和 Wi-Fi；首次启用 OTA 或换工程名需先 USB 完整烧录。
 
 ---
 
 ## 10. 第三方组件与许可
 
-本项目使用/整合了 ESP-IDF、LVGL、`esp_audio_codec`、minimp3、`usb_device_uac`、`esp_serial_slave_link`、Bosch BMI270 SensorAPI、Source Han Sans/Montserrat 字体、Python/Tkinter 以及可选的 PyInstaller（仅打包）等第三方组件。本地语音识别使用 faster-whisper、CTranslate2、FastAPI/Uvicorn、NVIDIA CUDA 运行库和 Whisper 模型，均为可选外部部署，不包含在本仓库中。各组件和字体保留其原始许可证与版权声明；复制、分发或商业使用前请逐一核对对应目录中的 LICENSE/版权文件。PC 媒体转换工具不打包 FFmpeg，用户需自行安装并遵守所用 FFmpeg 构建的许可证。
+本项目使用/整合了 ESP-IDF、LVGL、`esp_audio_codec`、minimp3、`usb_device_uac`、`esp_serial_slave_link`、Bosch BMI270 SensorAPI、Source Han Sans/Montserrat 字体、Python/Tkinter 以及可选的 PyInstaller（仅打包）等第三方组件。本地语音识别 sidecar 源码位于 `dsh-whisper/`，使用 faster-whisper、CTranslate2、FastAPI/Uvicorn、NVIDIA CUDA 运行库和 Whisper 模型；模型权重与依赖运行库不随仓库分发。各组件和字体保留其原始许可证与版权声明；复制、分发或商业使用前请逐一核对对应目录中的 LICENSE/版权文件。PC 媒体转换工具不打包 FFmpeg，用户需自行安装并遵守所用 FFmpeg 构建的许可证。
 
 本仓库当前未附带统一的 P4/U4 项目许可证文件；对外发布前请由项目维护者补充明确的开源许可证。

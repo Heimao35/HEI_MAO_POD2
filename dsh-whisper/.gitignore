@@ -1,0 +1,10 @@
+# Local runtime/deployment data: keep the repository small.
+# Create these locally according to README section 7.2.
+venv/
+models/
+logs/
+tmp/
+hf-cache/
+cuda/
+__pycache__/
+*.pyc
