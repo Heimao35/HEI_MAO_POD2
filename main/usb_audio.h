@@ -9,8 +9,8 @@
  *   - 模式页面进入时调用 usb_audio_mode_enter()，worker 开始等待 VBUS；
  *   - 只有 PMIC 报告 VBUS good（有线插入）时才初始化/连接 TinyUSB；
  *   - 主机完成枚举（tud_ready()，即收到 SET_CONFIGURATION）才算“握手成功”，
- *     此时才暂停本地音乐、打开 PCM 会话、把充电电流降到 300mA；
- *   - 拔线或退出模式时关闭 PCM、恢复 800mA、软断开 USB。
+ *     此时才暂停本地音乐、打开 PCM 会话、把充电电流降到 100mA；
+ *   - 拔线或退出模式时关闭 PCM、恢复 500mA、软断开 USB。
  *
  * 所有函数只设置 RAM 状态/任务通知，不等待 I2C、USB 或音频；可在 LVGL
  * 锁内调用。真正的 TinyUSB/USB PHY 初始化和音频会话由独立 worker 完成。

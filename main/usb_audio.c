@@ -18,7 +18,7 @@
  * 3. 只有 VBUS 存在才初始化/连接 USB；只有 tud_ready()（主机完成枚举）
  *    才认为“握手成功”，之后才暂停本地音乐、降充电电流、打开 PCM 会话。
  *    充电器（D+/D- 未接或短接）不会完成枚举，因此不会被误判为主机。
- * 4. 退出模式或拔线：立即停止 PCM 会话、恢复 800mA、软断开 D+ 上拉。
+ * 4. 退出模式或拔线：立即停止 PCM 会话、恢复 500mA、软断开 D+ 上拉。
  */
 
 #include "usb_audio.h"
@@ -59,6 +59,10 @@ static const char *TAG = "usb_audio";
 #define USB_AUDIO_BITS          24U
 #define USB_AUDIO_CHANNELS      2U
 #define USB_AUDIO_FRAME_BYTES   (USB_AUDIO_CHANNELS * (USB_AUDIO_BITS / 8U))
+/* 声卡会话期间降低充电电流，给主机 USB 端口留出系统供电余量；退出/拔线
+ * 恢复 AXP2101 正常充电电流（500mA -> 100mA）。 */
+#define USB_AUDIO_CHARGE_SESSION_MA 100U
+#define USB_AUDIO_CHARGE_NORMAL_MA  500U
 /* 启动水位：96kHz/24bit 立体声约 576B/ms，16KiB≈28ms。比视频的
  * 63KiB 高水位低，降低声卡延迟。漂移修正也以该水位为目标。 */
 #define USB_AUDIO_START_BYTES   (16U * 1024U)
@@ -237,11 +241,12 @@ static bool start_session(void)
     s_slip_at = xTaskGetTickCount();
     s_last_cb_at = s_slip_at;
     atomic_store(&s_session, true);
-    /* 握手成功且音频链路就绪后，才把充电电流降到 300mA，避免主机
-     * USB2 端口（通常500mA）被 800mA 充电+系统负载拉垮。 */
-    pmic_axp2101_set_charge_current_ma(300);
-    ESP_LOGI(TAG, "USB audio session started: %uHz/%ubit/%uch, charge 300mA",
-             (unsigned)USB_AUDIO_RATE, (unsigned)USB_AUDIO_BITS, (unsigned)USB_AUDIO_CHANNELS);
+    /* 握手成功且音频链路就绪后，才把充电电流降到 100mA，避免主机
+     * USB2 端口（通常500mA）被充电+系统负载拉垮。 */
+    pmic_axp2101_set_charge_current_ma(USB_AUDIO_CHARGE_SESSION_MA);
+    ESP_LOGI(TAG, "USB audio session started: %uHz/%ubit/%uch, charge %umA",
+             (unsigned)USB_AUDIO_RATE, (unsigned)USB_AUDIO_BITS, (unsigned)USB_AUDIO_CHANNELS,
+             (unsigned)USB_AUDIO_CHARGE_SESSION_MA);
     return true;
 }
 
@@ -250,8 +255,9 @@ static void stop_session(void)
     const bool was_session = atomic_exchange(&s_session, false);
     close_pcm();
     if (was_session) {
-        pmic_axp2101_set_charge_current_ma(800);
-        ESP_LOGI(TAG, "USB audio session stopped; charge restored to 800mA");
+        pmic_axp2101_set_charge_current_ma(USB_AUDIO_CHARGE_NORMAL_MA);
+        ESP_LOGI(TAG, "USB audio session stopped; charge restored to %umA",
+                 (unsigned)USB_AUDIO_CHARGE_NORMAL_MA);
     }
     local_audio_restore();
 }
@@ -328,7 +334,7 @@ static void usb_audio_task(void *arg)
                     }
                 } else if (!ready && atomic_load(&s_session)) {
                     /* 拔线后VBUS可能因PMIC采样滞后仍为true；以USB状态为准
-                     * 立即停会话，避免主机消失后仍占着I2S/DAC和300mA。 */
+                     * 立即停会话，避免主机消失后仍占着I2S/DAC和100mA。 */
                     stop_session();
                 }
             }

@@ -80,9 +80,10 @@ esp_err_t i2c_master_transmit(i2c_master_dev_handle_t device, const uint8_t *wri
     uint8_t reg = write[0], value = write[1];
     if (reg == fail_write_reg) return ESP_ERR_TIMEOUT;
     if (reg == 0x62) {
-        /* 只允许改恒流充电电流字段 [4:0]=0b01110(800mA)；只读高位必须原样保留。 */
+        /* 只允许改恒流充电电流字段 [4:0]：0x0B=500mA(默认)，0x04=100mA(USB声卡)；
+         * 只读高位必须原样保留。 */
         ++charger_writes;
-        assert((value & 0x1F) == 0x0E);
+        assert((value & 0x1F) == 0x0B || (value & 0x1F) == 0x04);
         assert((value & (uint8_t)~0x1F) == (registers[reg] & (uint8_t)~0x1F));
         if (reg != ignored_write_reg) registers[reg] = value;
     } else if (reg == 0x85 || reg == 0x94 || reg == 0x80 || reg == 0x90) {
@@ -246,8 +247,8 @@ int main(void)
     assert(!memcmp(rail_write_order, expected_order, sizeof(expected_order)));
     assert(registers[0x85] == 0xE4 && registers[0x94] == 0xBC);
     assert(registers[0x80] == 0x6D && registers[0x90] == 0xAD);
-    /* 800mA 只写一次，只读高位保持；充电使能等其余充电寄存器不在写集合内。 */
-    assert((registers[0x62] & 0x1F) == 0x0E && (registers[0x62] & 0xE0) == 0xE0 && charger_writes == 1);
+    /* 500mA 只写一次，只读高位保持；充电使能等其余充电寄存器不在写集合内。 */
+    assert((registers[0x62] & 0x1F) == 0x0B && (registers[0x62] & 0xE0) == 0xE0 && charger_writes == 1);
     assert(registers[0x49] == 0);
     assert(!strcmp(lv_label_get_text(s_batt_pct), "68%"));
     assert(!lv_obj_has_flag(s_charge, LV_OBJ_FLAG_HIDDEN));
@@ -318,10 +319,30 @@ int main(void)
     assert(state->power_valid && state->battery_pct == 42 && state->charging);
     fail_write_reg = -1;
     assert(monitor_step() == ESP_OK && s_charger_configured);
-    assert((registers[0x62] & 0x1F) == 0x0E && (registers[0x62] & 0xE0) == 0xE0);
+    assert((registers[0x62] & 0x1F) == 0x0B && (registers[0x62] & 0xE0) == 0xE0);
     unsigned charger_before = charger_writes;
     assert(monitor_step() == ESP_OK && charger_writes == charger_before);
-    puts("PASS charge current retries independently, preserves battery state and is not rewritten once accepted");
+    /* USB 声卡模式请求 100mA -> 0x04；退出恢复 500mA -> 0x0B；失败保留请求重试。 */
+    assert(charge_code_for_ma(100) == 0x04 && charge_code_for_ma(500) == 0x0B);
+    assert(pmic_axp2101_set_charge_current_ma(100) == ESP_OK);
+    service_charge_request();
+    assert((registers[0x62] & 0x1F) == 0x04 && (registers[0x62] & 0xE0) == 0xE0 &&
+           charger_writes == charger_before + 1);
+    assert(pmic_axp2101_set_charge_current_ma(500) == ESP_OK);
+    service_charge_request();
+    assert((registers[0x62] & 0x1F) == 0x0B && (registers[0x62] & 0xE0) == 0xE0 &&
+           charger_writes == charger_before + 2);
+    fail_write_reg = 0x62;
+    assert(pmic_axp2101_set_charge_current_ma(100) == ESP_OK);
+    service_charge_request();
+    assert(atomic_load(&s_charge_req) != 0);
+    fail_write_reg = -1;
+    service_charge_request();
+    assert((registers[0x62] & 0x1F) == 0x04 && atomic_load(&s_charge_req) == 0);
+    assert(pmic_axp2101_set_charge_current_ma(500) == ESP_OK);
+    service_charge_request();
+    assert((registers[0x62] & 0x1F) == 0x0B);
+    puts("PASS charge current retries independently, preserves battery state, supports 100mA/500mA requests and is not rewritten once accepted");
 
     registers[0x49] |= 1U << 7;
     repeated_irq = true;

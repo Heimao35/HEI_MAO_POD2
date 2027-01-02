@@ -6,8 +6,10 @@
 /* Starts AXP2101 on I2C1 (SDA48/SCL47, address 0x34), IRQ10.
  * Call after UI creation, without holding the LVGL lock. The first worker
  * iteration sets DCDC4=1.8V and ALDO3=3.3V, verifies and enables both outputs,
- * and samples battery/VBUS. Other rails, charger setpoints and power-key
- * policy is set to 10s hardware poweroff; short/down/up IRQs are enabled.
+ * and samples battery/VBUS. The constant-current charge limit (0x62[4:0])
+ * defaults to 500mA; other charger settings and rails keep their values.
+ * Power-key policy is set to 10s hardware poweroff; short/down/up IRQs are
+ * enabled.
  * Power configuration retries independently of battery
  * monitoring; already-configured outputs are not cycled by monitor retries.
  * A successful return means the task was created, not that physical output
@@ -42,8 +44,8 @@ bool pmic_axp2101_outputs_ready(void);
 bool pmic_axp2101_vbus_present(void);
 
 /* 请求恒流充电电流（mA）。只改 0x62[4:0]，四舍五入到芯片支持的档位；
- * 由 PMIC owner 任务在下次循环执行 I2C，可在 LVGL 锁内调用。用于 USB
- * 声卡模式握手成功后临时降到 300mA，退出时恢复 800mA。 */
+ * 由 PMIC owner 任务在下次循环执行 I2C，可在 LVGL 锁内调用。正常默认
+ * 500mA；USB 声卡模式握手成功后临时降到 100mA，退出时恢复 500mA。 */
 esp_err_t pmic_axp2101_set_charge_current_ma(unsigned ma);
 
 /* Shared I2C1 owner scheduling for RTC requests/INT11. RAM notifications only;

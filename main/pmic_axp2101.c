@@ -29,9 +29,9 @@ static const char *TAG = "axp2101";
 
 /* AXP2101 datasheet rev 1.4: pp.31-34, 41-45, 47-50, 52-54 and 56.
  * Register ownership is limited to the gauge/IRQs, the two user-requested
- * supplies and the user-requested fast-charge current (0x62[4:0] only).
- * Charge voltage/precharge/termination/input-current limits and all other
- * rails keep their existing values. */
+ * supplies and the user-requested constant-current charge limit (0x62[4:0]
+ * only). Charge voltage/precharge/termination/input-current limits and all
+ * other rails keep their existing values. */
 #define REG_STATUS1         0x00
 #define REG_STATUS2         0x01
 #define REG_MODULE_ENABLE   0x18
@@ -47,8 +47,8 @@ static const char *TAG = "axp2101";
 #define ALDO3_VOLTAGE_MASK  0x1F
 #define CHARGE_CURRENT_MASK   0x1F
 /* 0x62[4:0] 编码（手册 p.48）：N<=8 为 25*N mA，N>8 为 200+100*(N-8) mA。
- * N=14 => 200 + 6*100 = 800mA。 */
-#define CHARGE_CURRENT_800MA  0x0E
+ * 正常充电默认 500mA => N=11 (0x0B)；USB 声卡主机握手后请求 100mA => N=4 (0x04)。 */
+#define CHARGE_CURRENT_500MA  0x0B
 /* DCDC4: 1.20V is code 70, then 20mV/step => 1.80V is code 100.
  * ALDO3: 0.5V + code * 0.1V => 3.3V is code 28. */
 #define DCDC4_1800MV        0x64
@@ -154,7 +154,7 @@ static bool s_configured;
 static bool s_charger_configured;
 static bool s_charger_fault_logged;
 /* 充电电流请求（0x62 编码+1，0=无请求）。任意任务可写，I2C 只由 PMIC
- * owner 执行；USB 声卡模式用它临时切到 300mA。 */
+ * owner 执行；USB 声卡模式用它临时切到 100mA，退出时恢复默认 500mA。 */
 static atomic_uint s_charge_req;
 /* 最近一次有效采样的 VBUS good 快照（RAM），供 USB 声卡判断“有线插入”。 */
 static atomic_bool s_vbus_present;
@@ -262,19 +262,19 @@ static esp_err_t apply_charge_current(unsigned code)
     return ESP_OK;
 }
 
-/* 用户明确要求把恒流充电电流设为 800mA；USB 声卡模式在握手成功后通过
- * pmic_axp2101_set_charge_current_ma(300) 临时降到 300mA，退出时恢复。
- * 800mA 只是设定上限：手册 p.18/p.21/p.23/p.25 说明实际电流还会被输入
- * 限流(IINLIM)、VINDPM、TS 电池温度和 die 温度热调节折返压低；AXP2101 是
- * 线性充电器，(VBUS-VBAT)*ICHG 全部变成 PMIC 发热，本板 5x5mm QFN-40 在
- * die 到 100C 时会自动降流，所以设 800mA 不等于持续 800mA。
+/* 用户要求把正常恒流充电电流设为 500mA；USB 声卡模式在主机握手成功后通过
+ * pmic_axp2101_set_charge_current_ma(100) 临时降到 100mA，退出/拔线时恢复
+ * 500mA。500mA 只是设定上限：手册 p.18/p.21/p.23/p.25 说明实际电流还会被
+ * 输入限流(IINLIM)、VINDPM、TS 电池温度和 die 温度热调节折返压低；AXP2101
+ * 是线性充电器，(VBUS-VBAT)*ICHG 全部变成 PMIC 发热，本板 5x5mm QFN-40 在
+ * die 到 100C 时会自动降流，所以设 500mA 不等于持续 500mA。
  * 该寄存器没有掉电保持，PMIC POR 后恢复默认，需每次上电重新写入。 */
 static esp_err_t configure_charger(void)
 {
     /* 若启动阶段已有待处理请求（极少见），优先使用请求值，避免开机
-     * 800mA 覆盖用户/USB模式刚下发的设定。 */
+     * 500mA 覆盖用户/USB模式刚下发的设定。 */
     const unsigned req = atomic_load(&s_charge_req);
-    const unsigned target = req ? req - 1U : CHARGE_CURRENT_800MA;
+    const unsigned target = req ? req - 1U : CHARGE_CURRENT_500MA;
     esp_err_t ret = apply_charge_current(target);
     if (ret == ESP_OK && req) {
         unsigned expected = req;
@@ -598,7 +598,7 @@ static void monitor_task(void *arg)
         service_power_action();
         atomic_store(&s_monitor_busy,true);
         if(!atomic_load(&s_monitor_paused)) {
-            /* 充电电流请求（USB 声卡 300mA/恢复 800mA）只在非暂停时执行，
+            /* 充电电流请求（USB 声卡 100mA/恢复 500mA）只在非暂停时执行，
              * 与其它 I2C 一样受 Light-sleep 屏障保护。 */
             service_charge_request();
             TickType_t now=xTaskGetTickCount();
